@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,13 +54,13 @@ func remainingPercent(provider string, quota QuotaState, now time.Time) (float64
 			}
 		}
 		used, errUsed := strconv.ParseFloat(signal(window+usageField), 64)
-		used *= scale
-		valid := errUsed == nil && used >= 0 && used <= 100
+		valid := errUsed == nil && used >= 0 && !math.IsInf(used, 0)
 		if limitReached && (valid || hasReset) {
 			return 0, true
 		}
 		if valid {
-			maxUsed = max(maxUsed, used)
+			// Providers can report a small overshoot after the last request.
+			maxUsed = max(maxUsed, min(100, used*scale))
 		}
 	}
 	if maxUsed < 0 {
