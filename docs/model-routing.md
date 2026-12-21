@@ -34,6 +34,10 @@ route's chain. For example, a route ending in `gemini-3.8-flash-tiered` stops
 there even when that model has a separate route to `claude-sonnet-5-5`.
 A variant such as `claude-opus-5-5-high` needs its own entry.
 
+Same-model provider changes keep the client's alias for payload rules and usage
+reporting. After a model change, the fallback ID takes its place so rules for
+the original model do not change the fallback payload.
+
 ## Provider order
 
 For each model, the proxy tries providers that serve that exact ID and support
@@ -78,10 +82,11 @@ it keeps its previous state. Missing or expired data clears the low state.
 Both percentages are clamped to 0–100. The recovery threshold is raised to the
 low threshold if necessary.
 
-The first pass skips low credentials. If no step succeeds, the proxy revisits
-only steps skipped because all their usable credentials were low, in the same
-order. Scheduler cooldowns still apply. Unknown quota alone never excludes a
-credential.
+The first pass skips low credentials. If no step succeeds and the errors allow
+fallback, the proxy revisits providers where it set aside at least one low
+credential, in the same order. This includes providers whose other logins were
+tried and failed. Scheduler cooldowns still apply. Unknown quota alone never
+excludes a credential.
 
 ## Request boundaries
 

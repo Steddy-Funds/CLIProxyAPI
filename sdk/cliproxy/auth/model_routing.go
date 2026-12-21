@@ -303,10 +303,14 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 				}
 				continue
 			}
-			if !relaxed && len(view.lowIDs) == view.usable {
+			if !relaxed && len(view.lowIDs) > 0 {
+				// Even a partially low step can have usable logins left after
+				// its non-low logins fail. Revisit it in the original order.
 				lowSteps = append(lowSteps, step)
-				reason = routeLowQuota
-				continue
+				if len(view.lowIDs) == view.usable {
+					reason = routeLowQuota
+					continue
+				}
 			}
 			if relaxed {
 				view.lowIDs = nil
@@ -316,7 +320,10 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			stepReq := req
 			stepReq.Model = step.model
 			stepOpts := ensureRequestedModelMetadata(opts, req.Model)
-			if step.model != req.Model {
+			if !sameCanonicalModelKey(step.model, req.Model) {
+				// Match payload rules and attribute usage to the fallback ID.
+				// A same-model provider switch keeps the client's alias.
+				stepOpts.Metadata[cliproxyexecutor.RequestedModelMetadataKey] = step.model
 				delete(stepOpts.Metadata, cliproxyexecutor.AuthSelectionModelMetadataKey)
 			}
 			// Retain ownership acquired inside the direct path, including after
