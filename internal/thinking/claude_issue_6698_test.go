@@ -330,3 +330,27 @@ func TestApplyThinking_ClaudeHybridUsesNearestEffortForTranslatedBudget(t *testi
 		})
 	}
 }
+
+func TestClaude56AdaptiveThinking(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		t.Run(model, func(t *testing.T) {
+			for _, tc := range []struct{ body, mode, effort string }{
+				{`{}`, "", ""}, // Preserve the provider's default medium effort.
+				{`{"thinking":{"type":"disabled"}}`, "adaptive", "low"},
+				{`{"thinking":{"type":"between_tools"}}`, "adaptive", "low"},
+				{`{"thinking":{"type":"enabled","budget_tokens":16384}}`, "adaptive", "high"},
+				{`{"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}}`, "adaptive", "xhigh"},
+			} {
+				out, err := thinking.ApplyThinking([]byte(tc.body), model, "claude", "claude", "claude")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ojson.GetBytes(out, "thinking.type").String() != tc.mode ||
+					ojson.GetBytes(out, "output_config.effort").String() != tc.effort ||
+					ojson.GetBytes(out, "thinking.budget_tokens").Exists() {
+					t.Errorf("%s became %s, want mode %q effort %q", tc.body, out, tc.mode, tc.effort)
+				}
+			}
+		})
+	}
+}

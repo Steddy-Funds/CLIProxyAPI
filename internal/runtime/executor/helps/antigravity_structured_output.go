@@ -10,10 +10,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
-var antigravityClaude55Model = regexp.MustCompile(`^(?:(?:claude-)?(?:opus|sonnet)-5-5(?:-(?:low|medium|high|xhigh|max|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?|(?:claude-)?fable-[a-z0-9][a-z0-9._-]*(?:\[[^\[\]]+\])?)$`)
+var antigravityClaudePromptSchemaModel = regexp.MustCompile(`^(?:(?:claude-)?(?:opus|sonnet)-5-[56](?:-(?:low|medium|high|xhigh|max|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?|(?:claude-)?fable-[a-z0-9][a-z0-9._-]*(?:\[[^\[\]]+\])?)$`)
 
 // PrepareAntigravityClaudeStructuredOutput replaces native output schemas with
-// best-effort prompt instructions for Claude 5.5, which rejects forced tool use.
+// best-effort prompt instructions for Claude models that reject forced tool use.
 // Call after sensitive-word obfuscation and before schema cleaning or payload rules.
 // The boolean tells the request builder not to restore VALIDATED tool mode.
 func PrepareAntigravityClaudeStructuredOutput(model string, payload []byte) ([]byte, bool) {
@@ -28,13 +28,13 @@ func PrepareAntigravityClaudeStructuredOutput(model string, payload []byte) ([]b
 }
 
 // PrepareAntigravityClaudeStructuredOutputDoc replaces native output schemas with
-// best-effort prompt instructions in place on doc for Claude 5.5.
+// best-effort prompt instructions in place on doc for Claude models that reject forced tool use.
 func PrepareAntigravityClaudeStructuredOutputDoc(model string, doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
 	model = strings.ToLower(thinking.ParseSuffix(strings.TrimSpace(model)).ModelName)
-	if !antigravityClaude55Model.MatchString(model) {
+	if !antigravityClaudePromptSchemaModel.MatchString(model) {
 		return false
 	}
 
