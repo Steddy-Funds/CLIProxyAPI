@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"golang.org/x/net/context"
@@ -69,6 +70,17 @@ func adjustExecutionProvidersForEntryProtocol(entryProtocol string, providers []
 		return providers
 	}
 	return excludeExecutionProvider(providers, GeminiInteractions)
+}
+
+func withModelRoutingContext(ctx context.Context, entryProtocol string, image bool, opts modelExecutionOptions, decision modelRouteDecision) context.Context {
+	if image || opts.AllowSpeechModel || strings.TrimSpace(opts.ForcedProvider) != "" || opts.homeLocalExecutor != nil ||
+		decision.Provider != "" || decision.Model != "" || decision.ExecutorPluginID != "" {
+		return coreauth.WithModelRoutingExempt(ctx)
+	}
+	return coreauth.WithModelRouteProviderResolver(ctx, func(model string) []string {
+		providers := RegisteredModelProviders(model, thinking.ParseSuffix(model).ModelName)
+		return adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
+	})
 }
 
 func filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel string, providers []string, explicitProvider bool) ([]string, *interfaces.ErrorMessage) {
