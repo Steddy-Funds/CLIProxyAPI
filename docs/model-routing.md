@@ -73,21 +73,38 @@ remains.
 
 ## Quota and recovery
 
-The proxy reads passive snapshots from upstream responses. No quota polling or
-additional API request is needed.
+The proxy uses response headers and the model catalogs it already fetches.
+Routing adds no quota polling or extra upstream requests.
 
 | Provider | Signals used |
 | --- | --- |
 | Codex | `x-codex-primary-*` and `x-codex-secondary-*` usage percentages, Unix reset times or reset delays from observation time. An active window with `x-codex-limit-reached: true` has 0% remaining. |
 | Claude | `anthropic-ratelimit-unified-5h-utilization` and `anthropic-ratelimit-unified-7d-utilization` as fractions, with the corresponding Unix `-reset` headers. |
+| Antigravity | `models.<id>.quotaInfo` from the credential's `fetchAvailableModels` catalog. Remaining quota is `remainingFraction` × 100%. A valid `resetTime` alone means 0% remaining. |
 | All other eligible providers | Exhaustion only, through scheduler cooldowns and pre-output quota rejections such as HTTP 429. |
 
-The most used active window determines the remaining percentage for each
-credential. Usage above 100% counts as 0% remaining. Expired windows and
-model-specific additional limits are ignored.
-At or below `low-quota-percent` a credential is set aside. It returns when
-remaining quota rises **above** `recover-quota-percent`. Between the thresholds
-it keeps its previous state. Missing or expired data clears the low state.
+For Codex and Claude, the most used active window determines the remaining
+percentage for the whole credential. Usage above 100% counts as 0% remaining.
+Expired windows and model-specific additional limits are ignored.
+
+Antigravity tracks each upstream model ID separately on each credential.
+Low quota on `gemini-4-neon-xhigh` leaves `gemini-3.8-flash-tiered` and Claude
+models on that login available. The lookup resolves aliases and uses the
+catalog's default variant for a bare family such as `gemini-4-neon`. A suffix
+such as `(low)` selects the corresponding variant when available. A thinking
+level supplied only in the request body can make the executor choose a
+different variant.
+
+Antigravity quota updates with successful catalog fetches. The normal refresh
+interval is three hours. Failed probes back off, and lazy mode refreshes on
+demand. Quota is held in memory only. Restoring a catalog at startup leaves
+quota unknown until a fresh fetch. Missing or invalid entries, windows whose
+`resetTime` has passed, and observations older than six hours are unknown.
+
+At or below `low-quota-percent`, the proxy sets the credential aside for the
+affected models. It returns when remaining quota rises **above**
+`recover-quota-percent`. Between the thresholds it keeps its previous state.
+Missing or expired data clears the low state.
 Both percentages are clamped to 0–100. The recovery threshold is raised to the
 low threshold if necessary.
 
