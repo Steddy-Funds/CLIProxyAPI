@@ -490,6 +490,13 @@ func isPreservedPointerBoolPath(path []string) bool {
 }
 
 func isKnownDefaultValue(path []string, node *yaml.Node) bool {
+	// Explicit zero thresholds override the nonzero model routing defaults.
+	if len(path) == 2 && path[0] == "model-routing" && (path[1] == "low-quota-percent" || path[1] == "recover-quota-percent") {
+		return false
+	}
+	if len(path) == 1 && path[0] == "model-routing" && (findMapKeyIndex(node, "low-quota-percent") >= 0 || findMapKeyIndex(node, "recover-quota-percent") >= 0) {
+		return false
+	}
 	if isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) {
 		return false
 	}
@@ -999,6 +1006,9 @@ func pruneMissingMapKeys(dstMap, srcMap *yaml.Node) {
 // change pooling for a credential. Hand-edited files and v8 management saves therefore keep a
 // sub-key until the whole block is removed.
 func shouldPruneNestedMappingKeys(path []string) bool {
+	if len(path) == 1 && path[0] == "model-routing" {
+		return true
+	}
 	if len(path) < 2 {
 		return false
 	}

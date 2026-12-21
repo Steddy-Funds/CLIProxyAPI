@@ -134,6 +134,9 @@ type Config struct {
 	// Routing controls credential selection behavior.
 	Routing RoutingConfig `yaml:"routing" json:"routing"`
 
+	// ModelRouting optionally orders providers and fallback models before credential selection.
+	ModelRouting ModelRoutingConfig `yaml:"model-routing" json:"model-routing,omitzero"`
+
 	// WebsocketAuth enables or disables authentication for the WebSocket API.
 	WebsocketAuth bool `yaml:"ws-auth" json:"ws-auth"`
 

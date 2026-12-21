@@ -1,0 +1,30 @@
+# Copy the model-routing section into a proxy with these served model IDs.
+# This example binds only to loopback and contains no credentials.
+config-version: 8
+server:
+  host: "127.0.0.1"
+  port: 8317
+oauth:
+  auth-dir: "./auths"
+
+model-routing:
+  enabled: false
+  low-quota-percent: 10
+  recover-quota-percent: 15
+  routes:
+    - model: gemini-4-neon
+      fallbacks:
+        - model: gpt-6.3-astra
+        - model: claude-opus-5-5
+        # Optional distinct ID, only if advertised by this provider
+        # - model: claude-opus-5-5-high
+        #   providers: [antigravity]
+    - model: gemini-3.8-flash-tiered
+      fallbacks:
+        - model: claude-sonnet-5-5
+        # - model: claude-sonnet-5-5-high
+        #   providers: [antigravity]
+    - model: gpt-6-luna
+      fallbacks:
+        - model: claude-haiku-5-5
+        - model: gemini-3.8-flash-tiered

@@ -301,6 +301,20 @@ routing:
     # Set to 0 (default) to keep HTTP 429; values in 400-599 are honored as-is (e.g. 529 for Claude Code overloaded retries).
     status-code: 0
 
+# Optional quota-aware provider and model fallback. See docs/model-routing.md.
+# Replace the example IDs with exact names served by your proxy.
+# model-routing:
+#   enabled: false
+#   low-quota-percent: 10
+#   recover-quota-percent: 15
+#   routes:
+#     - model: gemini-example
+#       providers: []  # Discover all providers for this ID, native first.
+#       fallbacks:
+#         - model: gpt-example
+#         - model: claude-example
+#           providers: [claude]  # Optional ordered allowlist.
+
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/

@@ -234,6 +234,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		cfg = &internalconfig.Config{}
 	} else {
 		cfg = cfg.CloneForRuntime()
+		cfg.ModelRouting.Normalize()
 	}
 	m.mu.RLock()
 	oldCooldownStore := m.cooldownStore
