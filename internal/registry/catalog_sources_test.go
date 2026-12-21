@@ -138,6 +138,7 @@ func TestRefreshModelCatalogsOnDemand(t *testing.T) {
 	oldDevin, _ := GetDevinModelsSnapshot()
 	oldModelsURLs := modelsURLs
 	oldGeneralPublish := generalCatalogUpdater.publish
+	oldDefaultPublish := generalCatalogUpdater.publishDefault
 	oldCodexPublish := codexCatalogUpdater.publish
 	oldDevinPublish := devinCatalogUpdater.publish
 	catalogRuntime.Lock()
@@ -172,6 +173,7 @@ func TestRefreshModelCatalogsOnDemand(t *testing.T) {
 		generalCatalogUpdater.ctx = nil
 		generalCatalogUpdater.source = ""
 		generalCatalogUpdater.publish = oldGeneralPublish
+		generalCatalogUpdater.publishDefault = oldDefaultPublish
 		generalCatalogUpdater.mu.Unlock()
 		codexCatalogUpdater.mu.Lock()
 		if codexCatalogUpdater.cancel != nil {
@@ -206,16 +208,20 @@ func TestRefreshModelCatalogsOnDemand(t *testing.T) {
 	codexPublished := make(chan struct{}, 8)
 	devinPublished := make(chan struct{}, 8)
 	generalCatalogUpdater.mu.Lock()
-	generalCatalogUpdater.publish = func(data []byte) ([]string, error) {
-		changed, errPub := oldGeneralPublish(data)
-		if errPub == nil {
-			select {
-			case generalPublished <- struct{}{}:
-			default:
+	notifyGeneral := func(publish func([]byte) ([]string, error)) func([]byte) ([]string, error) {
+		return func(data []byte) ([]string, error) {
+			changed, errPub := publish(data)
+			if errPub == nil {
+				select {
+				case generalPublished <- struct{}{}:
+				default:
+				}
 			}
+			return changed, errPub
 		}
-		return changed, errPub
 	}
+	generalCatalogUpdater.publish = notifyGeneral(oldGeneralPublish)
+	generalCatalogUpdater.publishDefault = notifyGeneral(oldDefaultPublish)
 	generalCatalogUpdater.mu.Unlock()
 	codexCatalogUpdater.mu.Lock()
 	codexCatalogUpdater.publish = func(data []byte) ([]string, error) {
