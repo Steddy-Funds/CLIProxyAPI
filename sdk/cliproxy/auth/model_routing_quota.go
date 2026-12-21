@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"maps"
 	"math"
 	"net/http"
 	"strconv"
@@ -69,9 +70,40 @@ func remainingPercent(provider string, quota QuotaState, now time.Time) (float64
 	return 100 - maxUsed, true
 }
 
+// AntigravityModelQuota describes one model's window in fetchAvailableModels.
+type AntigravityModelQuota struct {
+	RemainingFraction float64
+	ResetAt           time.Time
+}
+
+type antigravityQuotaSnapshot struct {
+	observedAt time.Time
+	models     map[string]AntigravityModelQuota
+}
+
 type modelRouteQuota struct {
-	mu  sync.Mutex
-	low map[string]bool
+	mu          sync.Mutex
+	low         map[string]bool
+	antigravity map[string]antigravityQuotaSnapshot
+}
+
+// SetAntigravityModelQuota replaces the credential's in-memory quota at catalog
+// publication. Keys are normalized upstream model IDs. An empty catalog clears it.
+func (m *Manager) SetAntigravityModelQuota(authID string, observedAt time.Time, quota map[string]AntigravityModelQuota) {
+	if m == nil || authID == "" {
+		return
+	}
+	q := &m.modelRouteQuota
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(quota) == 0 || observedAt.IsZero() {
+		delete(q.antigravity, authID)
+		return
+	}
+	if q.antigravity == nil {
+		q.antigravity = make(map[string]antigravityQuotaSnapshot)
+	}
+	q.antigravity[authID] = antigravityQuotaSnapshot{observedAt: observedAt, models: maps.Clone(quota)}
 }
 
 func (q *modelRouteQuota) isLow(auth *Auth, now time.Time, low, recoverAbove float64) bool {
@@ -93,5 +125,6 @@ func (q *modelRouteQuota) isLow(auth *Auth, now time.Time, low, recoverAbove flo
 func (q *modelRouteQuota) forget(id string) {
 	q.mu.Lock()
 	delete(q.low, id)
+	delete(q.antigravity, id)
 	q.mu.Unlock()
 }

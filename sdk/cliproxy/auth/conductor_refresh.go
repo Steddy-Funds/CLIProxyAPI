@@ -2654,6 +2654,9 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 			m.notifyAuthChangeLocked(id)
 		}
 		if decision.disabled {
+			if strings.EqualFold(current.Provider, "antigravity") {
+				m.modelRouteQuota.forget(id)
+			}
 			disabledSnapshot = current.Clone()
 		}
 		if m.scheduler != nil && generation != current.Generation {
