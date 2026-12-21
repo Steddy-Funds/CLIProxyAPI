@@ -53,6 +53,8 @@ func TestModelRoutingRemainingPercent(t *testing.T) {
 		{"Codex additional only", "codex", map[string]string{
 			"x-codex-limit-reached": "true", "x-codex-additional-foo-primary-used-percent": "95",
 		}, 0, false},
+		{"Codex overshoot", "codex", map[string]string{"x-codex-primary-used-percent": "104"}, 0, true},
+		{"Claude overshoot", "claude", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "1.03"}, 0, true},
 		{"most used Claude window", "claude", map[string]string{
 			"anthropic-ratelimit-unified-5h-utilization": "0.5", "anthropic-ratelimit-unified-7d-utilization": "0.94",
 		}, 6, true},
