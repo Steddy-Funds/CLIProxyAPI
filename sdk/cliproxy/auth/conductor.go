@@ -317,6 +317,9 @@ type Manager struct {
 	// It is initialized in NewManager; never Load() before first Store().
 	runtimeConfig atomic.Value
 
+	// modelRouteQuota tracks low-quota hysteresis independently of scheduler cooldowns.
+	modelRouteQuota modelRouteQuota
+
 	// Optional HTTP RoundTripper provider injected by host.
 	rtProvider RoundTripperProvider
 

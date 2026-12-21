@@ -522,6 +522,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		close(errChan)
 		return nil, nil, errChan
 	}
+	ctx = withModelRoutingContext(ctx, entryProtocol, allowImageModel, execOptions, routeDecision)
 	if routeDecision.ExecutorPluginID != "" {
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, routeDecision.ExecutorPluginID, execOptions)
 	}
@@ -613,7 +614,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if grant != nil {
 		grant.request, grant.options, grant.lifecycle = req, opts, lifecycle
 		execOptions.homeLocalExecutor = grant
-		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
+		return h.streamWithPluginExecutor(coreauth.WithModelRoutingExempt(ctx), entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
 	ctx = coreauth.WithRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	notifyExecutionPoolTarget(ctx, ExecutionPoolTarget{

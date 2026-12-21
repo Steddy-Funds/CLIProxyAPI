@@ -325,6 +325,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
+	if previous := m.auths[auth.ID]; validAntigravityModelEnumAuth(previous) {
+		m.modelRouteQuota.forget(auth.ID)
+	}
 	m.auths[auth.ID] = authClone
 	if m.deferredRefreshLog != nil {
 		delete(m.deferredRefreshLog, auth.ID)
@@ -995,6 +998,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
+	if validAntigravityModelEnumAuth(existingBeforeSave) && !SameAntigravityModelCatalogScope(existingBeforeSave, authClone) {
+		m.modelRouteQuota.forget(auth.ID)
+	}
 	m.auths[auth.ID] = authClone
 	if m.deferredRefreshLog != nil && (existingBeforeSave == nil || existingBeforeSave.RegistrationEpoch != authClone.RegistrationEpoch || existingBeforeSave.CredentialVersion != authClone.CredentialVersion) {
 		delete(m.deferredRefreshLog, auth.ID)
@@ -1212,6 +1218,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	provider := strings.TrimSpace(existing.Provider)
 	removedEpoch := existing.RegistrationEpoch
 	delete(m.auths, id)
+	m.modelRouteQuota.forget(id)
 	m.notifyAuthChangeLocked(id)
 	if m.modelPoolOffsets != nil {
 		delete(m.modelPoolOffsets, id)
@@ -1372,6 +1379,9 @@ func (m *Manager) Load(ctx context.Context) error {
 		auth.Generation = 1
 		if prev, exists := previousAuths[auth.ID]; exists && prev != nil {
 			auth.antigravityEnumRegistration = prev.antigravityEnumRegistration
+			if validAntigravityModelEnumAuth(prev) && !SameAntigravityModelCatalogScope(prev, auth) {
+				m.modelRouteQuota.forget(auth.ID)
+			}
 			auth.CredentialVersion = max(auth.CredentialVersion, prev.CredentialVersion)
 			if CredentialsChanged(prev, auth) {
 				auth.CredentialVersion++
@@ -1410,6 +1420,7 @@ func (m *Manager) Load(ctx context.Context) error {
 	var removedTombstones []removalTombstone
 	for prevID, prevAuth := range previousAuths {
 		if _, exists := m.auths[prevID]; !exists {
+			m.modelRouteQuota.forget(prevID)
 			m.authEpochs[prevID]++
 			removedTombstones = append(removedTombstones, removalTombstone{
 				id:    prevID,

@@ -234,6 +234,7 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		cfg = &internalconfig.Config{}
 	} else {
 		cfg = cfg.CloneForRuntime()
+		cfg.ModelRouting.Normalize()
 	}
 	m.mu.RLock()
 	oldCooldownStore := m.cooldownStore
@@ -2482,6 +2483,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
 		result.CredentialScope = effect.credentialScope
+		if isAuthDisabled(auth) && strings.EqualFold(auth.Provider, "antigravity") {
+			m.modelRouteQuota.forget(auth.ID)
+		}
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}

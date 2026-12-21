@@ -75,6 +75,7 @@ type antigravityCapabilityCacheEntry struct {
 	probeRevision              uint64
 	appliedRevision            uint64
 	appliedEpoch               uint64
+	quotaPending               bool
 	persistedRevision          uint64
 	snapshotEnums              map[string]string
 	snapshotGroups             map[string]map[string]int
@@ -753,6 +754,7 @@ func resetAntigravityAICodeProbeCaches() {
 
 type antigravityModelCapabilityHints struct {
 	catalogModels         map[string]sdkauth.AntigravityCatalogModel
+	modelQuota            map[string]sdkauth.AntigravityModelQuota
 	unavailableModelIDs   map[string]struct{}
 	aicodeCatalogEndpoint string
 	WebSearchModelIDs     map[string]struct{}
@@ -804,6 +806,7 @@ func stripAntigravityAICodeMetadata(hints *antigravityModelCapabilityHints) {
 func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
 		catalogModels:                                (sdkauth.AntigravityModelCapabilityHints{CatalogModels: h.catalogModels}).Clone().CatalogModels,
+		modelQuota:                                   maps.Clone(h.modelQuota),
 		unavailableModelIDs:                          maps.Clone(h.unavailableModelIDs),
 		aicodeCatalogEndpoint:                        h.aicodeCatalogEndpoint,
 		WebSearchModelIDs:                            maps.Clone(h.WebSearchModelIDs),
@@ -1516,6 +1519,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 			current.snapshotEnumGrant = antigravityModelEnumGrant(probeAuth)
 			current.snapshotRouteFingerprint = snapshotRouteFingerprint
 			current.snapshotPublished = false
+			current.quotaPending = true
 			current.checkSeededEnums = false
 			hints.thinkingGroupWebSearch = extractAntigravityThinkingGroupWebSearch(hints.thinkingGroups)
 			hints.explicitThinkingWebSearch = normalizeAntigravityExplicitThinkingWebSearch(hints.thinkingWebSearch)
@@ -1544,6 +1548,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 				// VALIDATION_REQUIRED, etc.) with stale cached AICode config or tier.
 				current.hints = antigravityModelCapabilityHints{strictAICodeDenial: true, staleRouteCleared: true, suppressAICodeMetadata: true, revision: revision}
 				current.snapshotEnums = nil
+				current.quotaPending = false
 				current.snapshotGroups = nil
 				current.snapshotThinkingWebSearch = nil
 				current.snapshotDeprecatedReroutes = nil
@@ -1644,6 +1649,7 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 func convertSDKCapabilityHints(hints sdkauth.AntigravityModelCapabilityHints) antigravityModelCapabilityHints {
 	return antigravityModelCapabilityHints{
 		catalogModels:               hints.CatalogModels,
+		modelQuota:                  hints.ModelQuota,
 		unavailableModelIDs:         hints.UnavailableModelIDs,
 		aicodeCatalogEndpoint:       hints.AICodeCatalogEndpoint,
 		ModelIDs:                    hints.ModelIDs,
@@ -3554,6 +3560,12 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 			reg := registry.GetGlobalRegistry()
 			appliedEpoch, ok := reg.ReplaceClientModelsWithCandidates(current.ID, providerKey, expectedRegEpoch, models, candidates)
 			if ok {
+				// Only a successful probe stages quota. A failed publication can
+				// retry, but replaying a published or persisted catalog cannot renew it.
+				if entry.quotaPending && s.coreManager != nil {
+					s.coreManager.SetAntigravityModelQuota(current.ID, entry.hints.updatedAt, entry.hints.modelQuota)
+					entry.quotaPending = false
+				}
 				entry.appliedRevision = hints.revision
 				entry.appliedEpoch = appliedEpoch
 				antigravityCapabilityCache[expectedKey] = entry

@@ -24,6 +24,9 @@ const (
 )
 
 type ModelCatalogs = internalconfig.ModelCatalogs
+type ModelRoutingConfig = internalconfig.ModelRoutingConfig
+type ModelRoute = internalconfig.ModelRoute
+type ModelRouteTarget = internalconfig.ModelRouteTarget
 
 type ClientConfig = internalconfig.ClientConfig
 type ClaudeClientConfig = internalconfig.ClaudeClientConfig

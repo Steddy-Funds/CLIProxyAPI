@@ -33,6 +33,9 @@ func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
 type streamBootstrapError struct {
 	cause   error
 	headers http.Header
+	// A handler retry must not re-plan a terminal model route on another
+	// provider just because the failed credential has entered cooldown.
+	modelRouteTerminal bool
 	// attemptID identifies the upstream attempt marker this wrapper was
 	// built from, so syncPreferredUpstreamError can tell a retry hint
 	// refreshed for the same attempt apart from one raised by a different

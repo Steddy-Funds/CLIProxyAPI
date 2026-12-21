@@ -191,6 +191,7 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeOAuthModelAlias()
 	cfg.SanitizeOAuthSettings()
 	cfg.SanitizeOAuthRequestScopedErrors()
+	cfg.ModelRouting.Normalize()
 	cfg.SanitizePayloadRules()
 
 }

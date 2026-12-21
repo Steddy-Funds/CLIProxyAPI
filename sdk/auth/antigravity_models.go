@@ -127,6 +127,9 @@ type AntigravityCatalogModel struct {
 	ThinkingLevels   []string
 }
 
+// AntigravityModelQuota is the remaining quota reported for one upstream catalog ID.
+type AntigravityModelQuota = coreauth.AntigravityModelQuota
+
 // AntigravityModelCapabilityHints holds normalized per-account model IDs and web-search capability IDs.
 type AntigravityModelCapabilityHints struct {
 	WebSearchModelIDs   map[string]struct{}
@@ -134,6 +137,8 @@ type AntigravityModelCapabilityHints struct {
 	UnavailableModelIDs map[string]struct{}
 	// Nil means unknown; an empty non-nil set is an authoritative empty catalog.
 	ModelIDs map[string]struct{}
+	// ModelQuota is a transient observation, never part of persisted capabilities.
+	ModelQuota map[string]AntigravityModelQuota `json:"-"`
 	// ModelEnums maps upstream model IDs to their advertised model enum strings.
 	ModelEnums map[string]string
 	// ThinkingGroups maps catalog group IDs and declared variant suffixes to output token limits.
@@ -199,6 +204,7 @@ func (h AntigravityModelCapabilityHints) Clone() AntigravityModelCapabilityHints
 		UnavailableModelIDs:         maps.Clone(h.UnavailableModelIDs),
 		WebSearchModelIDs:           maps.Clone(h.WebSearchModelIDs),
 		ModelIDs:                    maps.Clone(h.ModelIDs),
+		ModelQuota:                  maps.Clone(h.ModelQuota),
 		ModelEnums:                  maps.Clone(h.ModelEnums),
 		ThinkingGroups:              groups,
 		ThinkingWebSearch:           maps.Clone(h.ThinkingWebSearch),
@@ -493,6 +499,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 
 	modelsResult := top.Get("models")
 	var modelIDs map[string]struct{}
+	var modelQuota map[string]AntigravityModelQuota
 	var catalog map[string]AntigravityCatalogModel
 	var disabledModels map[string]struct{}
 	var modelEnums map[string]string
@@ -531,6 +538,12 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 				if entry.IsObject() {
 					if validAntigravityCatalogID(normalized) {
 						catalog[normalized] = parseAntigravityCatalogModel(entry)
+						if quota, ok := parseAntigravityModelQuota(entry.Get("quotaInfo")); ok {
+							if modelQuota == nil {
+								modelQuota = make(map[string]AntigravityModelQuota)
+							}
+							modelQuota[normalized] = quota
+						}
 					}
 					if entry.Get("supportsAdaptiveThinking").Type == ojson.True {
 						if adaptiveThinkingModels == nil {
@@ -591,6 +604,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		UnavailableModelIDs:         disabledModels,
 		WebSearchModelIDs:           webSearchModels,
 		ModelIDs:                    modelIDs,
+		ModelQuota:                  modelQuota,
 		ModelEnums:                  modelEnums,
 		ThinkingGroups:              thinkingGroups,
 		ThinkingWebSearch:           antigravityThinkingWebSearch(thinkingGroups, webSearchItems, disabledModels),
@@ -603,6 +617,31 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		ModelThinkingLevels:                          modelThinkingLevels,
 		TieredModelIDs:                               tieredModelIDs,
 	}, true
+}
+
+func parseAntigravityModelQuota(info ojson.Result) (AntigravityModelQuota, bool) {
+	var quota AntigravityModelQuota
+	if !info.IsObject() {
+		return quota, false
+	}
+	if reset := info.Get("resetTime"); reset.Exists() {
+		at, errParse := time.Parse(time.RFC3339Nano, strings.TrimSpace(reset.Str))
+		if errParse != nil || at.IsZero() {
+			return quota, false
+		}
+		quota.ResetAt = at
+	}
+	fraction := info.Get("remainingFraction")
+	if !fraction.Exists() {
+		// Proto3 omits the zero scalar on exhausted windows.
+		return quota, !quota.ResetAt.IsZero()
+	}
+	remaining, ok := parseOJSONFloat64(fraction)
+	if fraction.Type != ojson.Number || !ok || remaining < 0 || remaining > 1 {
+		return AntigravityModelQuota{}, false
+	}
+	quota.RemainingFraction = remaining
+	return quota, true
 }
 
 // NormalizeAntigravityThinkingLevel converts an Antigravity ModelDetails /
@@ -2958,6 +2997,7 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 		maps.Copy(out.UnavailableModelIDs, disabledModelKeys)
 		for id := range out.UnavailableModelIDs {
 			delete(out.ModelIDs, id)
+			delete(out.ModelQuota, id)
 			delete(out.CatalogModels, id)
 			delete(out.WebSearchModelIDs, id)
 			delete(out.AdaptiveThinkingModelIDs, id)
@@ -3086,6 +3126,7 @@ func MergeAICodeConfigIntoCapabilityHints(base AntigravityModelCapabilityHints, 
 		if allowAuthoritativeEmpty && enabledModelsAdded == 0 && (hasAvailableExperiences || len(cfg.AvailableModels) > 0) {
 			out.ModelIDs = make(map[string]struct{})
 			out.ModelEnums = nil
+			out.ModelQuota = nil
 			out.CatalogModels = nil
 			out.WebSearchModelIDs = make(map[string]struct{})
 			out.ThinkingGroups = nil

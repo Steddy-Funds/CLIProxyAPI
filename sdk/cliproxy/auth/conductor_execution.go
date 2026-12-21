@@ -443,8 +443,6 @@ func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, 
 	return opts, nil
 }
 
-// Execute performs a non-streaming execution using the configured selector and executor.
-// It supports multiple providers for the same model and round-robins the starting provider per model.
 func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
 	return strings.EqualFold(strings.TrimSpace(opts.SourceFormat.String()), "openai-image")
 }
@@ -471,7 +469,15 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 	return WithCodexClientRequest(ctx, isCodexClientRequestWithExtra(ctx, extra, attachedFromManager && checkGinOnAttach, clientHeaders...))
 }
 
+// Execute performs a non-streaming execution, optionally following a configured model route.
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if plan, ok := m.modelRoutePlan(ctx, providers, req, opts); ok {
+		return m.executeRouted(ctx, plan, req, opts)
+	}
+	return m.executeDirect(ctx, providers, req, opts)
+}
+
+func (m *Manager) executeDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
@@ -546,7 +552,13 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		}
 		if isTerminalRequestStopError(errExec) {
 			if isAntigravityCredentialReplayError(errExec) && (lastErr != nil || preferredUpstreamErr != nil) {
+				if step := activeModelRoute(ctx); step != nil {
+					step.stopped = true
+				}
 				return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+			}
+			if activeModelRoute(ctx) != nil {
+				return cliproxyexecutor.Response{}, errExec
 			}
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
@@ -644,6 +656,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopError(errCredits) {
+					if activeModelRoute(ctx) != nil {
+						return cliproxyexecutor.Response{}, errCredits
+					}
 					return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errCredits)
 				}
 				errCredits = unwrapExecutionBoundaryError(errCredits)
@@ -764,9 +779,15 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
 }
 
-// ExecuteStream performs a streaming execution using the configured selector and executor.
-// It supports multiple providers for the same model and round-robins the starting provider per model.
+// ExecuteStream can follow a configured model route until a stream is committed.
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
+	if plan, ok := m.modelRoutePlan(ctx, providers, req, opts); ok {
+		return m.executeRoutedStream(ctx, plan, req, opts)
+	}
+	return m.executeStreamDirect(ctx, providers, req, opts)
+}
+
+func (m *Manager) executeStreamDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
 	scope := m.beginInFlight("")
 	defer func() {
 		if scope != nil {
@@ -824,7 +845,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		termErr = markContinuityTerminatedError(termErr)
 		var bootstrapErr *streamBootstrapError
 		if errors.As(termErr, &bootstrapErr) && bootstrapErr != nil {
-			return streamErrorResult(bootstrapErr.Headers(), termErr), nil
+			return streamBootstrapFailure(ctx, bootstrapErr, termErr)
 		}
 		return nil, termErr
 	}
@@ -861,11 +882,18 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if isTerminalRequestStopError(errStream) {
 			if isAntigravityCredentialReplayError(errStream) && (lastErr != nil || preferredUpstreamErr != nil) {
 				preferredErr := unwrapExecutionBoundaryError(preferredExecutionAttemptError(lastErr, preferredUpstreamErr))
+				if step := activeModelRoute(ctx); step != nil {
+					step.stopped = true
+					return nil, preferredErr
+				}
 				var bootstrapErr *streamBootstrapError
 				if errors.As(preferredErr, &bootstrapErr) && bootstrapErr != nil {
 					return streamErrorResult(bootstrapErr.Headers(), preferredErr), nil
 				}
 				return nil, preferredErr
+			}
+			if activeModelRoute(ctx) != nil {
+				return nil, errStream
 			}
 			// Keep stopped/terminated bootstrap failures as direct errors carrying
 			// upstream headers via streamHeaderError rather than streamErrorResult so
@@ -1000,7 +1028,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		termErr = markContinuityTerminatedError(termErr)
 		var bootstrapErr *streamBootstrapError
 		if errors.As(termErr, &bootstrapErr) && bootstrapErr != nil {
-			return streamErrorResult(bootstrapErr.Headers(), termErr), nil
+			return streamBootstrapFailure(ctx, bootstrapErr, termErr)
 		}
 		return nil, termErr
 	}
@@ -1021,6 +1049,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||
 					isTOSViolationErrorForProvider("antigravity", errCredits) ||
 					(!IsRequestScopedContinueError(errCredits) && isAntigravityValidationRequiredError(errCredits)) {
+					if activeModelRoute(ctx) != nil {
+						return nil, wrapRequestStopError(errCredits)
+					}
 					return nil, unwrapStoppedStreamError(errCredits)
 				}
 				errCredits = unwrapExecutionBoundaryError(errCredits)
@@ -1029,7 +1060,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				}
 				var bootstrapErr *streamBootstrapError
 				if errors.As(errCredits, &bootstrapErr) && bootstrapErr != nil {
-					return streamErrorResult(bootstrapErr.Headers(), errCredits), nil
+					return streamBootstrapFailure(ctx, bootstrapErr, errCredits)
 				}
 				return nil, errCredits
 			} else if ok {
@@ -1049,7 +1080,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				continuitySession.terminalErr = lastErr
 				streamErr = markContinuityTerminatedError(streamErr)
 			}
-			return streamErrorResult(bootstrapErr.Headers(), streamErr), nil
+			return streamBootstrapFailure(ctx, bootstrapErr, streamErr)
 		}
 		if continuitySession.terminated {
 			continuitySession.terminalErr = lastErr
