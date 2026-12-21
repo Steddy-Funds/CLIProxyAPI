@@ -8,10 +8,10 @@ response is preserved.
 ## Configuration
 
 Add a top-level `model-routing` block to the proxy configuration. The
-[disabled example](../examples/model-routing/config.yaml) includes three complete
-chains. It contains no credentials. Use served IDs from your proxy's `/v1/models`
-list and set `enabled` to `true` to activate the routes. Reloading the configuration
-updates subsequent requests.
+[disabled example](../examples/model-routing/config.yaml) shows how to combine
+provider selection with model fallbacks. It contains no credentials. Use IDs
+from your proxy's `/v1/models` list and set `enabled` to `true` to activate
+the routes. Reloading the configuration updates subsequent requests.
 
 ```yaml
 model-routing:
@@ -32,7 +32,16 @@ suffix. A request for `gemini-4-neon(high)` carries `(high)` to every step.
 Fallbacks are ordered, literal model IDs. A fallback does not expand another
 route's chain. For example, a route ending in `gemini-3.8-flash-tiered` stops
 there even when that model has a separate route to `claude-sonnet-5-5`.
-A variant such as `claude-opus-5-5-high` needs its own entry.
+The example covers both `gemini-4-neon` and `gemini-4-neon-xhigh` because
+clients may send either the alias or the upstream ID. It also lists the
+Antigravity variants `claude-opus-5-5-high` and `claude-sonnet-5-5-high`
+explicitly. These are distinct model IDs. Each follows its plain Claude
+counterpart and is eligible only on Antigravity.
+
+For example, a direct request for `gpt-6.3-astra` tries Codex first and then
+any other provider advertising that exact ID. If the only available provider
+is Codex, the route stays on Codex. A request for Neon that falls back to
+Astra can continue to Opus because Neon lists Opus as its next fallback.
 
 Same-model provider changes keep the client's alias for payload rules and usage
 reporting. After a model change, the fallback ID takes its place so rules for
@@ -93,7 +102,9 @@ excludes a credential.
 A switch can follow a pre-output quota rejection, HTTP 429, or lack of a usable
 login. Other client errors, server errors, transport failures, cancellation, and
 terminal stop or continuity decisions do not trigger model routing. Once a
-stream has returned output, it is never replayed. A successful switch logs the
+stream has returned output, it is never replayed. A non-quota error during
+stream startup also ends the routed request, so the handler cannot restart
+the chain on an error such as a 403 or 503. A successful switch logs the
 requested model, serving model and provider, and reason.
 
 Unmatched requests, pinned logins, credential-bound continuations, forced

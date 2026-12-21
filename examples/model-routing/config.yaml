@@ -12,19 +12,36 @@ model-routing:
   low-quota-percent: 10
   recover-quota-percent: 15
   routes:
+    # Omit providers to try the native provider first, then others serving the same ID.
     - model: gemini-4-neon
       fallbacks:
         - model: gpt-6.3-astra
         - model: claude-opus-5-5
-        # Optional distinct ID, only if advertised by this provider
-        # - model: claude-opus-5-5-high
-        #   providers: [antigravity]
+        - model: claude-opus-5-5-high
+          providers: [antigravity]
+    - model: gemini-4-neon-xhigh
+      fallbacks:
+        - model: gpt-6.3-astra
+        - model: claude-opus-5-5
+        - model: claude-opus-5-5-high
+          providers: [antigravity]
     - model: gemini-3.8-flash-tiered
       fallbacks:
         - model: claude-sonnet-5-5
-        # - model: claude-sonnet-5-5-high
-        #   providers: [antigravity]
+        - model: claude-sonnet-5-5-high
+          providers: [antigravity]
     - model: gpt-6-luna
       fallbacks:
         - model: claude-haiku-5-5
         - model: gemini-3.8-flash-tiered
+    # Direct Astra requests can switch providers while keeping the model.
+    - model: gpt-6.3-astra
+    # Antigravity advertises these Claude variants under distinct IDs.
+    - model: claude-opus-5-5
+      fallbacks:
+        - model: claude-opus-5-5-high
+          providers: [antigravity]
+    - model: claude-sonnet-5-5
+      fallbacks:
+        - model: claude-sonnet-5-5-high
+          providers: [antigravity]

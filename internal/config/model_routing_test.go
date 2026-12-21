@@ -156,10 +156,17 @@ func TestModelRoutingDisabledExampleChains(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	opusHigh := ModelRouteTarget{Model: "claude-opus-5-5-high", Providers: []string{"antigravity"}}
+	sonnetHigh := ModelRouteTarget{Model: "claude-sonnet-5-5-high", Providers: []string{"antigravity"}}
+	neonFallbacks := []ModelRouteTarget{{Model: "gpt-6.3-astra"}, {Model: "claude-opus-5-5"}, opusHigh}
 	want := []ModelRoute{
-		{Model: "gemini-4-neon", Fallbacks: []ModelRouteTarget{{Model: "gpt-6.3-astra"}, {Model: "claude-opus-5-5"}}},
-		{Model: "gemini-3.8-flash-tiered", Fallbacks: []ModelRouteTarget{{Model: "claude-sonnet-5-5"}}},
+		{Model: "gemini-4-neon", Fallbacks: neonFallbacks},
+		{Model: "gemini-4-neon-xhigh", Fallbacks: neonFallbacks},
+		{Model: "gemini-3.8-flash-tiered", Fallbacks: []ModelRouteTarget{{Model: "claude-sonnet-5-5"}, sonnetHigh}},
 		{Model: "gpt-6-luna", Fallbacks: []ModelRouteTarget{{Model: "claude-haiku-5-5"}, {Model: "gemini-3.8-flash-tiered"}}},
+		{Model: "gpt-6.3-astra"},
+		{Model: "claude-opus-5-5", Fallbacks: []ModelRouteTarget{opusHigh}},
+		{Model: "claude-sonnet-5-5", Fallbacks: []ModelRouteTarget{sonnetHigh}},
 	}
 	if cfg.ModelRouting.Enabled || !reflect.DeepEqual(cfg.ModelRouting.Routes, want) {
 		t.Fatalf("expected a disabled example with ordered routes, got %#v", cfg.ModelRouting)
