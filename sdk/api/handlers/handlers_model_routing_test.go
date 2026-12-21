@@ -8,7 +8,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -17,12 +19,14 @@ import (
 
 type modelRoutingHandlerExecutor struct {
 	explicitAutoStubExecutor
-	err error
+	err            error
+	requestedModel string
 }
 
-func (e *modelRoutingHandlerExecutor) Execute(ctx context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+func (e *modelRoutingHandlerExecutor) Execute(ctx context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
 	coreexecutor.MarkUpstreamAttempt(ctx)
 	e.models = append(e.models, req.Model)
+	e.requestedModel = helps.PayloadRequestedModel(opts, "")
 	if e.err != nil {
 		return coreexecutor.Response{}, e.err
 	}
@@ -132,6 +136,26 @@ func TestModelRoutingForcedProviderAlsoExemptOnBootstrapRetry(t *testing.T) {
 	if errMsg == nil || errMsg.StatusCode != http.StatusTooManyRequests || len(target.models) != 0 ||
 		!slices.Equal(source.models, []string{"route-source", "route-source"}) {
 		t.Fatalf("source calls = %v, target calls = %v, error = %+v", source.models, target.models, errMsg)
+	}
+}
+
+func TestModelRoutingHandlerFallbackPayloadRules(t *testing.T) {
+	h, source, target := newModelRoutingHandler(t, "partner", 0, true)
+	_, errMsg := h.ExecuteProtocolWithAuthManager(context.Background(), ProtocolExecutionRequest{
+		Model: "route-source(high)", EntryProtocol: "openai", ExitProtocol: "openai",
+		Body: []byte(`{"model":"route-source(high)"}`),
+	})
+	if errMsg != nil || source.requestedModel != "route-source(high)" || target.requestedModel != "route-target(high)" {
+		t.Fatalf("payload rule aliases = %q and %q, error = %+v", source.requestedModel, target.requestedModel, errMsg)
+	}
+	cfg := &sdkconfig.Config{Payload: sdkconfig.PayloadConfig{Override: []sdkconfig.PayloadRule{
+		{Models: []sdkconfig.PayloadModelRule{{Name: "route-source"}}, Params: map[string]any{"source_only": true}},
+		{Models: []sdkconfig.PayloadModelRule{{Name: "route-target"}}, Params: map[string]any{"target_only": true}},
+	}}}
+	doc := ojson.NewDocString("{}")
+	helps.ApplyPayloadConfigWithRootDoc(cfg, "route-target", "openai", "", doc, nil, target.requestedModel, "")
+	if doc.Get("source_only").Exists() || !doc.Get("target_only").Bool() {
+		t.Fatalf("fallback payload matched the wrong rules: %s", doc.String())
 	}
 }
 

@@ -140,14 +140,21 @@ func TestModelRoutingNativeThenAllSameModelLogins(t *testing.T) {
 	for _, id := range []string{"native-a", "native-b", "partner-a", "partner-b"} {
 		r.fail[id] = modelRouteQuotaError()
 	}
-	r.before = func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, opts cliproxyexecutor.Options) {
-		if got := opts.Metadata[cliproxyexecutor.RequestedModelMetadataKey]; got != model+"(high)" {
-			t.Fatalf("requested model = %v", got)
+	const alias = "client-alias(high)"
+	metadata := map[string]any{cliproxyexecutor.RequestedModelMetadataKey: alias}
+	r.before = func(_ context.Context, _ *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) {
+		want := alias
+		if req.Model == "claude-opus-5-5(high)" {
+			want = req.Model
+		}
+		if got := opts.Metadata[cliproxyexecutor.RequestedModelMetadataKey]; got != want {
+			t.Fatalf("requested model for %q = %v, want %q", req.Model, got, want)
 		}
 	}
-	got := r.execute(model+"(high)", "xai", "partner", "other", "codex", "PARTNER")
-	if got != "claude-opus-5-5(high)" {
-		t.Fatalf("served model = %q", got)
+	resp, err := r.manager.Execute(context.Background(), []string{"xai", "partner", "other", "codex", "PARTNER"},
+		cliproxyexecutor.Request{Model: model + "(high)"}, cliproxyexecutor.Options{Metadata: metadata})
+	if err != nil || string(resp.Payload) != "claude-opus-5-5(high)" || metadata[cliproxyexecutor.RequestedModelMetadataKey] != alias {
+		t.Fatalf("served model = %q, caller metadata = %v, error = %v", resp.Payload, metadata, err)
 	}
 	r.wantCalls("native-a@gpt-6.3-astra(high)", "native-b@gpt-6.3-astra(high)", "partner-a@gpt-6.3-astra(high)", "partner-b@gpt-6.3-astra(high)", "fallback@claude-opus-5-5(high)")
 }
@@ -286,6 +293,18 @@ func TestModelRoutingStrictSkipsOnlyLowCredentials(t *testing.T) {
 	r.login("fallback", "partner", "gpt-6.3-astra")
 	r.execute(model, "claude")
 	r.wantCalls("healthy@" + model)
+}
+
+func TestModelRoutingRelaxedRevisitsPartlyLowProvider(t *testing.T) {
+	const model = "gpt-6-luna"
+	r := newModelRouteTest(t, model, "claude-haiku-5-5")
+	r.add(&Auth{ID: "low", Provider: "codex", Attributes: map[string]string{"priority": "100"},
+		Quota: observedModelQuota("codex", time.Now(), map[string]string{"x-codex-primary-used-percent": "95"})}, model)
+	r.login("healthy", "codex", model)
+	r.login("fallback", "claude", "claude-haiku-5-5")
+	r.fail["healthy"], r.fail["fallback"] = modelRouteQuotaError(), modelRouteQuotaError()
+	r.execute(model, "codex")
+	r.wantCalls("healthy@"+model, "fallback@claude-haiku-5-5", "low@"+model)
 }
 
 func TestModelRoutingAllLowUsesRelaxedOrderWithoutExhausted(t *testing.T) {
