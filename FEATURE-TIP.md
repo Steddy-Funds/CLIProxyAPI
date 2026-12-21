@@ -8,6 +8,7 @@
 | PR | Change | Configuration |
 | --- | --- | --- |
 | [#1](https://github.com/Steddy-Funds/CLIProxyAPI/pull/1) | Provider selection and quota-based model fallbacks | [Routing guide](docs/model-routing.md) and [disabled example](examples/model-routing/config.yaml) |
+| [#2](https://github.com/Steddy-Funds/CLIProxyAPI/pull/2) | Claude Opus and Sonnet 5.6 | Default catalogs and request handling. Existing routes stay unchanged. |
 
 ## Updating the fork
 
