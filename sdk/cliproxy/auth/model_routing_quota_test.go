@@ -76,7 +76,7 @@ func TestModelRoutingRemainingPercent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quota := observedModelQuota(tc.provider, now.Add(-time.Minute), tc.signals)
-			got, known := remainingPercent(tc.provider, quota, now)
+			got, known := headerRemainingPercent(tc.provider, quota, now)
 			if known != tc.known || got != tc.want {
 				t.Fatalf("remainingPercent = %v, %v; want %v, %v", got, known, tc.want, tc.known)
 			}
@@ -105,7 +105,7 @@ func TestModelRoutingQuotaHysteresis(t *testing.T) {
 					}
 				}
 				auth.Quota = observedModelQuota(provider, now, signals)
-				if got := tracker.isLow(auth, now, 10, 15); got != wantLow {
+				if got := tracker.isLow(auth, "", now, 10, 15); got != wantLow {
 					t.Fatalf("credential %s used %v%%: low = %v, want %v", auth.ID, used, got, wantLow)
 				}
 			}
@@ -118,7 +118,7 @@ func TestModelRoutingQuotaHysteresis(t *testing.T) {
 			observe(a, -1, false)
 			observe(a, 88, false)
 			observe(a, 98, true)
-			if tracker.isLow(a, now.Add(time.Minute), 10, 15) {
+			if tracker.isLow(a, "", now.Add(time.Minute), 10, 15) {
 				t.Fatal("expired window left credential low")
 			}
 		})

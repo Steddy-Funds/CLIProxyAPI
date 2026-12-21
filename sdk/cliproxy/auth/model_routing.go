@@ -206,7 +206,14 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 			continue
 		}
 		view.usable++
-		if m.modelRouteQuota.isLow(auth, now, plan.low, plan.recoverAbove) {
+		scope := ""
+		if step.provider == "antigravity" {
+			// Mirror the executor's catalog selection using only the model suffix.
+			level := thinking.RequestedAntigravityThinkingLevel(nil, opts.SourceFormat.String(), model)
+			selected := SelectAntigravityModel(ctx, auth, thinking.ParseSuffix(model).ModelName, string(level), m.runtimeConfigSnapshot())
+			scope = strings.ToLower(strings.TrimSpace(selected.ID))
+		}
+		if m.modelRouteQuota.isLow(auth, scope, now, plan.low, plan.recoverAbove) {
 			view.lowIDs = append(view.lowIDs, auth.ID)
 		}
 	}
