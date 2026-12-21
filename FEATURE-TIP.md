@@ -1,0 +1,18 @@
+# CPA fork
+
+`main` mirrors [upstream](https://github.com/router-for-me/CLIProxyAPI).
+`akiva/feature-tip` is the release branch for the single server binary.
+
+## Features
+
+| PR | Change | Configuration |
+| --- | --- | --- |
+| [#1](https://github.com/Steddy-Funds/CLIProxyAPI/pull/1) | Provider selection and quota-based model fallbacks | [Routing guide](docs/model-routing.md) and [disabled example](examples/model-routing/config.yaml) |
+
+## Updating the fork
+
+1. Fetch upstream tags and main. Fast-forward the fork's main to upstream main. Verify the newest stable release tag directly against upstream before merging or deploying.
+2. Start independent changes from the current upstream base. Keep one feature per branch. Target this fork's `akiva/feature-tip` with a PR. Note any dependency on earlier fork changes.
+3. Bring new upstream releases into the tip with a merge. Resolve integration conflicts on the tip. Keep the feature branches independent.
+4. Run the affected package tests, vet and build the server. Merge reviewed, passing PRs with a merge commit so each feature can be reverted individually. Update this table when the feature set changes.
+5. Build the gateway with plugin support from the tested tip. Embed the upstream release version and the tip commit in the binary. Smoke-test the image before deployment. Check the running process for both values and verify inference through the client endpoints after rollout.
