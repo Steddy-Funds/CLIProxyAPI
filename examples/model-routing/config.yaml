@@ -16,26 +16,17 @@ model-routing:
     - model: gemini-4-neon
       fallbacks:
         - model: gpt-6.3-astra
-        - model: claude-opus-5-6
-        - model: claude-opus-5-6-high
-          providers: [antigravity]
         - model: claude-opus-5-5
         - model: claude-opus-5-5-high
           providers: [antigravity]
     - model: gemini-4-neon-xhigh
       fallbacks:
         - model: gpt-6.3-astra
-        - model: claude-opus-5-6
-        - model: claude-opus-5-6-high
-          providers: [antigravity]
         - model: claude-opus-5-5
         - model: claude-opus-5-5-high
           providers: [antigravity]
     - model: gemini-3.8-flash-tiered
       fallbacks:
-        - model: claude-sonnet-5-6
-        - model: claude-sonnet-5-6-high
-          providers: [antigravity]
         - model: claude-sonnet-5-5
         - model: claude-sonnet-5-5-high
           providers: [antigravity]
@@ -45,21 +36,7 @@ model-routing:
         - model: gemini-3.8-flash-tiered
     # Direct Astra requests can switch providers while keeping the model.
     - model: gpt-6.3-astra
-    # Skip each Antigravity variant unless the provider serves its exact ID.
-    - model: claude-opus-5-6
-      fallbacks:
-        - model: claude-opus-5-6-high
-          providers: [antigravity]
-        - model: claude-opus-5-5
-        - model: claude-opus-5-5-high
-          providers: [antigravity]
-    - model: claude-sonnet-5-6
-      fallbacks:
-        - model: claude-sonnet-5-6-high
-          providers: [antigravity]
-        - model: claude-sonnet-5-5
-        - model: claude-sonnet-5-5-high
-          providers: [antigravity]
+    # Antigravity advertises these Claude variants under distinct IDs.
     - model: claude-opus-5-5
       fallbacks:
         - model: claude-opus-5-5-high
