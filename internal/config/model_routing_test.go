@@ -41,12 +41,14 @@ model-routing:
   routes:
     - model: "   "
     - model: GroK-test
+    - model: grok-family/variant
     - model: "  Gemini-4-neon  "
       providers: [" GEMINI ", " ", XAi, vertex, gemini]
       fallbacks:
         - model: ""
         - model: grok
         - model: proxy/grok-test
+        - model: Grok/alternate
         - model: disallowed
           providers: [xai]
         - model: " gpt-6.3-astra "
