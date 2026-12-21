@@ -62,7 +62,8 @@ func normalizeModelRouteTarget(target ModelRouteTarget) ModelRouteTarget {
 	if model == "" {
 		return ModelRouteTarget{}
 	}
-	if strings.HasPrefix(strings.ToLower(model[strings.LastIndexByte(model, '/')+1:]), "grok") {
+	lower := strings.ToLower(model)
+	if strings.HasPrefix(lower, "grok") || strings.HasPrefix(lower[strings.LastIndexByte(lower, '/')+1:], "grok") {
 		log.Warn("model-routing: ignoring excluded Grok model")
 		return ModelRouteTarget{}
 	}
