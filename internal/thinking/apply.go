@@ -447,6 +447,12 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, inputItems []ojson.Resu
 		}).Debug("thinking: config from model suffix |")
 	} else {
 		config = sourceConfig
+		// Sonnet 5.5 clients may carry between_tools into a 5.6 request.
+		// Treat it as an off request so adaptive-only models use low effort.
+		if providerFormat == "claude" && docValid && doc.Get("thinking.type").String() == "between_tools" &&
+			(modelInfo.ID == "claude-opus-5-6" || modelInfo.ID == "claude-sonnet-5-6") {
+			config = ThinkingConfig{Mode: ModeNone}
+		}
 		if !hasThinkingConfig(config) && !updatesChanged && modelInfoResolved && len(sourceBody) > 0 {
 			config = extractSourceThinkingConfig(sourceBody, fromFormat)
 		}

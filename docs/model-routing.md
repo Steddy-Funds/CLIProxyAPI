@@ -23,20 +23,29 @@ model-routing:
       providers: []
       fallbacks:
         - model: gpt-6.3-astra
+        - model: claude-opus-5-6
+        - model: claude-opus-5-6-high
+          providers: [antigravity]
         - model: claude-opus-5-5
-          providers: [claude]
+        - model: claude-opus-5-5-high
+          providers: [antigravity]
 ```
 
 The first matching route wins. Matching ignores case and a trailing thinking
 suffix. A request for `gemini-4-neon(high)` carries `(high)` to every step.
 Fallbacks are ordered, literal model IDs. A fallback does not expand another
 route's chain. For example, a route ending in `gemini-3.8-flash-tiered` stops
-there even when that model has a separate route to `claude-sonnet-5-5`.
+there even when that model has a separate route to `claude-sonnet-5-6`.
+
 The example covers both `gemini-4-neon` and `gemini-4-neon-xhigh` because
-clients may send either the alias or the upstream ID. It also lists the
-Antigravity variants `claude-opus-5-5-high` and `claude-sonnet-5-5-high`
-explicitly. These are distinct model IDs. Each follows its plain Claude
-counterpart and is eligible only on Antigravity.
+clients may send either the alias or the upstream ID. Neon tries Astra and
+then Opus. Flash tries Sonnet. For both Claude families, the proxy tries
+5.6 first and keeps 5.5 as a fallback. Direct requests for 5.5 stay on 5.5.
+
+For native Claude, request an effort level with a parenthesized suffix such
+as `claude-opus-5-6(high)` or `claude-sonnet-5-6(medium)`. The example lists
+Antigravity's distinct `-high` IDs after the corresponding native IDs.
+The proxy skips each variant unless Antigravity advertises it.
 
 For example, a direct request for `gpt-6.3-astra` tries Codex first and then
 any other provider advertising that exact ID. If the only available provider

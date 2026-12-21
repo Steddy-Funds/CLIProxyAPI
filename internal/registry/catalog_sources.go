@@ -61,6 +61,15 @@ type catalogUpdater struct {
 	fetch           func(context.Context, string) ([]byte, error)
 	fetchWithSource func(context.Context, string) ([]byte, string, error)
 	publish         func([]byte) ([]string, error)
+	publishDefault  func([]byte) ([]string, error)
+}
+
+// Explicit user catalogs remain authoritative, including omitted models.
+func (u *catalogUpdater) publishFromSource(source string, data []byte) ([]string, error) {
+	if u.publishDefault != nil && (source == "" || source == embeddedCatalogSource) {
+		return u.publishDefault(data)
+	}
+	return u.publish(data)
 }
 
 func (u *catalogUpdater) fetchCatalog(ctx context.Context, source string) ([]byte, string, error) {
@@ -159,7 +168,7 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 		u.mu.Unlock()
 		return
 	}
-	changed, errPublish := u.publish(data)
+	changed, errPublish := u.publishFromSource(source, data)
 	if errPublish == nil {
 		u.publishedSeq = seq
 	}
@@ -267,7 +276,7 @@ func (u *catalogUpdater) refreshOnDemandWithProxy(ctx context.Context, fallbackS
 			Refreshed: true,
 		}, nil
 	}
-	changed, errPublish := u.publish(data)
+	changed, errPublish := u.publishFromSource(source, data)
 	if errPublish == nil {
 		u.publishedSeq = seq
 	}
@@ -383,12 +392,23 @@ func validateCatalogBytes(data []byte) error {
 }
 
 func publishCatalogBytes(data []byte) ([]string, error) {
+	return publishModelsCatalog(data, false)
+}
+
+func publishDefaultCatalogBytes(data []byte) ([]string, error) {
+	return publishModelsCatalog(data, true)
+}
+
+func publishModelsCatalog(data []byte, defaults bool) ([]string, error) {
 	var parsed staticModelsJSON
 	if errUnmarshal := json.Unmarshal(data, &parsed); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
 	if errValidate := validateModelsCatalog(&parsed); errValidate != nil {
 		return nil, errValidate
+	}
+	if defaults {
+		addClaude56Defaults(&parsed)
 	}
 	modelsCatalogStore.mu.Lock()
 	old := modelsCatalogStore.data
@@ -414,6 +434,7 @@ func dynamicCatalogFetcherWithSource(embedded []byte, urls *[]string, validate f
 var generalCatalogUpdater = &catalogUpdater{
 	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedModelsJSON, &modelsURLs, validateCatalogBytes),
 	publish:         publishCatalogBytes,
+	publishDefault:  publishDefaultCatalogBytes,
 }
 var codexCatalogUpdater = &catalogUpdater{
 	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedCodexClientModelsJSON, &codexClientModelsURLs, ValidateCodexClientModelsJSON),

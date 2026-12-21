@@ -158,13 +158,26 @@ func TestModelRoutingDisabledExampleChains(t *testing.T) {
 	}
 	opusHigh := ModelRouteTarget{Model: "claude-opus-5-5-high", Providers: []string{"antigravity"}}
 	sonnetHigh := ModelRouteTarget{Model: "claude-sonnet-5-5-high", Providers: []string{"antigravity"}}
-	neonFallbacks := []ModelRouteTarget{{Model: "gpt-6.3-astra"}, {Model: "claude-opus-5-5"}, opusHigh}
+	opusFallbacks := []ModelRouteTarget{
+		{Model: "claude-opus-5-6-high", Providers: []string{"antigravity"}},
+		{Model: "claude-opus-5-5"},
+		opusHigh,
+	}
+	sonnetFallbacks := []ModelRouteTarget{
+		{Model: "claude-sonnet-5-6-high", Providers: []string{"antigravity"}},
+		{Model: "claude-sonnet-5-5"},
+		sonnetHigh,
+	}
+	neonFallbacks := append([]ModelRouteTarget{{Model: "gpt-6.3-astra"}, {Model: "claude-opus-5-6"}}, opusFallbacks...)
+	flashFallbacks := append([]ModelRouteTarget{{Model: "claude-sonnet-5-6"}}, sonnetFallbacks...)
 	want := []ModelRoute{
 		{Model: "gemini-4-neon", Fallbacks: neonFallbacks},
 		{Model: "gemini-4-neon-xhigh", Fallbacks: neonFallbacks},
-		{Model: "gemini-3.8-flash-tiered", Fallbacks: []ModelRouteTarget{{Model: "claude-sonnet-5-5"}, sonnetHigh}},
+		{Model: "gemini-3.8-flash-tiered", Fallbacks: flashFallbacks},
 		{Model: "gpt-6-luna", Fallbacks: []ModelRouteTarget{{Model: "claude-haiku-5-5"}, {Model: "gemini-3.8-flash-tiered"}}},
 		{Model: "gpt-6.3-astra"},
+		{Model: "claude-opus-5-6", Fallbacks: opusFallbacks},
+		{Model: "claude-sonnet-5-6", Fallbacks: sonnetFallbacks},
 		{Model: "claude-opus-5-5", Fallbacks: []ModelRouteTarget{opusHigh}},
 		{Model: "claude-sonnet-5-5", Fallbacks: []ModelRouteTarget{sonnetHigh}},
 	}
