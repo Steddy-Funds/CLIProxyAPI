@@ -232,6 +232,7 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 		return false
 	}
 	s.applyDiscoveryConfigContext(ctx, cfg)
+	s.applyUsageHistoryConfig(cfg)
 	if s.kvStoreManaged.Load() {
 		if errKV := s.applyKVStoreConfig(cfg); errKV != nil {
 			log.Warnf("local kv store hot-reload did not take effect: %v", errKV)

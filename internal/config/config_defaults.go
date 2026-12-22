@@ -12,4 +12,10 @@ const (
 	DefaultKVStoreSyncMode       = KVStoreSyncModeSync
 	DefaultKVStoreSyncInterval   = 5 * time.Second
 	MinKVStoreSyncInterval       = 100 * time.Millisecond
+	DefaultUsageHistoryDir       = "usage-history"
+	DefaultUsageHistoryInterval  = 5 * time.Minute
+	MinUsageHistoryInterval      = time.Minute
+	MaxUsageHistoryInterval      = 24 * time.Hour
+	DefaultUsageHistoryMaxSizeMB = 32
+	MaxUsageHistoryMaxSizeMB     = 1024
 )

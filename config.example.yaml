@@ -1523,6 +1523,18 @@ observability:
     # Default: 60. Max: 3600.
     redis-usage-queue-retention-seconds: 60
 
+    # Read every Claude, Codex and Antigravity login's usage limits on an interval and
+    # keep the readings, resets and limit hits (docs/usage-history.md). Reads never run
+    # inference and use the login's own proxy.
+    history:
+      enabled: false
+      # How often each login is read: 1m to 24h. Default: 5m.
+      interval: "5m"
+      # Where the log is kept. Default: usage-history in the auth directory.
+      dir: ""
+      # Hard cap on the log's size in MiB, 1 to 1024. The oldest records go first. Default: 32.
+      max-size-mb: 32
+
   # Enable pprof HTTP debug server (host:port). Keep it bound to localhost for safety.
   pprof:
     enable: false

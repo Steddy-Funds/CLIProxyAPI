@@ -585,7 +585,7 @@ proxy-url: old
 func TestV8MigrationPreservesEmptyLegacyContainers(t *testing.T) {
 	for _, section := range []configPath{
 		{"tls", "server.tls"}, {"remote-management", "management"},
-		{"pprof", "observability.pprof"}, {"discovery", "server.discovery"},
+		{"pprof", "observability.pprof"}, {"usage-history", "observability.usage.history"}, {"discovery", "server.discovery"},
 		{"discovery.interfaces", "server.discovery.interfaces"},
 		{"credential-concurrency", "credentials.concurrency"}, {"credential-in-flight", "credentials.in-flight"},
 		{"streaming", "requests.streaming"}, {"payload", "requests.payload"},

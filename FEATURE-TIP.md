@@ -9,6 +9,7 @@
 | --- | --- | --- |
 | [#1](https://github.com/Steddy-Funds/CLIProxyAPI/pull/1) | Provider selection and quota-based model fallbacks | [Routing guide](docs/model-routing.md) and [disabled example](examples/model-routing/config.yaml) |
 | [#2](https://github.com/Steddy-Funds/CLIProxyAPI/pull/2) | Claude Opus and Sonnet 5.6 | Default catalogs and request handling. Existing routes stay unchanged. |
+| [#3](https://github.com/Steddy-Funds/CLIProxyAPI/pull/3) | Usage history: polls every login's usage limits and keeps levels, resets and limit hits | [Usage history](docs/usage-history.md). Off by default. |
 
 ## Updating the fork
 

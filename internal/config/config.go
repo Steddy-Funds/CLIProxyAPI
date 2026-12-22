@@ -73,6 +73,9 @@ type Config struct {
 	// Pprof config controls the optional pprof HTTP debug server.
 	Pprof PprofConfig `yaml:"pprof" json:"pprof"`
 
+	// UsageHistory controls the poller that records every login's usage limits.
+	UsageHistory UsageHistoryConfig `yaml:"usage-history" json:"usage-history,omitzero"`
+
 	// Discovery configures local network mDNS / DNS-SD service advertising.
 	Discovery DiscoveryConfig `yaml:"discovery" json:"discovery"`
 
