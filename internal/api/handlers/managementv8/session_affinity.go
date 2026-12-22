@@ -7,13 +7,15 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagehistory"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 // Handler serves v8-only management operations.
 type Handler struct {
-	authManager *coreauth.Manager
+	authManager  *coreauth.Manager
+	usageHistory *usagehistory.Recorder
 }
 
 // NewHandler creates a v8 management handler bound to authManager.

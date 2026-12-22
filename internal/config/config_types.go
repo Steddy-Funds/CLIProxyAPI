@@ -571,6 +571,37 @@ type PprofConfig struct {
 	Addr string `yaml:"addr" json:"addr"`
 }
 
+// UsageHistoryConfig holds the usage-limit poller's settings. A value out of range
+// falls back to its default or bound, so a typo here never keeps the proxy from starting.
+type UsageHistoryConfig struct {
+	// Enabled turns the poller and its log on.
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// Interval is how often each login is read (Go duration, 1m to 24h, default 5m).
+	Interval string `yaml:"interval,omitempty" json:"interval,omitempty"`
+	// Dir holds the log. Empty means "<auth-dir>/usage-history".
+	Dir string `yaml:"dir,omitempty" json:"dir,omitempty"`
+	// MaxSizeMB is the hard cap on the log's size in MiB (1 to 1024, default 32).
+	MaxSizeMB int `yaml:"max-size-mb,omitempty" json:"max-size-mb,omitempty"`
+}
+
+// EffectiveInterval returns the polling interval within its bounds.
+func (c UsageHistoryConfig) EffectiveInterval() time.Duration {
+	interval, errParse := time.ParseDuration(strings.TrimSpace(c.Interval))
+	if errParse != nil {
+		return DefaultUsageHistoryInterval
+	}
+	return min(max(interval, MinUsageHistoryInterval), MaxUsageHistoryInterval)
+}
+
+// EffectiveMaxBytes returns the log's size cap in bytes within its bounds.
+func (c UsageHistoryConfig) EffectiveMaxBytes() int64 {
+	size := c.MaxSizeMB
+	if size <= 0 {
+		size = DefaultUsageHistoryMaxSizeMB
+	}
+	return int64(min(size, MaxUsageHistoryMaxSizeMB)) << 20
+}
+
 // DiscoveryInterfacesConfig specifies interface inclusion and exclusion rules.
 type DiscoveryInterfacesConfig struct {
 	Include []string `yaml:"include" json:"include"`

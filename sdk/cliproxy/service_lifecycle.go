@@ -139,7 +139,9 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	// handlers no longer depend on legacy clients; pass nil slice initially
-	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, s.serverOptions...)
+	s.usageHistory = s.newUsageHistory()
+	serverOptions := append([]api.ServerOption{api.WithUsageHistory(s.usageHistory)}, s.serverOptions...)
+	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, serverOptions...)
 	s.syncPluginRuntimeConfig(ctx)
 	if homeEnabled {
 		s.configRuntimeMu.Lock()
@@ -197,6 +199,7 @@ func (s *Service) Run(ctx context.Context) error {
 	currentCfg := s.currentConfig()
 	s.applyPprofConfig(currentCfg)
 	s.applyDiscoveryConfig(currentCfg)
+	s.applyUsageHistoryConfig(currentCfg)
 	s.configRuntimeMu.Unlock()
 
 	if s.hooks.OnAfterStart != nil {
@@ -377,6 +380,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 			s.authQueueStop = nil
 		}
 
+		s.usageHistory.Apply(nil) // stop polling now; the wait for it is last
+
 		if errShutdownPprof := s.shutdownPprof(ctx); errShutdownPprof != nil {
 			log.Errorf("failed to stop pprof server: %v", errShutdownPprof)
 			if shutdownErr == nil {
@@ -445,6 +450,11 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 		s.shutdownAntigravitySnapshotTracking()
 		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
+
+		// Last, so a poll that is slow to stop takes no time from the server's drain.
+		if errShutdownHistory := s.usageHistory.Shutdown(ctx); errShutdownHistory != nil {
+			log.Warnf("usage history: still stopping at shutdown: %v", errShutdownHistory)
+		}
 	})
 	return errors.Join(refreshErr, shutdownErr)
 }
