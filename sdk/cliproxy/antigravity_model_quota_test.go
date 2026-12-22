@@ -31,7 +31,7 @@ func TestAntigravityModelQuotaPublication(t *testing.T) {
 	antigravityNowFunc = func() time.Time { return now }
 	t.Cleanup(func() { antigravityNowFunc, http.DefaultTransport = oldNow, transport })
 	calls := 0
-	body := `{"models":{"gemini-3.8-flash-tiered":{"quotaInfo":{"remainingFraction":0.05}}}}`
+	body := `{"models":{"gemini-3.8-flash-tiered":{"quotaInfo":{"remainingFraction":0.02}}}}`
 	http.DefaultTransport = antigravityReviewTransport(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if req.URL.Path != antigravityModelsPath {
@@ -79,7 +79,7 @@ func TestAntigravityModelQuotaPublication(t *testing.T) {
 
 	// Delayed publication and repeated cache hits must retain the original age.
 	_, old := svc.fetchAntigravityModelCapabilityHints(ctx, auth)
-	if old.modelQuota[model].RemainingFraction != .05 || !old.updatedAt.Equal(now) {
+	if old.modelQuota[model].RemainingFraction != .02 || !old.updatedAt.Equal(now) {
 		t.Fatalf("probe lost quota or observation time: %+v, %v", old.modelQuota, old.updatedAt)
 	}
 	now = time.Now()

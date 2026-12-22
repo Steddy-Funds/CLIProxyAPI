@@ -263,3 +263,61 @@ func TestModelRoutingWindowLeavesNoStateForAnother(t *testing.T) {
 		}
 	}
 }
+
+// x-codex-limit-reached covers the login, not a window: it is the fullest one that was refused.
+func TestModelRoutingCodexLimitReachedIsOfTheFullestWindow(t *testing.T) {
+	observed := time.Unix(1800000000, 0)
+	reserve := quotaReserve{low: 3, recoverAbove: 5, resetSoon: 12 * time.Hour}
+	signals := func(more map[string]string) map[string]string {
+		all := map[string]string{
+			"x-codex-limit-reached":        "true",
+			"x-codex-primary-used-percent": "100", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-after-seconds": "7200",
+		}
+		for name, value := range more {
+			all[name] = value
+		}
+		return all
+	}
+	week := signals(map[string]string{
+		"x-codex-secondary-used-percent": "40", "x-codex-secondary-window-minutes": "10080", "x-codex-secondary-reset-after-seconds": "432000",
+	})
+	empty := signals(map[string]string{"x-codex-secondary-used-percent": "0", "x-codex-secondary-window-minutes": "0"})
+	for _, tc := range []struct {
+		name    string
+		signals map[string]string
+		after   time.Duration
+		want    bool
+	}{
+		{"refused on five hours", week, time.Hour, true},
+		{"five hours reset, week open", week, 3 * time.Hour, false},
+		{"four days on", week, 99 * time.Hour, false},
+		{"empty slot, refused", empty, time.Hour, true},
+		{"empty slot, long after", empty, 1000 * time.Hour, false},
+		{"fullest below its limit", signals(map[string]string{
+			"x-codex-primary-used-percent": "78", "x-codex-secondary-used-percent": "40", "x-codex-secondary-window-minutes": "10080",
+		}), time.Hour, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tracker modelRouteQuota
+			auth := &Auth{ID: "a", Provider: "codex", Quota: observedModelQuota("codex", observed, tc.signals)}
+			if got := tracker.isLow(auth, "", observed.Add(tc.after), reserve); got != tc.want {
+				t.Fatalf("low = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestModelRoutingCodexWeekKeepsItsStateInAnotherSlot(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	reserve := quotaReserve{low: 3, recoverAbove: 5}
+	var tracker modelRouteQuota
+	auth := &Auth{ID: "a", Provider: "codex"}
+	for _, step := range []struct{ slot, used string }{{"secondary", "97"}, {"primary", "96"}} {
+		auth.Quota = observedModelQuota("codex", now, map[string]string{
+			"x-codex-" + step.slot + "-used-percent": step.used, "x-codex-" + step.slot + "-window-minutes": "10080",
+		})
+		if !tracker.isLow(auth, "", now, reserve) {
+			t.Fatalf("week at %s%% in the %s slot is not low", step.used, step.slot)
+		}
+	}
+}

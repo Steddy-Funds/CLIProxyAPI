@@ -62,9 +62,27 @@ func headerQuotaWindows(provider string, quota QuotaState, now time.Time) []quot
 		return nil
 	}
 
+	var used [2]float64
+	fullest := -1
+	for i, prefix := range prefixes {
+		value, errUsed := strconv.ParseFloat(signal(prefix+usageField), 64)
+		used[i] = -1 // not read
+		if errUsed == nil && value >= 0 && !math.IsInf(value, 0) {
+			used[i] = value
+		}
+		reported := used[i] >= 0 || signal(prefix+resetField) != "" || signal(prefix+"reset-after-seconds") != ""
+		if reported && (fullest < 0 || used[i] > used[fullest]) {
+			fullest = i
+		}
+	}
+
 	var windows []quotaWindow
-	for _, prefix := range prefixes {
+	for i, prefix := range prefixes {
 		window := quotaWindow{key: prefix}
+		// A Codex week can move to the other slot, so its length names it.
+		if minutes := signal(prefix + "window-minutes"); minutes != "" {
+			window.key = minutes
+		}
 		if reset, errReset := strconv.ParseInt(signal(prefix+resetField), 10, 64); errReset == nil {
 			if reset <= now.Unix() {
 				continue
@@ -81,16 +99,15 @@ func headerQuotaWindows(provider string, quota QuotaState, now time.Time) []quot
 				}
 			}
 		}
-		used, errUsed := strconv.ParseFloat(signal(prefix+usageField), 64)
-		valid := errUsed == nil && used >= 0 && !math.IsInf(used, 0)
-		// Only Claude sends a status per window.
-		refused := limitReached || strings.EqualFold(signal(prefix+"status"), "rejected")
+		// Codex reports a refusal for the whole login. It is the fullest window's, even
+		// one that has ended since. Claude sends a status per window.
+		refused := limitReached && i == fullest || strings.EqualFold(signal(prefix+"status"), "rejected")
 		switch {
-		case refused && (valid || !window.resetAt.IsZero()):
+		case refused && (used[i] >= 0 || !window.resetAt.IsZero()):
 			window.remaining = 0
-		case valid:
+		case used[i] >= 0:
 			// Providers can report a small overshoot after the last request.
-			window.remaining = 100 - min(100, used*scale)
+			window.remaining = 100 - min(100, used[i]*scale)
 		default:
 			continue
 		}

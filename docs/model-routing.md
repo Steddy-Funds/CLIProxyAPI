@@ -79,7 +79,7 @@ Routing adds no quota polling or extra upstream requests.
 
 | Provider | Signals used |
 | --- | --- |
-| Codex | `x-codex-primary-*` and `x-codex-secondary-*` usage percentages, Unix reset times or reset delays from observation time. An active window with `x-codex-limit-reached: true` has 0% remaining. |
+| Codex | `x-codex-primary-*` and `x-codex-secondary-*` usage percentages, Unix reset times or reset delays from observation time. With `x-codex-limit-reached: true`, the fullest window has 0% remaining until its reset. |
 | Claude | `anthropic-ratelimit-unified-5h-utilization` and `anthropic-ratelimit-unified-7d-utilization` as fractions, with the corresponding Unix `-reset` headers. |
 | Antigravity | `models.<id>.quotaInfo` from the credential's `fetchAvailableModels` catalog. Remaining quota is `remainingFraction` × 100%. A valid `resetTime` alone means 0% remaining. |
 | All other eligible providers | Exhaustion only, through scheduler cooldowns and pre-output quota rejections such as HTTP 429. |
