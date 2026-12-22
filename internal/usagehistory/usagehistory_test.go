@@ -319,6 +319,9 @@ func TestEvents(t *testing.T) {
 		"scheduled, new time comes late": {[]step{{0, "80", due}, {2 * time.Hour, "0", due}, {time.Hour, "1", due.Add(week)}}, "scheduled 7d"},
 		"early, same reset time":         {[]step{{0, "100", due}, {5 * time.Minute, "1", due}, {5 * time.Minute, "2", due}}, "limit 7d, early 7d"},
 		"early, new reset time":          {[]step{{0, "50", due}, {5 * time.Minute, "0", due.Add(week)}}, "early 7d"},
+		"early, already used higher":     {[]step{{0, "10", due}, {5 * time.Minute, "12", due.Add(4 * 24 * time.Hour)}, {5 * time.Minute, "12", due.Add(4 * 24 * time.Hour)}}, "early 7d"},
+		"early, hardly used before":      {[]step{{0, "2", due}, {5 * time.Minute, "0", due.Add(week)}}, "early 7d"},
+		"unused window begins on use":    {[]step{{0, "0", due}, {30 * time.Minute, "5", due.Add(30 * time.Minute)}}, ""},
 		"limit once, and again":          {[]step{{0, "99", due}, {time.Minute, "100", due}, {time.Minute, "99", due}, {time.Minute, "100", due}, {2 * time.Hour, "100", due.Add(week)}}, "limit 7d, scheduled 7d, limit 7d"},
 		"recount and jitter":             {[]step{{0, "50", due}, {time.Minute, "49", due.Add(time.Second)}, {time.Minute, "51", due.Add(-time.Second)}}, ""},
 		"unused window rolls on":         {[]step{{0, "0", due}, {30 * time.Minute, "0", due.Add(30 * time.Minute)}}, ""},
@@ -348,7 +351,8 @@ func TestStaleHeadersMakeNoEvent(t *testing.T) {
 	due := t0.Add(72 * time.Hour)
 	unix := "1767873600" // due
 	w.replies["a"] = claudeAnswer("100", due)
-	p := w.open(t, t.TempDir())
+	dir := t.TempDir()
+	p := w.open(t, dir)
 	w.tick(p, 0)
 	w.replies["a"] = claudeAnswer("1", due) // reset by hand: same reset time
 	w.tick(p, 5*time.Minute)
@@ -357,9 +361,16 @@ func TestStaleHeadersMakeNoEvent(t *testing.T) {
 	// Observed before the reset was seen, read after it.
 	w.auths[0].Quota = claudeHeaders("1.0", unix, w.now.Add(-time.Minute))
 	w.tick(p, 5*time.Minute)
-	// Received after it but still showing the old window: the endpoint settles it.
-	w.auths[0].Quota = claudeHeaders("1.0", unix, w.now.Add(time.Minute))
-	w.tick(p, 5*time.Minute)
+	// Received after it but still showing the old window, at its limit or below: the
+	// endpoint settles it, also after a restart.
+	for _, used := range []string{"1.0", "0.80", "0.80"} {
+		w.auths[0].Quota = claudeHeaders(used, unix, w.now.Add(time.Minute))
+		w.tick(p, 5*time.Minute)
+		if level := p.logins["claude/a"].windows["7d"].used; level != 1 {
+			t.Fatalf("a late %s header set the level to %v", used, level)
+		}
+		p = w.open(t, dir)
+	}
 	if got := summary(all(t, p.store)); got != want {
 		t.Fatalf("events = %q, want %q", got, want)
 	}
@@ -377,6 +388,130 @@ func TestStaleHeadersMakeNoEvent(t *testing.T) {
 	w.tick(p, 10*time.Minute)
 	if got := summary(all(t, p.store)); got != want+", limit 7d" {
 		t.Fatalf("events = %q", got)
+	}
+}
+
+func TestHeadersAreTrustedAgainHoursAfterAReset(t *testing.T) {
+	w := newWorld(login("claude", "a"))
+	due := t0.Add(72 * time.Hour)
+	p := w.open(t, t.TempDir())
+	w.replies["a"] = claudeAnswer("50", due)
+	w.tick(p, 0)
+	w.replies["a"] = claudeAnswer("1", due)
+	w.tick(p, 5*time.Minute)
+	w.tick(p, resetSettle)
+	calls := w.calls["a"]
+	w.auths[0].Quota = claudeHeaders("0.09", "1767873600", w.now.Add(time.Minute))
+	w.tick(p, 5*time.Minute)
+	readings := all(t, p.store, KindReading)
+	if last := readings[len(readings)-1]; w.calls["a"] != calls || last.Unconfirmed || last.Windows[0].UsedPercent != 9 {
+		t.Fatalf("%d more calls, last reading %+v", w.calls["a"]-calls, last)
+	}
+}
+
+// fableAnswer is a week and a Fable week, both due at due.
+func fableAnswer(week, fable string, due time.Time) reply {
+	at := due.Format(time.RFC3339)
+	return reply{status: http.StatusOK, body: `{"seven_day":{"utilization":` + week + `,"resets_at":"` + at + `"},
+		"limits":[{"kind":"weekly_scoped","percent":` + fable + `,"resets_at":"` + at + `","scope":{"model":{"display_name":"Fable"}}}]}`}
+}
+
+func TestEveryWindowOfABusyLoginIsRead(t *testing.T) {
+	w := newWorld(login("claude", "a"))
+	due := t0.Add(72 * time.Hour)
+	w.replies["a"] = fableAnswer("20", "60", due)
+	p := w.open(t, t.TempDir())
+	w.tick(p, 0)
+	w.replies["a"] = fableAnswer("20", "100", due)
+	for range 24 { // two hours of requests to another model, whose headers leave Fable out
+		w.auths[0].Quota = claudeHeaders("0.20", "1767873600", w.now.Add(4*time.Minute))
+		w.tick(p, 5*time.Minute)
+	}
+	if w.calls["a"] != 5 {
+		t.Errorf("%d endpoint reads in two hours, want the first and one every half hour", w.calls["a"])
+	}
+	if got := summary(all(t, p.store)); got != "limit 7d:fable" {
+		t.Errorf("events = %q", got)
+	}
+	// A window the endpoint stopped reporting is not asked for again.
+	w.replies["a"] = claudeAnswer("20", due)
+	calls := w.calls["a"]
+	for range 24 {
+		w.auths[0].Quota = claudeHeaders("0.20", "1767873600", w.now.Add(4*time.Minute))
+		w.tick(p, 5*time.Minute)
+	}
+	if w.calls["a"] != calls+1 {
+		t.Errorf("%d more reads for a window that is gone", w.calls["a"]-calls)
+	}
+}
+
+func TestFailedReadOfAnUnreadWindowKeepsTheHeaders(t *testing.T) {
+	w := newWorld(login("claude", "a"))
+	w.replies["a"] = reply{status: 500}
+	w.auths[0].Quota = claudeHeaders("0.20", "1767873600", t0.Add(-time.Minute))
+	p := w.open(t, t.TempDir())
+	w.tick(p, 0) // never read at the endpoint, so what windows it has is not known
+	records := all(t, p.store)
+	if len(records) != 2 || records[0].Kind != KindReading || records[0].Unconfirmed || records[1].Kind != KindGap {
+		t.Fatalf("records = %+v", records)
+	}
+}
+
+func TestClaudeHeadersNameTheFableWeek(t *testing.T) {
+	quota := claudeHeaders("0.20", "1767873600", t0)
+	quota.Signals["Anthropic-Ratelimit-Unified-7d_oi-Utilization"] = "0.61"
+	quota.Signals["Anthropic-Ratelimit-Unified-7d_oi-Reset"] = "1767873600"
+	quota.Signals["Anthropic-Ratelimit-Unified-7d_oi-Status"] = "rejected"
+	windows := windowsFromSignals("claude", quota)
+	if len(windows) != 2 || windows[1].Name != "7d:fable" || windows[1].UsedPercent != 61 || !windows[1].Limited {
+		t.Fatalf("windows = %+v", windows)
+	}
+}
+
+func TestALimitHitOnlyHeadersShow(t *testing.T) {
+	due := t0.Add(72 * time.Hour)
+	const unix, otherWindow = "1767873600", "1767700800"
+	for name, tc := range map[string]struct {
+		reset        string
+		before, then reply
+		early        bool // an early reset comes before the headers
+		want         string
+	}{
+		"the endpoint is a point behind": {unix, claudeAnswer("98", due), claudeAnswer("99", due), false, "limit 7d"},
+		"the endpoint sees it too":       {unix, claudeAnswer("98", due), claudeAnswer("100", due), false, "limit 7d"},
+		"a reset followed at once":       {unix, claudeAnswer("98", due), claudeAnswer("1", due), false, "limit 7d, early 7d"},
+		"the endpoint is down":           {unix, claudeAnswer("98", due), reply{status: 500}, false, "limit 7d"},
+		"of another window":              {otherWindow, claudeAnswer("98", due), claudeAnswer("99", due), false, ""},
+		"late, from before a reset":      {unix, claudeAnswer("98", due), claudeAnswer("1", due), true, "early 7d"},
+		"real, soon after a reset":       {unix, claudeAnswer("98", due), claudeAnswer("99", due), true, "early 7d, limit 7d"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(login("claude", "a"))
+			p := w.open(t, t.TempDir())
+			w.replies["a"] = tc.before
+			w.tick(p, 0)
+			if tc.early {
+				w.replies["a"] = claudeAnswer("1", due)
+				w.tick(p, 5*time.Minute)
+			}
+			w.replies["a"] = tc.then
+			w.auths[0].Quota = claudeHeaders("0.99", tc.reset, w.now.Add(4*time.Minute))
+			w.auths[0].Quota.Signals["Anthropic-Ratelimit-Unified-7d-Status"] = "rejected"
+			w.tick(p, 5*time.Minute)
+			w.tick(p, 5*time.Minute)
+			if got := summary(all(t, p.store)); got != tc.want {
+				t.Errorf("events = %q, want %q", got, tc.want)
+			}
+			kept := 0
+			for _, rec := range all(t, p.store, KindReading) {
+				if rec.Unconfirmed && rec.Windows[0].Limited {
+					kept++
+				}
+			}
+			if kept != 1 {
+				t.Errorf("the headers are kept %d times", kept)
+			}
+		})
 	}
 }
 

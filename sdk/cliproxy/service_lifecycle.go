@@ -380,9 +380,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 			s.authQueueStop = nil
 		}
 
-		if errShutdownHistory := s.usageHistory.Shutdown(ctx); errShutdownHistory != nil {
-			log.Warnf("usage history: still stopping at shutdown: %v", errShutdownHistory)
-		}
+		s.usageHistory.Apply(nil) // stop polling now; the wait for it is last
 
 		if errShutdownPprof := s.shutdownPprof(ctx); errShutdownPprof != nil {
 			log.Errorf("failed to stop pprof server: %v", errShutdownPprof)
@@ -452,6 +450,11 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 		s.shutdownAntigravitySnapshotTracking()
 		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
+
+		// Last, so a poll that is slow to stop takes no time from the server's drain.
+		if errShutdownHistory := s.usageHistory.Shutdown(ctx); errShutdownHistory != nil {
+			log.Warnf("usage history: still stopping at shutdown: %v", errShutdownHistory)
+		}
 	})
 	return errors.Join(refreshErr, shutdownErr)
 }

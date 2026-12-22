@@ -19,6 +19,9 @@ const (
 
 	claudeHeaderPrefix = "anthropic-ratelimit-unified-"
 	claudeHeaderSuffix = "-utilization"
+	// claudeFableWeek is the headers' name for the week the usage endpoint calls Fable's.
+	// Only responses of Fable models carry it.
+	claudeFableWeek = "7d_oi"
 )
 
 var errNoWindows = errors.New("usage history: the answer holds no usage window")
@@ -55,6 +58,9 @@ func claudeHeaderWindows(signals map[string]string) []Window {
 			continue
 		}
 		window := Window{Name: strings.Replace(key, "_", ":", 1), UsedPercent: used * 100}
+		if key == claudeFableWeek {
+			window.Name = "7d:fable"
+		}
 		window.ResetsAt = unixTime(signals[claudeHeaderPrefix+key+"-reset"])
 		window.Limited = strings.EqualFold(signals[claudeHeaderPrefix+key+"-status"], "rejected")
 		out = append(out, window)

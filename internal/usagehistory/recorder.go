@@ -188,6 +188,11 @@ func (r *Recorder) Shutdown(ctx context.Context) error {
 	select {
 	case <-done:
 		return nil
+	default: // ctx can be used up by now, and the log released long ago
+	}
+	select {
+	case <-done:
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -343,33 +348,44 @@ func (p *poller) readLogin(ctx context.Context, auth *coreauth.Auth, now time.Ti
 		}
 	}()
 
-	var passive []Record
+	// What the headers say, once it is known whether the endpoint answered.
+	passive := func([]Window) []Record { return nil }
 	observed := auth.Quota.ObservedAt.UTC().Truncate(time.Second)
 	if observed.After(state.observedAt) && !observed.After(now) && now.Sub(observed) <= p.interval {
 		if windows := windowsFromSignals(base.Provider, auth.Quota); len(windows) > 0 {
 			reading := base
 			reading.Kind, reading.Source, reading.Windows = KindReading, SourceHeaders, windows
 			reading.ObservedAt = observed
-			// Headers alone never make an event: a late one can show the window before
-			// a reset. The usage endpoint settles it.
-			if !state.contradicts(reading) {
+			// A late header can show the window before a reset, so the usage endpoint
+			// settles what contradicts the last reading.
+			switch {
+			case state.contradicts(reading):
+				reading.Unconfirmed = true
+				passive = func(endpoint []Window) []Record { return append(state.refusals(reading, endpoint), reading) }
+			case !state.unread(now):
 				return []Record{reading}
+			default:
+				passive = func(endpoint []Window) []Record {
+					if endpoint != nil {
+						return nil // the endpoint's reading has all of it
+					}
+					return []Record{reading}
+				}
 			}
-			reading.Unconfirmed = true
-			passive = []Record{reading}
 		}
 	}
 	if now.Before(state.retryAt) {
-		return passive
+		return passive(nil)
 	}
 	windows, errRead := p.readEndpoint(ctx, auth, base.Provider)
 	if errRead != nil {
-		return append(passive, p.gap(base, state, now, errRead))
+		return append(passive(nil), p.gap(base, state, now, errRead))
 	}
 	reading := base
 	reading.Kind, reading.Source, reading.Windows = KindReading, SourceEndpoint, windows
 	reading.ObservedAt = p.now()
-	return append(state.events(reading), reading)
+	records = passive(windows)
+	return append(append(records, state.after(records).events(reading)...), reading)
 }
 
 // readError is a failed read as the log keeps it: a short reason, never the answer

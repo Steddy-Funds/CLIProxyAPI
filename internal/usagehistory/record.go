@@ -51,8 +51,8 @@ type Record struct {
 	Auth       string    `json:"auth"`
 	ObservedAt time.Time `json:"observed_at,omitzero"`
 
-	// Readings. Unconfirmed marks headers that contradict the last reading while
-	// the usage endpoint could not be asked: they make no event.
+	// Readings. Unconfirmed marks headers that contradict the last reading: they set
+	// no level, and make no event but the hit of a limit that refused a request.
 	Source      string   `json:"source,omitzero"`
 	Windows     []Window `json:"windows,omitzero"`
 	Unconfirmed bool     `json:"unconfirmed,omitzero"`
