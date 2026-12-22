@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -489,12 +490,16 @@ func isPreservedPointerBoolPath(path []string) bool {
 	}
 }
 
+var modelRoutingNonzeroDefaults = []string{"low-quota-percent", "recover-quota-percent", "reset-soon-hours"}
+
 func isKnownDefaultValue(path []string, node *yaml.Node) bool {
-	// Explicit zero thresholds override the nonzero model routing defaults.
-	if len(path) == 2 && path[0] == "model-routing" && (path[1] == "low-quota-percent" || path[1] == "recover-quota-percent") {
+	// Explicit zero settings override the nonzero model routing defaults.
+	if len(path) == 2 && path[0] == "model-routing" && slices.Contains(modelRoutingNonzeroDefaults, path[1]) {
 		return false
 	}
-	if len(path) == 1 && path[0] == "model-routing" && (findMapKeyIndex(node, "low-quota-percent") >= 0 || findMapKeyIndex(node, "recover-quota-percent") >= 0) {
+	if len(path) == 1 && path[0] == "model-routing" && slices.ContainsFunc(modelRoutingNonzeroDefaults, func(key string) bool {
+		return findMapKeyIndex(node, key) >= 0
+	}) {
 		return false
 	}
 	if isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) {

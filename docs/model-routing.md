@@ -16,8 +16,9 @@ the routes. Reloading the configuration updates subsequent requests.
 ```yaml
 model-routing:
   enabled: false
-  low-quota-percent: 10
-  recover-quota-percent: 15
+  low-quota-percent: 3
+  recover-quota-percent: 5
+  reset-soon-hours: 12
   routes:
     - model: gemini-4-neon
       providers: []
@@ -78,14 +79,14 @@ Routing adds no quota polling or extra upstream requests.
 
 | Provider | Signals used |
 | --- | --- |
-| Codex | `x-codex-primary-*` and `x-codex-secondary-*` usage percentages, Unix reset times or reset delays from observation time. An active window with `x-codex-limit-reached: true` has 0% remaining. |
+| Codex | `x-codex-primary-*` and `x-codex-secondary-*` usage percentages, Unix reset times or reset delays from observation time. With `x-codex-limit-reached: true`, the fullest window has 0% remaining until its reset. |
 | Claude | `anthropic-ratelimit-unified-5h-utilization` and `anthropic-ratelimit-unified-7d-utilization` as fractions, with the corresponding Unix `-reset` headers. |
 | Antigravity | `models.<id>.quotaInfo` from the credential's `fetchAvailableModels` catalog. Remaining quota is `remainingFraction` × 100%. A valid `resetTime` alone means 0% remaining. |
 | All other eligible providers | Exhaustion only, through scheduler cooldowns and pre-output quota rejections such as HTTP 429. |
 
-For Codex and Claude, the most used active window determines the remaining
-percentage for the whole credential. Usage above 100% counts as 0% remaining.
-Expired windows and model-specific additional limits are ignored.
+For Codex and Claude, any active window that runs low sets the whole credential
+aside. Usage above 100% and a Claude window with `-status: rejected` count as 0%
+remaining. Expired windows and model-specific additional limits are ignored.
 
 Antigravity tracks each upstream model ID separately on each credential.
 Low quota on `gemini-4-neon-xhigh` leaves `gemini-3.8-flash-tiered` and Claude
@@ -101,12 +102,22 @@ demand. Quota is held in memory only. Restoring a catalog at startup leaves
 quota unknown until a fresh fetch. Missing or invalid entries, windows whose
 `resetTime` has passed, and observations older than six hours are unknown.
 
-At or below `low-quota-percent`, the proxy sets the credential aside for the
-affected models. It returns when remaining quota rises **above**
-`recover-quota-percent`. Between the thresholds it keeps its previous state.
-Missing or expired data clears the low state.
+At or below `low-quota-percent` (default 3), the proxy sets the credential aside
+for the affected models. It returns when remaining quota rises **above**
+`recover-quota-percent` (default 5). Between the thresholds it keeps its previous
+state. Missing or expired data clears the low state.
 Both percentages are clamped to 0–100. The recovery threshold is raised to the
 low threshold if necessary.
+
+A window that resets within `reset-soon-hours` (default 12) is not held back: what
+is left of it would be lost at the reset, so it may be used to zero. `0` keeps the
+reserve until the reset, and the setting is clamped to 0–168. The normal mark
+stays when the reset time is unknown. A window with nothing left or refused by
+the provider stays set aside, and so does a login in a scheduler cooldown.
+
+Each window is judged on its own. A 5-hour window is always within 12 hours of its
+reset, so at the default it is used up freely, but it never lifts the reserve of
+a week that is days from its own reset.
 
 The first pass skips low credentials. If no step succeeds and the errors allow
 fallback, the proxy revisits providers where it set aside at least one low

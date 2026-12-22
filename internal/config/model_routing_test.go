@@ -6,20 +6,24 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestModelRoutingDefaultsAndThresholds(t *testing.T) {
 	for _, tc := range []struct {
 		name, settings    string
 		low, recoverAbove float64
+		resetSoon         time.Duration
 	}{
-		{"absent", "", 10, 15},
-		{"explicit zero", "model-routing: {low-quota-percent: 0, recover-quota-percent: 0}", 0, 0},
-		{"clamp bounds", "model-routing: {low-quota-percent: -1, recover-quota-percent: 104}", 0, 100},
-		{"recover below low", "model-routing: {low-quota-percent: 12.5, recover-quota-percent: 5}", 12.5, 12.5},
-		{"implicit recover", "model-routing: {low-quota-percent: 30}", 30, 30},
-		{"implicit low", "model-routing: {recover-quota-percent: 3}", 10, 10},
-		{"non numeric", "model-routing: {low-quota-percent: .nan}", 10, 15},
+		{"absent", "", 3, 5, 12 * time.Hour},
+		{"explicit wins", "model-routing: {low-quota-percent: 10, recover-quota-percent: 15, reset-soon-hours: 1.5}", 10, 15, 90 * time.Minute},
+		{"explicit zero", "model-routing: {low-quota-percent: 0, recover-quota-percent: 0, reset-soon-hours: 0}", 0, 0, 0},
+		{"clamp bounds", "model-routing: {low-quota-percent: -1, recover-quota-percent: 104, reset-soon-hours: -1}", 0, 100, 0},
+		{"recover below low", "model-routing: {low-quota-percent: 12.5, recover-quota-percent: 5}", 12.5, 12.5, 12 * time.Hour},
+		{"implicit recover", "model-routing: {low-quota-percent: 30}", 30, 30, 12 * time.Hour},
+		{"implicit low", "model-routing: {recover-quota-percent: 2}", 3, 3, 12 * time.Hour},
+		{"non numeric", "model-routing: {low-quota-percent: .nan, reset-soon-hours: .nan}", 3, 5, 12 * time.Hour},
+		{"at most a week", "model-routing: {reset-soon-hours: .inf}", 3, 5, 168 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := ParseConfigBytes([]byte("config-version: 8\n" + tc.settings + "\n"))
@@ -29,6 +33,9 @@ func TestModelRoutingDefaultsAndThresholds(t *testing.T) {
 			low, recoverAbove := cfg.ModelRouting.QuotaThresholds()
 			if cfg.ModelRouting.Enabled || low != tc.low || recoverAbove != tc.recoverAbove {
 				t.Fatalf("enabled = %v, thresholds = %v/%v, want false and %v/%v", cfg.ModelRouting.Enabled, low, recoverAbove, tc.low, tc.recoverAbove)
+			}
+			if got := cfg.ModelRouting.ResetSoon(); got != tc.resetSoon {
+				t.Fatalf("reset soon = %v, want %v", got, tc.resetSoon)
 			}
 		})
 	}
@@ -82,6 +89,7 @@ model-routing:
   enabled: true
   low-quota-percent: 9.5
   recover-quota-percent: 16
+  reset-soon-hours: 6
   routes:
     - model: gemini-4-neon
       providers: [gemini, vertex]
@@ -104,9 +112,11 @@ model-routing:
 			cfg.ModelRouting.Enabled = false
 			cfg.ModelRouting.LowQuotaPercent = nil
 			cfg.ModelRouting.RecoverQuotaPercent = nil
+			cfg.ModelRouting.ResetSoonHours = nil
 		case "explicit zero":
 			cfg.ModelRouting.LowQuotaPercent = new(0.0)
 			cfg.ModelRouting.RecoverQuotaPercent = new(0.0)
+			cfg.ModelRouting.ResetSoonHours = new(0.0)
 		}
 		if errSave := SaveConfigPreserveComments(file, cfg); errSave != nil {
 			t.Fatalf("%s: %v", phase, errSave)
@@ -129,18 +139,18 @@ model-routing:
 }
 
 func TestModelRoutingSaveNewZeroThreshold(t *testing.T) {
-	data, _, _, err := renderConfigSave([]byte("config-version: 8\n"), &Config{
-		ModelRouting: ModelRoutingConfig{LowQuotaPercent: new(0.0)},
-	}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := ParseConfigBytes(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if low, _ := cfg.ModelRouting.QuotaThresholds(); low != 0 {
-		t.Fatalf("saved explicit zero as %v: %s", low, data)
+	for _, want := range []ModelRoutingConfig{{LowQuotaPercent: new(0.0)}, {ResetSoonHours: new(0.0)}} {
+		data, _, _, err := renderConfigSave([]byte("config-version: 8\n"), &Config{ModelRouting: want}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := ParseConfigBytes(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(cfg.ModelRouting, want) {
+			t.Fatalf("saved explicit zero as %#v: %s", cfg.ModelRouting, data)
+		}
 	}
 }
 

@@ -12,11 +12,32 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
-// headerRemainingPercent reads only credential-wide windows. Additional Codex limits
+// quotaReserve is the share of a window kept back, in percent remaining.
+type quotaReserve struct {
+	low, recoverAbove float64
+	// resetSoon lifts the reserve of a window that resets within it: what is left
+	// there would be lost.
+	resetSoon time.Duration
+}
+
+// quotaWindow is one active usage window of a credential.
+type quotaWindow struct {
+	key       string // names the window among the credential's others
+	remaining float64
+	resetAt   time.Time // zero when the provider did not say
+}
+
+// reserveLifted reports whether the window may be used up. A window without anything
+// left is exhausted or refused, so its reset time does not matter.
+func (w quotaWindow) reserveLifted(now time.Time, soon time.Duration) bool {
+	return w.remaining > 0 && w.resetAt.After(now) && !w.resetAt.After(now.Add(soon))
+}
+
+// headerQuotaWindows reads only credential-wide windows. Additional Codex limits
 // and Claude model-specific windows need not apply to the requested model.
-func headerRemainingPercent(provider string, quota QuotaState, now time.Time) (float64, bool) {
+func headerQuotaWindows(provider string, quota QuotaState, now time.Time) []quotaWindow {
 	if len(quota.Signals) == 0 {
-		return 0, false
+		return nil
 	}
 	signal := func(name string) string {
 		if value, ok := quota.Signals[http.CanonicalHeaderKey(name)]; ok {
@@ -25,51 +46,74 @@ func headerRemainingPercent(provider string, quota QuotaState, now time.Time) (f
 		return strings.TrimSpace(quota.Signals[name])
 	}
 
-	var windows [2]string
+	var prefixes [2]string
 	var usageField, resetField string
 	var scale float64
 	var limitReached bool
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "codex":
-		windows = [2]string{"x-codex-primary-", "x-codex-secondary-"}
+		prefixes = [2]string{"x-codex-primary-", "x-codex-secondary-"}
 		usageField, resetField, scale = "used-percent", "reset-at", 1
 		limitReached = strings.EqualFold(signal("x-codex-limit-reached"), "true")
 	case "claude":
-		windows = [2]string{"anthropic-ratelimit-unified-5h-", "anthropic-ratelimit-unified-7d-"}
+		prefixes = [2]string{"anthropic-ratelimit-unified-5h-", "anthropic-ratelimit-unified-7d-"}
 		usageField, resetField, scale = "utilization", "reset", 100
 	default:
-		return 0, false
+		return nil
 	}
 
-	maxUsed := -1.0
-	for _, window := range windows {
-		reset, errReset := strconv.ParseInt(signal(window+resetField), 10, 64)
-		if errReset == nil && reset <= now.Unix() {
-			continue
+	var used [2]float64
+	fullest := -1
+	for i, prefix := range prefixes {
+		value, errUsed := strconv.ParseFloat(signal(prefix+usageField), 64)
+		used[i] = -1 // not read
+		if errUsed == nil && value >= 0 && !math.IsInf(value, 0) {
+			used[i] = value
 		}
-		hasReset := errReset == nil
+		reported := used[i] >= 0 || signal(prefix+resetField) != "" || signal(prefix+"reset-after-seconds") != ""
+		if reported && (fullest < 0 || used[i] > used[fullest]) {
+			fullest = i
+		}
+	}
+
+	var windows []quotaWindow
+	for i, prefix := range prefixes {
+		window := quotaWindow{key: prefix}
+		// A Codex week can move to the other slot, so its length names it.
+		if minutes := signal(prefix + "window-minutes"); minutes != "" {
+			window.key = minutes
+		}
+		if reset, errReset := strconv.ParseInt(signal(prefix+resetField), 10, 64); errReset == nil {
+			if reset <= now.Unix() {
+				continue
+			}
+			window.resetAt = time.Unix(reset, 0)
+		}
 		if usageField == "used-percent" && !quota.ObservedAt.IsZero() {
-			if seconds, errSeconds := strconv.ParseInt(signal(window+"reset-after-seconds"), 10, 64); errSeconds == nil {
+			if seconds, errSeconds := strconv.ParseInt(signal(prefix+"reset-after-seconds"), 10, 64); errSeconds == nil {
 				if seconds <= int64(now.Sub(quota.ObservedAt)/time.Second) {
 					continue
 				}
-				hasReset = true
+				if window.resetAt.IsZero() {
+					window.resetAt = quota.ObservedAt.Add(time.Duration(seconds) * time.Second)
+				}
 			}
 		}
-		used, errUsed := strconv.ParseFloat(signal(window+usageField), 64)
-		valid := errUsed == nil && used >= 0 && !math.IsInf(used, 0)
-		if limitReached && (valid || hasReset) {
-			return 0, true
-		}
-		if valid {
+		// Codex reports a refusal for the whole login. It is the fullest window's, even
+		// one that has ended since. Claude sends a status per window.
+		refused := limitReached && i == fullest || strings.EqualFold(signal(prefix+"status"), "rejected")
+		switch {
+		case refused && (used[i] >= 0 || !window.resetAt.IsZero()):
+			window.remaining = 0
+		case used[i] >= 0:
 			// Providers can report a small overshoot after the last request.
-			maxUsed = max(maxUsed, min(100, used*scale))
+			window.remaining = 100 - min(100, used[i]*scale)
+		default:
+			continue
 		}
+		windows = append(windows, window)
 	}
-	if maxUsed < 0 {
-		return 0, false
-	}
-	return 100 - maxUsed, true
+	return windows
 }
 
 // AntigravityModelQuota describes one model's window in fetchAvailableModels.
@@ -85,7 +129,7 @@ type antigravityQuotaSnapshot struct {
 
 type modelRouteQuota struct {
 	mu          sync.Mutex
-	low         map[string]map[string]bool // credential ID -> catalog ID (empty for credential-wide limits)
+	low         map[string]map[string]bool // credential ID -> window key (the catalog ID on Antigravity)
 	antigravity map[string]antigravityQuotaSnapshot
 }
 
@@ -107,7 +151,7 @@ func (m *Manager) SetAntigravityModelQuota(authID string, observedAt time.Time, 
 	// the model disappeared from the replacement catalog.
 	previous := q.antigravity[authID]
 	for model := range q.low[authID] {
-		_, stillActive := previous.remainingPercent(model, observedAt)
+		_, stillActive := previous.window(model, observedAt)
 		if _, present := quota[model]; !present || !stillActive {
 			delete(q.low[authID], model)
 		}
@@ -118,43 +162,53 @@ func (m *Manager) SetAntigravityModelQuota(authID string, observedAt time.Time, 
 	q.antigravity[authID] = antigravityQuotaSnapshot{observedAt: observedAt, models: maps.Clone(quota)}
 }
 
-func (s antigravityQuotaSnapshot) remainingPercent(model string, now time.Time) (float64, bool) {
+func (s antigravityQuotaSnapshot) window(model string, now time.Time) (quotaWindow, bool) {
 	quota, ok := s.models[model]
 	if !ok || s.observedAt.IsZero() || now.Sub(s.observedAt) > 2*registry.ModelsRefreshInterval ||
 		(!quota.ResetAt.IsZero() && !quota.ResetAt.After(now)) {
-		return 0, false
+		return quotaWindow{}, false
 	}
 	if fraction := quota.RemainingFraction; fraction >= 0 && fraction <= 1 {
-		return 100 * fraction, true
+		return quotaWindow{key: model, remaining: 100 * fraction, resetAt: quota.ResetAt}, true
 	}
-	return 0, false
+	return quotaWindow{}, false
 }
 
-func (q *modelRouteQuota) isLow(auth *Auth, scope string, now time.Time, low, recoverAbove float64) bool {
-	remaining, known := headerRemainingPercent(auth.Provider, auth.Quota, now)
+// isLow reports whether the credential is set aside. Every window keeps its own
+// reserve and its own state: one that resets soon says nothing about the others.
+func (q *modelRouteQuota) isLow(auth *Auth, scope string, now time.Time, reserve quotaReserve) bool {
+	windows := headerQuotaWindows(auth.Provider, auth.Quota, now)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	previous := q.low[auth.ID]
+	next := make(map[string]bool)
 	if scope != "" {
-		remaining, known = q.antigravity[auth.ID].remainingPercent(scope, now)
+		windows = nil
+		if window, known := q.antigravity[auth.ID].window(scope, now); known {
+			windows = []quotaWindow{window}
+		}
+		// The credential's other models keep their state.
+		maps.Copy(next, previous)
+		delete(next, scope)
 	}
-	scopes := q.low[auth.ID]
-	switch {
-	case !known || remaining > recoverAbove:
-		delete(scopes, scope)
-		if len(scopes) == 0 {
-			delete(q.low, auth.ID)
+	low := false
+	for _, window := range windows {
+		if window.reserveLifted(now, reserve.resetSoon) || window.remaining > reserve.recoverAbove ||
+			(window.remaining > reserve.low && !previous[window.key]) {
+			continue
 		}
-	case remaining <= low:
-		if q.low == nil {
-			q.low = make(map[string]map[string]bool)
-		}
-		if scopes == nil {
-			scopes = make(map[string]bool)
-			q.low[auth.ID] = scopes
-		}
-		scopes[scope] = true
+		next[window.key] = true
+		low = true
 	}
-	return scopes[scope]
+	if len(next) == 0 {
+		delete(q.low, auth.ID)
+		return low
+	}
+	if q.low == nil {
+		q.low = make(map[string]map[string]bool)
+	}
+	q.low[auth.ID] = next
+	return low
 }
 
 func (q *modelRouteQuota) forget(id string) {

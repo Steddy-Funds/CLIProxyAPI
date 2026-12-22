@@ -305,8 +305,9 @@ routing:
 # Replace the example IDs with exact names served by your proxy.
 # model-routing:
 #   enabled: false
-#   low-quota-percent: 10
-#   recover-quota-percent: 15
+#   low-quota-percent: 3
+#   recover-quota-percent: 5
+#   reset-soon-hours: 12  # A window this close to its reset may be used to zero. 0 turns it off.
 #   routes:
 #     - model: gemini-example
 #       providers: []  # Discover all providers for this ID, native first.
