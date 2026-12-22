@@ -902,10 +902,13 @@ func NormalizeRoutingStrategy(strategy string) (string, bool) {
 
 // ModelRoutingConfig configures opt-in model and provider failover.
 type ModelRoutingConfig struct {
-	Enabled             bool         `yaml:"enabled" json:"enabled"`
-	LowQuotaPercent     *float64     `yaml:"low-quota-percent,omitempty" json:"low-quota-percent,omitempty"`
-	RecoverQuotaPercent *float64     `yaml:"recover-quota-percent,omitempty" json:"recover-quota-percent,omitempty"`
-	Routes              []ModelRoute `yaml:"routes" json:"routes"`
+	Enabled             bool     `yaml:"enabled" json:"enabled"`
+	LowQuotaPercent     *float64 `yaml:"low-quota-percent,omitempty" json:"low-quota-percent,omitempty"`
+	RecoverQuotaPercent *float64 `yaml:"recover-quota-percent,omitempty" json:"recover-quota-percent,omitempty"`
+	// ResetSoonHours lifts the reserve of a window that resets within this many hours,
+	// so its rest is used up instead of lost. Zero keeps the reserve until the reset.
+	ResetSoonHours *float64     `yaml:"reset-soon-hours,omitempty" json:"reset-soon-hours,omitempty"`
+	Routes         []ModelRoute `yaml:"routes" json:"routes"`
 }
 
 // ModelRoute tries providers for the requested model before its ordered fallback targets.

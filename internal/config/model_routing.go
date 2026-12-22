@@ -4,13 +4,17 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
 
+// maxResetSoonHours is a week, the longest window a provider reports.
+const maxResetSoonHours = 7 * 24
+
 // QuotaThresholds returns the low and recovery lines in percent remaining.
 func (c ModelRoutingConfig) QuotaThresholds() (low, recoverAbove float64) {
-	low, recoverAbove = 10, 15
+	low, recoverAbove = 3, 5
 	if c.LowQuotaPercent != nil {
 		low = *c.LowQuotaPercent
 	}
@@ -20,10 +24,20 @@ func (c ModelRoutingConfig) QuotaThresholds() (low, recoverAbove float64) {
 	return low, recoverAbove
 }
 
+// ResetSoon returns how long before its reset a window's reserve is lifted.
+func (c ModelRoutingConfig) ResetSoon() time.Duration {
+	hours := 12.0
+	if c.ResetSoonHours != nil {
+		hours = *c.ResetSoonHours
+	}
+	return time.Duration(hours * float64(time.Hour))
+}
+
 // Normalize applies the same routing rules to file and SDK configurations.
 func (c *ModelRoutingConfig) Normalize() {
-	c.LowQuotaPercent = normalizeQuotaPercent(c.LowQuotaPercent)
-	c.RecoverQuotaPercent = normalizeQuotaPercent(c.RecoverQuotaPercent)
+	c.LowQuotaPercent = clampSetting(c.LowQuotaPercent, 100)
+	c.RecoverQuotaPercent = clampSetting(c.RecoverQuotaPercent, 100)
+	c.ResetSoonHours = clampSetting(c.ResetSoonHours, maxResetSoonHours)
 	low, recoverAbove := c.QuotaThresholds()
 	if recoverAbove < low {
 		log.Warn("model-routing: raising recover-quota-percent to low-quota-percent")
@@ -50,11 +64,11 @@ func (c *ModelRoutingConfig) Normalize() {
 	c.Routes = routes
 }
 
-func normalizeQuotaPercent(value *float64) *float64 {
+func clampSetting(value *float64, limit float64) *float64 {
 	if value == nil || math.IsNaN(*value) {
 		return nil
 	}
-	return new(min(100, max(0, *value)))
+	return new(min(limit, max(0, *value)))
 }
 
 func normalizeModelRouteTarget(target ModelRouteTarget) ModelRouteTarget {

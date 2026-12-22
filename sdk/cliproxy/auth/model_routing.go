@@ -46,8 +46,8 @@ type modelRouteStep struct {
 }
 
 type modelRoutePlan struct {
-	steps             []modelRouteStep
-	low, recoverAbove float64
+	steps   []modelRouteStep
+	reserve quotaReserve
 }
 
 func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (modelRoutePlan, bool) {
@@ -71,7 +71,8 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 
 	route := cfg.ModelRouting.Routes[i]
 	var plan modelRoutePlan
-	plan.low, plan.recoverAbove = cfg.ModelRouting.QuotaThresholds()
+	plan.reserve.low, plan.reserve.recoverAbove = cfg.ModelRouting.QuotaThresholds()
+	plan.reserve.resetSoon = cfg.ModelRouting.ResetSoon()
 	plan.addModel(req.Model, providers, route.Providers)
 	resolve, _ := ctx.Value(modelRouteResolverKey{}).(func(string) []string)
 	for _, target := range route.Fallbacks {
@@ -213,7 +214,7 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 			selected := SelectAntigravityModel(ctx, auth, thinking.ParseSuffix(model).ModelName, string(level), m.runtimeConfigSnapshot())
 			scope = strings.ToLower(strings.TrimSpace(selected.ID))
 		}
-		if m.modelRouteQuota.isLow(auth, scope, now, plan.low, plan.recoverAbove) {
+		if m.modelRouteQuota.isLow(auth, scope, now, plan.reserve) {
 			view.lowIDs = append(view.lowIDs, auth.ID)
 		}
 	}

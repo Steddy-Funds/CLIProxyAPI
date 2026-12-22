@@ -266,7 +266,7 @@ func TestModelRoutingQuotaSwitchAndRecovery(t *testing.T) {
 		r.manager.MarkResult(ctx, Result{AuthID: "native", Provider: "codex", Model: model, Success: true})
 	}
 	for _, tc := range []struct{ used, want string }{
-		{"", "native"}, {"92", "other"}, {"88", "other"}, {"85", "other"}, {"80", "native"},
+		{"", "native"}, {"96", "native"}, {"97", "other"}, {"96", "other"}, {"95", "other"}, {"94", "native"},
 	} {
 		if tc.used != "" {
 			observe(tc.used)
@@ -288,7 +288,7 @@ func TestModelRoutingStrictSkipsOnlyLowCredentials(t *testing.T) {
 	const model = "claude-opus-5-5"
 	r := newModelRouteTest(t, model, "gpt-6.3-astra")
 	r.add(&Auth{ID: "low", Provider: "claude", Attributes: map[string]string{"priority": "100"},
-		Quota: observedModelQuota("claude", time.Now(), map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.92"})}, model)
+		Quota: observedModelQuota("claude", time.Now(), map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.98"})}, model)
 	r.login("healthy", "claude", model)
 	r.login("fallback", "partner", "gpt-6.3-astra")
 	r.execute(model, "claude")
@@ -299,7 +299,7 @@ func TestModelRoutingRelaxedRevisitsPartlyLowProvider(t *testing.T) {
 	const model = "gpt-6-luna"
 	r := newModelRouteTest(t, model, "claude-haiku-5-5")
 	r.add(&Auth{ID: "low", Provider: "codex", Attributes: map[string]string{"priority": "100"},
-		Quota: observedModelQuota("codex", time.Now(), map[string]string{"x-codex-primary-used-percent": "95"})}, model)
+		Quota: observedModelQuota("codex", time.Now(), map[string]string{"x-codex-primary-used-percent": "98"})}, model)
 	r.login("healthy", "codex", model)
 	r.login("fallback", "claude", "claude-haiku-5-5")
 	r.fail["healthy"], r.fail["fallback"] = modelRouteQuotaError(), modelRouteQuotaError()
