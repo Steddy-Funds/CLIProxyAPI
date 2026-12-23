@@ -124,7 +124,7 @@ a week that is days from its own reset. A week keeps its reserve until its last
 
 ### Free resets
 
-A free reset is one the account's owner can redeem by hand to refill its windows.
+A free reset is one the account's owner can redeem by hand to refill its week.
 A login that has one left keeps nothing back: it is set aside only once a window
 has 0% remaining, whatever the two percentages say, and returns above 0%. A login
 without one keeps the normal reserve. Each login is judged by its own free resets.

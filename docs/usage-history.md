@@ -71,11 +71,13 @@ answer text.
 A window is named by its length, `5h` or `7d`, with a narrower limit's scope after a
 colon: `7d:fable`, `5h:gemini`. A window the provider did not report is absent.
 
-`free_resets` is how many resets the login can redeem by hand right now. Claude: the
-resets left in grants that are usable, not paused and not expired, 0 when the login is not
-eligible. Codex: its available reset credits. It is absent when the answer did not say, as
+`free_resets` is how many resets the login can redeem by hand right now to refill its
+week. Claude: the resets left in grants that clear `seven_day` and are usable, not paused
+and not expired, 0 when the login is not eligible. A grant that clears only other windows
+is not counted. Codex: its `available_count`. It is absent when the answer did not say, as
 in records from before the field existed. `free_resets_until` is the latest expiry among
-those counted, absent when none expires or none is left. Codex gives no expiry.
+those counted, absent when one of them never expires or none is left. Codex gives no
+expiry.
 
 `reset` is one of:
 

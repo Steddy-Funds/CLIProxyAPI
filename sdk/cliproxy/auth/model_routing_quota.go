@@ -128,13 +128,14 @@ type antigravityQuotaSnapshot struct {
 }
 
 // maxFreeResetAge is how long a read of a free reset counts. Reads come at least
-// every half hour, so this outlives a missed one and not a poller that stopped.
+// every half hour and a failed one takes the free reset back at once, so this only
+// ends what a poller that stopped or hangs left behind.
 const maxFreeResetAge = time.Hour
 
 // FreeReset says that a credential had a free usage reset left when it was read.
 type FreeReset struct {
 	ReadAt time.Time
-	Until  time.Time // when the last of them expires, zero when none does
+	Until  time.Time // when the last of them expires, zero when one never does
 }
 
 func (f FreeReset) usable(now time.Time) bool {
@@ -204,7 +205,7 @@ func (s antigravityQuotaSnapshot) window(model string, now time.Time) (quotaWind
 
 // isLow reports whether the credential is set aside. Every window keeps its own
 // reserve and its own state: one that resets soon says nothing about the others. A
-// free reset refills them all, so a credential that has one keeps nothing back.
+// free reset refills the week, so a credential that has one keeps nothing back.
 func (q *modelRouteQuota) isLow(auth *Auth, scope string, now time.Time, reserve quotaReserve) bool {
 	windows := headerQuotaWindows(auth.Provider, auth.Quota, now)
 	q.mu.Lock()

@@ -16,12 +16,17 @@ import (
 )
 
 const (
-	usableGrant   = `{"id":"grant-a","label":"A","resets_total":1,"resets_left":1,"starts_at":"2026-01-01T00:00:00Z","ends_at":null,"paused":false,"usable_now":true,"use_requires_limit":false,"unavailable_reason":null}`
-	redeemedGrant = `{"id":"grant-b","label":"B","resets_total":1,"resets_left":0,"starts_at":"2026-01-01T00:00:00Z","ends_at":null,"paused":false,"usable_now":false,"use_requires_limit":false,"unavailable_reason":"used"}`
+	usableGrant   = `{"id":"grant-a","label":"A","type":"weekly","clears":["seven_day","seven_day_overage_included","seven_day_oauth_apps","seven_day_cowork"],"resets_total":1,"resets_left":1,"starts_at":"2026-01-01T00:00:00Z","ends_at":null,"paused":false,"usable_now":true,"use_requires_limit":false,"unavailable_reason":null}`
+	redeemedGrant = `{"id":"grant-b","label":"B","type":"weekly","clears":["seven_day"],"resets_total":1,"resets_left":0,"starts_at":"2026-01-01T00:00:00Z","ends_at":null,"paused":false,"usable_now":false,"use_requires_limit":false,"unavailable_reason":"used"}` // Its name says more than it does: it leaves the week as it is.
+	fullGrant     = `{"id":"grant-c","label":"C","type":"full","clears":["seven_day_overage_included"],"resets_total":1,"resets_left":1,"starts_at":"2026-01-01T00:00:00Z","ends_at":"2027-03-01T00:00:00Z","paused":false,"usable_now":true,"use_requires_limit":false,"unavailable_reason":null}`
 )
 
 func grants(list ...string) string {
 	return `{"eligible":true,"paused_held":false,"cooldown_until":null,"next_grant_id":"grant-a","grants":[` + strings.Join(list, ",") + `]}`
+}
+
+func clearing(clears string) string {
+	return strings.Replace(fullGrant, `["seven_day_overage_included"]`, clears, 1)
 }
 
 func endingAt(at string) string {
@@ -54,6 +59,15 @@ func TestFreeResetsOfAnAnswer(t *testing.T) {
 	}{
 		{"one of two redeemed", "claude", claudeResets(grants(usableGrant, redeemedGrant)), "1"},
 		{"the latest expiry", "claude", claudeResets(grants(endingAt(`"2026-01-09T00:00:00Z"`), endingAt(`"2026-01-20T10:00:00.4+00:00"`))), "2 until 2026-01-20T10:00:00Z"},
+		{"one expires and one never does", "claude", claudeResets(grants(usableGrant, endingAt(`"2026-01-09T00:00:00Z"`))), "2"},
+		{"never expires, whatever the order", "claude", claudeResets(grants(endingAt(`"2026-01-09T00:00:00Z"`), usableGrant)), "2"},
+		{"one that never expires is redeemed", "claude", claudeResets(grants(redeemedGrant, endingAt(`"2026-01-09T00:00:00Z"`))), "1 until 2026-01-09T00:00:00Z"},
+		{"the last moment a log line can hold", "claude", claudeResets(grants(endingAt(`"9999-12-31T23:59:59.999Z"`))), "1 until 9999-12-31T23:59:59Z"},
+		{"one that leaves the week as it is", "claude", claudeResets(grants(fullGrant)), "0"},
+		{"beside one that clears the week", "claude", claudeResets(grants(fullGrant, endingAt(`"2026-01-09T00:00:00Z"`))), "1 until 2026-01-09T00:00:00Z"},
+		{"clears the week, whatever its type", "claude", claudeResets(grants(clearing(`["seven_day_cowork","seven_day"]`))), "1 until 2027-03-01T00:00:00Z"},
+		{"what it clears is missing or malformed", "claude", claudeResets(grants(strings.Replace(fullGrant, `"clears"`, `"cleared"`, 1),
+			clearing(`null`), clearing(`[]`), clearing(`"seven_day"`), clearing(`{"seven_day":true}`), clearing(`[["seven_day"],7,null]`), clearing(`{"a":"seven_day"}`))), "0"},
 		{"both redeemed", "claude", claudeResets(grants(redeemedGrant, redeemedGrant)), "0"},
 		{"a redeemed grant's expiry says nothing", "claude", claudeResets(grants(strings.Replace(redeemedGrant, `"ends_at":null`, `"ends_at":"2026-01-20T00:00:00Z"`, 1))), "0"},
 		{"no grants", "claude", claudeResets(grants()), "0"},
@@ -194,6 +208,22 @@ func TestOnlyTheLastReadSaysAFreeResetIsLeft(t *testing.T) {
 				t.Fatal("a good read did not bring it back")
 			}
 		})
+	}
+}
+
+// The login is busy again when its retry is due: fresh headers do not put the read off.
+func TestAFailedReadOfABusyLoginIsRetriedOnTime(t *testing.T) {
+	w := newWorld(login("claude", "a"))
+	w.replies["a"] = claudeResets(grants(usableGrant))
+	p := w.open(t, t.TempDir())
+	w.tick(p, 0)
+	w.replies["a"] = reply{status: http.StatusInternalServerError}
+	w.tick(p, 5*time.Minute)
+	w.replies["a"] = claudeResets(grants(usableGrant))
+	w.auths[0].Quota = claudeHeaders("0.5", "1767873600", w.now.Add(5*time.Minute-time.Second))
+	w.tick(p, 5*time.Minute)
+	if len(p.freeResets()) != 1 {
+		t.Fatalf("after %d reads the free reset is still unknown", len(w.seen))
 	}
 }
 

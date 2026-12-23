@@ -109,9 +109,9 @@ func (s *loginState) after(records []Record) *loginState {
 }
 
 // unread reports whether the usage endpoint has to be asked though the headers are
-// fresh: it never was, or the next poll would come too late.
+// fresh: it never answered, its last read failed, or the next poll would come too late.
 func (s *loginState) unread(now time.Time, interval time.Duration) bool {
-	return s.endpointAt.IsZero() || now.Add(interval).Sub(s.endpointAt) > maxUnread
+	return s.endpointAt.IsZero() || s.failures > 0 || now.Add(interval).Sub(s.endpointAt) > maxUnread
 }
 
 // eventOf starts the event a reading shows in one of its windows.

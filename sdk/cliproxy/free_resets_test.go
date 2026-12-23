@@ -41,7 +41,7 @@ func (u *freeResetUpstream) HttpRequest(_ context.Context, auth *coreauth.Auth, 
 		left = "1"
 	}
 	body := `{"five_hour":null,"seven_day":{"utilization":95,"resets_at":"` + time.Now().Add(72*time.Hour).Format(time.RFC3339) + `"},
-		"cedar_ember":{"eligible":true,"grants":[{"id":"grant-a","resets_left":` + left + `,"ends_at":null,"paused":false,"usable_now":true}]}}`
+		"cedar_ember":{"eligible":true,"grants":[{"id":"grant-a","clears":["seven_day"],"resets_left":` + left + `,"ends_at":null,"paused":false,"usable_now":true}]}}`
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 

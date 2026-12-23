@@ -59,7 +59,7 @@ type Record struct {
 	Unconfirmed bool     `json:"unconfirmed,omitzero"`
 
 	// Usage-endpoint readings: the free resets the login can redeem, nil when the
-	// answer did not say, and the latest expiry among them.
+	// answer did not say, and the latest expiry among them, zero when one never expires.
 	FreeResets      *int      `json:"free_resets,omitzero"`
 	FreeResetsUntil time.Time `json:"free_resets_until,omitzero"`
 

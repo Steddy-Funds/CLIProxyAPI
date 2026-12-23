@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,7 +36,7 @@ type usageAnswer struct {
 }
 
 // freeResets are the resets a login can redeem by hand. count is nil when the answer
-// did not say, until is zero when none of them expires.
+// did not say, until is zero when one of them never expires.
 type freeResets struct {
 	count *int
 	until time.Time
@@ -154,34 +155,42 @@ func parseClaudeUsage(body []byte, now time.Time) (usageAnswer, error) {
 	return usageAnswer{windows: windows, freeResets: claudeFreeResets(root.Get("cedar_ember"), now)}, errWindows
 }
 
-// claudeFreeResets counts what the login can redeem now. A grant that can't be read
-// is not counted.
+// claudeFreeResets counts what the login can redeem now to refill its week. A grant
+// that can't be read is not counted.
 func claudeFreeResets(block ojson.Result, now time.Time) freeResets {
 	eligible, grants := block.Get("eligible"), block.Get("grants")
 	if !eligible.IsBool() || !grants.IsArray() {
 		return freeResets{}
 	}
-	var out freeResets
-	total := 0
+	var until time.Time
+	total, lasting := 0, false // lasting: one of them never expires
 	for _, grant := range grants.Array() {
 		left, readable := wholeNumber(grant.Get("resets_left"))
-		if !readable || left == 0 || !eligible.Bool() || grant.Get("usable_now").Type != ojson.True || !isFalseOrAbsent(grant.Get("paused")) {
+		if !readable || left == 0 || !eligible.Bool() || grant.Get("usable_now").Type != ojson.True || !isFalseOrAbsent(grant.Get("paused")) || !clearsWeek(grant.Get("clears")) {
 			continue
 		}
-		if endsAt := grant.Get("ends_at"); endsAt.Exists() && endsAt.Type != ojson.Null {
-			until := isoTime(endsAt.String())
-			if !until.After(now) {
-				continue
-			}
-			if until.After(out.until) {
-				out.until = until
-			}
+		if endsAt := grant.Get("ends_at"); !endsAt.Exists() || endsAt.Type == ojson.Null {
+			lasting = true
+		} else if at := isoTime(endsAt.String()); !at.After(now) {
+			continue
+		} else if at.After(until) {
+			until = at
 		}
 		total += left
 	}
-	out.count = &total
-	out.until = wholeSecond(out.until)
-	return out
+	if lasting {
+		until = time.Time{}
+	}
+	// Cut, not rounded: the end of year 9999 has to stay a time that JSON can hold.
+	return freeResets{count: &total, until: until.UTC().Truncate(time.Second)}
+}
+
+// clearsWeek goes by what a grant clears, not by its type: one of type "full" clears
+// only the overage window.
+func clearsWeek(clears ojson.Result) bool {
+	return clears.IsArray() && slices.ContainsFunc(clears.Array(), func(window ojson.Result) bool {
+		return window.Type == ojson.String && window.String() == "seven_day"
+	})
 }
 
 func isFalseOrAbsent(value ojson.Result) bool {
