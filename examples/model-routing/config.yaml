@@ -9,9 +9,9 @@ oauth:
 
 model-routing:
   enabled: false
-  low-quota-percent: 3
-  recover-quota-percent: 5
-  reset-soon-hours: 12
+  low-quota-percent: 10
+  recover-quota-percent: 15
+  reset-soon-hours: 5
   routes:
     # Omit providers to try the native provider first, then others serving the same ID.
     - model: gemini-4-neon

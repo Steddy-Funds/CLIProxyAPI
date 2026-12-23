@@ -127,10 +127,38 @@ type antigravityQuotaSnapshot struct {
 	models     map[string]AntigravityModelQuota
 }
 
+// maxFreeResetAge is how long a read of a free reset counts. Reads come at least
+// every half hour, so this outlives a missed one and not a poller that stopped.
+const maxFreeResetAge = time.Hour
+
+// FreeReset says that a credential had a free usage reset left when it was read.
+type FreeReset struct {
+	ReadAt time.Time
+	Until  time.Time // when the last of them expires, zero when none does
+}
+
+func (f FreeReset) usable(now time.Time) bool {
+	return now.Sub(f.ReadAt).Abs() <= maxFreeResetAge && (f.Until.IsZero() || f.Until.After(now))
+}
+
 type modelRouteQuota struct {
 	mu          sync.Mutex
 	low         map[string]map[string]bool // credential ID -> window key (the catalog ID on Antigravity)
 	antigravity map[string]antigravityQuotaSnapshot
+	freeResets  map[string]FreeReset
+}
+
+// SetFreeResets replaces what is known about free resets, by credential ID. A
+// credential left out has none, or none that is known: it keeps the normal reserve.
+func (m *Manager) SetFreeResets(resets map[string]FreeReset) {
+	if m == nil {
+		return
+	}
+	resets = maps.Clone(resets)
+	q := &m.modelRouteQuota
+	q.mu.Lock()
+	q.freeResets = resets
+	q.mu.Unlock()
 }
 
 // SetAntigravityModelQuota replaces the credential's in-memory quota at catalog
@@ -175,11 +203,15 @@ func (s antigravityQuotaSnapshot) window(model string, now time.Time) (quotaWind
 }
 
 // isLow reports whether the credential is set aside. Every window keeps its own
-// reserve and its own state: one that resets soon says nothing about the others.
+// reserve and its own state: one that resets soon says nothing about the others. A
+// free reset refills them all, so a credential that has one keeps nothing back.
 func (q *modelRouteQuota) isLow(auth *Auth, scope string, now time.Time, reserve quotaReserve) bool {
 	windows := headerQuotaWindows(auth.Provider, auth.Quota, now)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.freeResets[auth.ID].usable(now) {
+		reserve.low, reserve.recoverAbove = 0, 0
+	}
 	previous := q.low[auth.ID]
 	next := make(map[string]bool)
 	if scope != "" {
@@ -215,5 +247,6 @@ func (q *modelRouteQuota) forget(id string) {
 	q.mu.Lock()
 	delete(q.low, id)
 	delete(q.antigravity, id)
+	delete(q.freeResets, id)
 	q.mu.Unlock()
 }

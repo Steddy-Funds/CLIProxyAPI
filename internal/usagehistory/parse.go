@@ -3,6 +3,7 @@ package usagehistory
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 const (
 	maxWindows    = 32
 	maxNameLength = 64
+	maxCount      = 1 << 20
 
 	claudeHeaderPrefix = "anthropic-ratelimit-unified-"
 	claudeHeaderSuffix = "-utilization"
@@ -25,6 +27,19 @@ const (
 )
 
 var errNoWindows = errors.New("usage history: the answer holds no usage window")
+
+// usageAnswer is what a usage endpoint said about a login.
+type usageAnswer struct {
+	windows    []Window
+	freeResets freeResets
+}
+
+// freeResets are the resets a login can redeem by hand. count is nil when the answer
+// did not say, until is zero when none of them expires.
+type freeResets struct {
+	count *int
+	until time.Time
+}
 
 // windowsFromSignals reads the limits a login's last response headers carried.
 func windowsFromSignals(provider string, quota coreauth.QuotaState) []Window {
@@ -102,10 +117,10 @@ func codexReset(window Window, afterSeconds, lengthSeconds int64, observedAt tim
 	return window.ResetsAt
 }
 
-func parseClaudeUsage(body []byte) ([]Window, error) {
+func parseClaudeUsage(body []byte, now time.Time) (usageAnswer, error) {
 	root, errParse := parseObject(body)
 	if errParse != nil {
-		return nil, errParse
+		return usageAnswer{}, errParse
 	}
 	var out []Window
 	add := func(name string, used, resetsAt ojson.Result) {
@@ -135,13 +150,48 @@ func parseClaudeUsage(body []byte) ([]Window, error) {
 			add("7d:"+model, limit.Get("percent"), limit.Get("resets_at"))
 		}
 	}
-	return requireWindows(out)
+	windows, errWindows := requireWindows(out)
+	return usageAnswer{windows: windows, freeResets: claudeFreeResets(root.Get("cedar_ember"), now)}, errWindows
 }
 
-func parseCodexUsage(body []byte, observedAt time.Time) ([]Window, error) {
+// claudeFreeResets counts what the login can redeem now. A grant that can't be read
+// is not counted.
+func claudeFreeResets(block ojson.Result, now time.Time) freeResets {
+	eligible, grants := block.Get("eligible"), block.Get("grants")
+	if !eligible.IsBool() || !grants.IsArray() {
+		return freeResets{}
+	}
+	var out freeResets
+	total := 0
+	for _, grant := range grants.Array() {
+		left, readable := wholeNumber(grant.Get("resets_left"))
+		if !readable || left == 0 || !eligible.Bool() || grant.Get("usable_now").Type != ojson.True || !isFalseOrAbsent(grant.Get("paused")) {
+			continue
+		}
+		if endsAt := grant.Get("ends_at"); endsAt.Exists() && endsAt.Type != ojson.Null {
+			until := isoTime(endsAt.String())
+			if !until.After(now) {
+				continue
+			}
+			if until.After(out.until) {
+				out.until = until
+			}
+		}
+		total += left
+	}
+	out.count = &total
+	out.until = wholeSecond(out.until)
+	return out
+}
+
+func isFalseOrAbsent(value ojson.Result) bool {
+	return !value.Exists() || value.Type == ojson.False
+}
+
+func parseCodexUsage(body []byte, observedAt time.Time) (usageAnswer, error) {
 	root, errParse := parseObject(body)
 	if errParse != nil {
-		return nil, errParse
+		return usageAnswer{}, errParse
 	}
 	var out []Window
 	for _, slot := range []string{"primary_window", "secondary_window"} {
@@ -162,13 +212,18 @@ func parseCodexUsage(body []byte, observedAt time.Time) ([]Window, error) {
 	if root.Get("rate_limit.limit_reached").Bool() {
 		limitFullest(out)
 	}
-	return requireWindows(out)
+	var free freeResets
+	if count, readable := wholeNumber(root.Get("rate_limit_reset_credits.available_count")); readable {
+		free.count = &count
+	}
+	windows, errWindows := requireWindows(out)
+	return usageAnswer{windows: windows, freeResets: free}, errWindows
 }
 
-func parseAntigravityUsage(body []byte, observedAt time.Time) ([]Window, error) {
+func parseAntigravityUsage(body []byte, observedAt time.Time) (usageAnswer, error) {
 	root, errParse := parseObject(body)
 	if errParse != nil {
-		return nil, errParse
+		return usageAnswer{}, errParse
 	}
 	var buckets []ojson.Result
 	for _, group := range root.Get("groups").Array() {
@@ -204,7 +259,8 @@ func parseAntigravityUsage(body []byte, observedAt time.Time) ([]Window, error) 
 		}
 		out = append(out, window)
 	}
-	return requireWindows(out)
+	windows, errWindows := requireWindows(out)
+	return usageAnswer{windows: windows}, errWindows
 }
 
 func parseObject(body []byte) (ojson.Result, error) {
@@ -269,6 +325,15 @@ func scopeName(raw string) string {
 	return strings.Join(strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
 		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '.'
 	}), "-")
+}
+
+// wholeNumber reads a count. Anything else a provider could send there is unreadable.
+func wholeNumber(value ojson.Result) (int, bool) {
+	number := value.Float()
+	if value.Type != ojson.Number || number < 0 || number > maxCount || number != math.Trunc(number) {
+		return 0, false
+	}
+	return int(number), true
 }
 
 func unixTime(raw string) time.Time {

@@ -15,15 +15,15 @@ func TestModelRoutingDefaultsAndThresholds(t *testing.T) {
 		low, recoverAbove float64
 		resetSoon         time.Duration
 	}{
-		{"absent", "", 3, 5, 12 * time.Hour},
-		{"explicit wins", "model-routing: {low-quota-percent: 10, recover-quota-percent: 15, reset-soon-hours: 1.5}", 10, 15, 90 * time.Minute},
+		{"absent", "", 10, 15, 5 * time.Hour},
+		{"explicit wins", "model-routing: {low-quota-percent: 3, recover-quota-percent: 5, reset-soon-hours: 1.5}", 3, 5, 90 * time.Minute},
 		{"explicit zero", "model-routing: {low-quota-percent: 0, recover-quota-percent: 0, reset-soon-hours: 0}", 0, 0, 0},
 		{"clamp bounds", "model-routing: {low-quota-percent: -1, recover-quota-percent: 104, reset-soon-hours: -1}", 0, 100, 0},
-		{"recover below low", "model-routing: {low-quota-percent: 12.5, recover-quota-percent: 5}", 12.5, 12.5, 12 * time.Hour},
-		{"implicit recover", "model-routing: {low-quota-percent: 30}", 30, 30, 12 * time.Hour},
-		{"implicit low", "model-routing: {recover-quota-percent: 2}", 3, 3, 12 * time.Hour},
-		{"non numeric", "model-routing: {low-quota-percent: .nan, reset-soon-hours: .nan}", 3, 5, 12 * time.Hour},
-		{"at most a week", "model-routing: {reset-soon-hours: .inf}", 3, 5, 168 * time.Hour},
+		{"recover below low", "model-routing: {low-quota-percent: 12.5, recover-quota-percent: 5}", 12.5, 12.5, 5 * time.Hour},
+		{"implicit recover", "model-routing: {low-quota-percent: 30}", 30, 30, 5 * time.Hour},
+		{"implicit low", "model-routing: {recover-quota-percent: 2}", 10, 10, 5 * time.Hour},
+		{"non numeric", "model-routing: {low-quota-percent: .nan, reset-soon-hours: .nan}", 10, 15, 5 * time.Hour},
+		{"at most a week", "model-routing: {reset-soon-hours: .inf}", 10, 15, 168 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := ParseConfigBytes([]byte("config-version: 8\n" + tc.settings + "\n"))

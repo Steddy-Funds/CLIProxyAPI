@@ -902,7 +902,9 @@ func NormalizeRoutingStrategy(strategy string) (string, bool) {
 
 // ModelRoutingConfig configures opt-in model and provider failover.
 type ModelRoutingConfig struct {
-	Enabled             bool     `yaml:"enabled" json:"enabled"`
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// LowQuotaPercent sets a login aside at this much remaining, and RecoverQuotaPercent
+	// brings it back above that much. A login with a free reset left is used to zero.
 	LowQuotaPercent     *float64 `yaml:"low-quota-percent,omitempty" json:"low-quota-percent,omitempty"`
 	RecoverQuotaPercent *float64 `yaml:"recover-quota-percent,omitempty" json:"recover-quota-percent,omitempty"`
 	// ResetSoonHours lifts the reserve of a window that resets within this many hours,

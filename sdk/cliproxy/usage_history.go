@@ -19,6 +19,7 @@ func (s *Service) newUsageHistory() *usagehistory.Recorder {
 		Auths:              s.coreManager.List,
 		Do:                 s.coreManager.HttpRequest,
 		AntigravityBaseURL: effectiveAntigravityV1InternalEndpoint,
+		SetFreeResets:      s.coreManager.SetFreeResets,
 	})
 }
 

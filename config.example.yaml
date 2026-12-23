@@ -305,9 +305,11 @@ routing:
 # Replace the example IDs with exact names served by your proxy.
 # model-routing:
 #   enabled: false
-#   low-quota-percent: 3
-#   recover-quota-percent: 5
-#   reset-soon-hours: 12  # A window this close to its reset may be used to zero. 0 turns it off.
+#   # A login with a free reset left ignores these two and is used to zero. That needs
+#   # observability.usage.history.
+#   low-quota-percent: 10
+#   recover-quota-percent: 15
+#   reset-soon-hours: 5  # A window this close to its reset may be used to zero. 0 turns it off.
 #   routes:
 #     - model: gemini-example
 #       providers: []  # Discover all providers for this ID, native first.
@@ -1526,7 +1528,8 @@ observability:
 
     # Read every Claude, Codex and Antigravity login's usage limits on an interval and
     # keep the readings, resets and limit hits (docs/usage-history.md). Reads never run
-    # inference and use the login's own proxy.
+    # inference and use the login's own proxy. Model routing learns from them which logins
+    # have a free reset left.
     history:
       enabled: false
       # How often each login is read: 1m to 24h. Default: 5m.

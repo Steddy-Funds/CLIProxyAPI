@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +19,8 @@ import (
 )
 
 const (
-	claudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
+	// The query adds the free resets and leaves out the spend.
+	claudeUsageURL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
 	codexUsageURL  = "https://chatgpt.com/backend-api/wham/usage"
 
 	// The Claude endpoint answers 429 to a client that is not Claude Code.
@@ -61,6 +63,9 @@ type Deps struct {
 	Do func(ctx context.Context, auth *coreauth.Auth, req *http.Request) (*http.Response, error)
 	// AntigravityBaseURL is where the login's v1internal calls go.
 	AntigravityBaseURL func(auth *coreauth.Auth) string
+	// SetFreeResets takes the logins with a free reset left, by credential ID, after
+	// every poll, and nil once the recorder is off. It must not block. Nil: not wanted.
+	SetFreeResets func(map[string]coreauth.FreeReset)
 
 	now  func() time.Time
 	wait func(ctx context.Context, d time.Duration) bool
@@ -122,6 +127,9 @@ func (r *Recorder) Apply(settings *Settings) {
 	}
 	r.settings = nil
 	if settings == nil {
+		if r.deps.SetFreeResets != nil {
+			r.deps.SetFreeResets(nil)
+		}
 		log.Info("usage history: off")
 		return
 	}
@@ -139,6 +147,15 @@ func (r *Recorder) Apply(settings *Settings) {
 		}
 		r.loop(ctx, next)
 	}()
+}
+
+// publish hands on the free resets a run knows of, unless it was replaced or stopped.
+func (r *Recorder) publish(from *run, resets map[string]coreauth.FreeReset) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.run == from && r.deps.SetFreeResets != nil {
+		r.deps.SetFreeResets(resets)
+	}
 }
 
 // Settings returns the settings in force, nil when the recorder is off.
@@ -227,6 +244,8 @@ func (r *Recorder) loop(ctx context.Context, current *run) {
 		}
 	}()
 
+	r.publish(current, p.freeResets()) // what the log knows holds until the first poll
+
 	// A restart or reload keeps the rhythm of the log, so it never polls sooner.
 	next := r.deps.now().Add(startDelay)
 	if due := p.lastAttempt().Add(p.interval); due.After(next) && due.Before(next.Add(p.interval)) {
@@ -235,6 +254,7 @@ func (r *Recorder) loop(ctx context.Context, current *run) {
 	for r.deps.wait(ctx, next.Sub(r.deps.now())) {
 		started := r.deps.now()
 		p.poll(ctx)
+		r.publish(current, p.freeResets())
 		next = started.Add(p.interval)
 	}
 }
@@ -250,13 +270,32 @@ type poller struct {
 // now is the clock as the log keeps it: UTC, in whole seconds.
 func (p *poller) now() time.Time { return p.deps.now().UTC().Truncate(time.Second) }
 
-func (p *poller) replay(rec Record) {
+func (p *poller) replay(rec Record) { p.state(rec).advance(rec) }
+
+func (p *poller) state(rec Record) *loginState {
 	state := p.logins[rec.loginKey()]
 	if state == nil {
 		state = &loginState{}
 		p.logins[rec.loginKey()] = state
 	}
-	state.advance(rec)
+	return state
+}
+
+// freeResets lists the logins whose last read showed a free reset left. A credential
+// that signed in to another account since has not been read.
+func (p *poller) freeResets() map[string]coreauth.FreeReset {
+	out := make(map[string]coreauth.FreeReset)
+	for _, auth := range p.pollable() {
+		base := baseRecord(auth)
+		if state := p.logins[base.loginKey()]; state != nil && state.freeResets != nil && state.freeResets.Login == base.Login {
+			out[auth.ID] = coreauth.FreeReset{ReadAt: state.freeResets.ObservedAt, Until: state.freeResets.FreeResetsUntil}
+		}
+	}
+	return out
+}
+
+func (p *poller) pollable() []*coreauth.Auth {
+	return slices.DeleteFunc(p.deps.Auths(), func(auth *coreauth.Auth) bool { return !pollable(auth) })
 }
 
 func (p *poller) lastAttempt() time.Time {
@@ -272,12 +311,7 @@ func (p *poller) lastAttempt() time.Time {
 // poll reads every login once and writes what it found.
 func (p *poller) poll(ctx context.Context) {
 	now := p.now()
-	var auths []*coreauth.Auth
-	for _, auth := range p.deps.Auths() {
-		if pollable(auth) {
-			auths = append(auths, auth)
-		}
-	}
+	auths := p.pollable()
 	results := make([][]Record, len(auths))
 	slots := make(chan struct{}, concurrentReads)
 	var wg sync.WaitGroup
@@ -303,6 +337,9 @@ func (p *poller) poll(ctx context.Context) {
 				log.Warnf("usage history: %v; readings are lost until writes work again", errAppend)
 			}
 			p.failing = true
+			for _, rec := range records { // routing does not depend on the disk
+				p.state(rec).noteFreeResets(rec)
+			}
 			continue
 		}
 		p.failing = false
@@ -329,14 +366,21 @@ func providerOf(auth *coreauth.Auth) string {
 	return strings.ToLower(strings.TrimSpace(auth.Provider))
 }
 
-// readLogin returns the records of one login's poll, its reading last. It only reads
-// the login's state, which the poll loop changes after every read has ended.
-func (p *poller) readLogin(ctx context.Context, auth *coreauth.Auth, now time.Time) (records []Record) {
-	base := Record{At: now, Provider: providerOf(auth), Auth: auth.EnsureIndex()}
+// baseRecord names the login a record is about.
+func baseRecord(auth *coreauth.Auth) Record {
+	base := Record{Provider: providerOf(auth), Auth: auth.EnsureIndex()}
 	base.Login = base.Auth
 	if kind, account := auth.AccountInfo(); kind == "oauth" && account != "" && len(account) <= maxLoginLength {
 		base.Login = account
 	}
+	return base
+}
+
+// readLogin returns the records of one login's poll, its reading last. It only reads
+// the login's state, which the poll loop changes after every read has ended.
+func (p *poller) readLogin(ctx context.Context, auth *coreauth.Auth, now time.Time) (records []Record) {
+	base := baseRecord(auth)
+	base.At = now
 	state := p.logins[base.loginKey()]
 	if state == nil {
 		state = &loginState{}
@@ -362,7 +406,7 @@ func (p *poller) readLogin(ctx context.Context, auth *coreauth.Auth, now time.Ti
 			case state.contradicts(reading):
 				reading.Unconfirmed = true
 				passive = func(endpoint []Window) []Record { return append(state.refusals(reading, endpoint), reading) }
-			case !state.unread(now):
+			case !state.unread(now, p.interval):
 				return []Record{reading}
 			default:
 				passive = func(endpoint []Window) []Record {
@@ -377,14 +421,15 @@ func (p *poller) readLogin(ctx context.Context, auth *coreauth.Auth, now time.Ti
 	if now.Before(state.retryAt) {
 		return passive(nil)
 	}
-	windows, errRead := p.readEndpoint(ctx, auth, base.Provider)
+	answer, errRead := p.readEndpoint(ctx, auth, base.Provider)
 	if errRead != nil {
 		return append(passive(nil), p.gap(base, state, now, errRead))
 	}
 	reading := base
-	reading.Kind, reading.Source, reading.Windows = KindReading, SourceEndpoint, windows
+	reading.Kind, reading.Source, reading.Windows = KindReading, SourceEndpoint, answer.windows
+	reading.FreeResets, reading.FreeResetsUntil = answer.freeResets.count, answer.freeResets.until
 	reading.ObservedAt = p.now()
-	records = passive(windows)
+	records = passive(answer.windows)
 	return append(append(records, state.after(records).events(reading)...), reading)
 }
 
@@ -411,34 +456,32 @@ func (p *poller) gap(base Record, state *loginState, now time.Time, errRead erro
 	return gap
 }
 
-func (p *poller) readEndpoint(ctx context.Context, auth *coreauth.Auth, provider string) ([]Window, error) {
+func (p *poller) readEndpoint(ctx context.Context, auth *coreauth.Auth, provider string) (usageAnswer, error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	req, errRequest := p.usageRequest(ctx, auth, provider)
 	if errRequest != nil {
-		return nil, errRequest
+		return usageAnswer{}, errRequest
 	}
 	body, errSend := p.send(ctx, auth, req)
 	if errSend != nil {
-		return nil, errSend
+		return usageAnswer{}, errSend
 	}
-	var windows []Window
-	var errParse error
+	parse := parseAntigravityUsage
 	switch provider {
 	case "claude":
-		windows, errParse = parseClaudeUsage(body)
+		parse = parseClaudeUsage
 	case "codex":
-		windows, errParse = parseCodexUsage(body, p.deps.now())
-	default:
-		windows, errParse = parseAntigravityUsage(body, p.deps.now())
+		parse = parseCodexUsage
 	}
+	answer, errParse := parse(body, p.deps.now())
 	switch {
 	case errors.Is(errParse, errNoWindows):
-		return nil, &readError{reason: reasonNoWindows}
+		return usageAnswer{}, &readError{reason: reasonNoWindows}
 	case errParse != nil:
-		return nil, &readError{reason: reasonUnreadable}
+		return usageAnswer{}, &readError{reason: reasonUnreadable}
 	}
-	return windows, nil
+	return answer, nil
 }
 
 func (p *poller) usageRequest(ctx context.Context, auth *coreauth.Auth, provider string) (*http.Request, error) {
