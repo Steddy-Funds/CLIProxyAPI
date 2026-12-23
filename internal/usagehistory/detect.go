@@ -16,8 +16,8 @@ const (
 	// resetSettle is how long after a reset the headers of a response that was open
 	// across it can still show the level before it.
 	resetSettle = 6 * time.Hour
-	// maxUnread is how long a window can go without a reading while the headers of a
-	// busy login leave it out.
+	// maxUnread is how long a busy login can go without a read of its usage endpoint.
+	// Its headers leave out its free resets, and can leave out a window.
 	maxUnread = 30 * time.Minute
 )
 
@@ -37,6 +37,7 @@ type loginState struct {
 	attemptAt  time.Time
 	observedAt time.Time
 	endpointAt time.Time // the last reading that covers every window the login has
+	freeResets *Record   // the last endpoint reading, when it showed a free reset left
 	failures   int
 	retryAt    time.Time
 }
@@ -46,6 +47,7 @@ func (s *loginState) advance(rec Record) {
 	if s.windows == nil {
 		s.windows = make(map[string]windowState)
 	}
+	s.noteFreeResets(rec)
 	switch rec.Kind {
 	case KindGap:
 		s.attemptAt = rec.At
@@ -84,6 +86,18 @@ func (s *loginState) advance(rec Record) {
 	}
 }
 
+// noteFreeResets keeps what the last read of the usage endpoint says about free
+// resets. A read that failed or did not say leaves them unknown.
+func (s *loginState) noteFreeResets(rec Record) {
+	if rec.Kind != KindGap && (rec.Kind != KindReading || rec.Source != SourceEndpoint) {
+		return
+	}
+	s.freeResets = nil
+	if rec.FreeResets != nil && *rec.FreeResets > 0 {
+		s.freeResets = &rec
+	}
+}
+
 // after is the state once records are written. The state itself stays as it is.
 func (s *loginState) after(records []Record) *loginState {
 	next := *s
@@ -94,18 +108,10 @@ func (s *loginState) after(records []Record) *loginState {
 	return &next
 }
 
-// unread reports whether only the usage endpoint can say how a window stands: it was
-// never asked, or a window it named last time has had no reading for too long.
-func (s *loginState) unread(now time.Time) bool {
-	if s.endpointAt.IsZero() {
-		return true
-	}
-	for _, w := range s.windows {
-		if !w.observedAt.Before(s.endpointAt) && now.Sub(w.observedAt) >= maxUnread {
-			return true
-		}
-	}
-	return false
+// unread reports whether the usage endpoint has to be asked though the headers are
+// fresh: it never answered, its last read failed, or the next poll would come too late.
+func (s *loginState) unread(now time.Time, interval time.Duration) bool {
+	return s.endpointAt.IsZero() || s.failures > 0 || now.Add(interval).Sub(s.endpointAt) > maxUnread
 }
 
 // eventOf starts the event a reading shows in one of its windows.

@@ -12,9 +12,10 @@ import (
 // maxResetSoonHours is a week, the longest window a provider reports.
 const maxResetSoonHours = 7 * 24
 
-// QuotaThresholds returns the low and recovery lines in percent remaining.
+// QuotaThresholds returns the low and recovery lines in percent remaining, for a
+// login without a free reset. One that has a free reset keeps nothing back.
 func (c ModelRoutingConfig) QuotaThresholds() (low, recoverAbove float64) {
-	low, recoverAbove = 3, 5
+	low, recoverAbove = 10, 15
 	if c.LowQuotaPercent != nil {
 		low = *c.LowQuotaPercent
 	}
@@ -26,7 +27,7 @@ func (c ModelRoutingConfig) QuotaThresholds() (low, recoverAbove float64) {
 
 // ResetSoon returns how long before its reset a window's reserve is lifted.
 func (c ModelRoutingConfig) ResetSoon() time.Duration {
-	hours := 12.0
+	hours := 5.0
 	if c.ResetSoonHours != nil {
 		hours = *c.ResetSoonHours
 	}

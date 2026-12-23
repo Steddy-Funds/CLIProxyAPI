@@ -1,6 +1,7 @@
 // Package usagehistory polls each login's usage limits on an interval and keeps
 // the readings, resets and limit hits in a size-capped, append-only log. It runs
-// beside inference: it never feeds routing, and no failure here reaches a request.
+// beside inference: routing learns from it which logins have a free reset left, and
+// nothing else, and no failure here reaches a request.
 package usagehistory
 
 import (
@@ -56,6 +57,11 @@ type Record struct {
 	Source      string   `json:"source,omitzero"`
 	Windows     []Window `json:"windows,omitzero"`
 	Unconfirmed bool     `json:"unconfirmed,omitzero"`
+
+	// Usage-endpoint readings: the free resets the login can redeem, nil when the
+	// answer did not say, and the latest expiry among them, zero when one never expires.
+	FreeResets      *int      `json:"free_resets,omitzero"`
+	FreeResetsUntil time.Time `json:"free_resets_until,omitzero"`
 
 	// Resets and limit hits.
 	Window      string    `json:"window,omitzero"`

@@ -433,16 +433,6 @@ func TestEveryWindowOfABusyLoginIsRead(t *testing.T) {
 	if got := summary(all(t, p.store)); got != "limit 7d:fable" {
 		t.Errorf("events = %q", got)
 	}
-	// A window the endpoint stopped reporting is not asked for again.
-	w.replies["a"] = claudeAnswer("20", due)
-	calls := w.calls["a"]
-	for range 24 {
-		w.auths[0].Quota = claudeHeaders("0.20", "1767873600", w.now.Add(4*time.Minute))
-		w.tick(p, 5*time.Minute)
-	}
-	if w.calls["a"] != calls+1 {
-		t.Errorf("%d more reads for a window that is gone", w.calls["a"]-calls)
-	}
 }
 
 func TestFailedReadOfAnUnreadWindowKeepsTheHeaders(t *testing.T) {

@@ -37,10 +37,10 @@ func TestModelRoutingAntigravityPerCatalogModel(t *testing.T) {
 	}
 	t.Cleanup(func() { evictLocalAntigravityModelEnums(a) })
 	quota := map[string]AntigravityModelQuota{
-		variant:       {RemainingFraction: .02},
-		neon + "-low": {RemainingFraction: .04},
-		flash:         {RemainingFraction: .04},
-		claude:        {RemainingFraction: .04},
+		variant:       {RemainingFraction: .05},
+		neon + "-low": {RemainingFraction: .12},
+		flash:         {RemainingFraction: .12},
+		claude:        {RemainingFraction: .12},
 	}
 	expect := func(model, call string) {
 		t.Helper()
@@ -56,12 +56,12 @@ func TestModelRoutingAntigravityPerCatalogModel(t *testing.T) {
 	expect(claude, "catalog-a@"+claude)
 
 	// The bare family and literal ID share hysteresis, other models do not.
-	quota[variant] = AntigravityModelQuota{RemainingFraction: .04}
+	quota[variant] = AntigravityModelQuota{RemainingFraction: .12}
 	r.manager.SetAntigravityModelQuota(a.ID, time.Now(), quota)
 	expect(variant, "b@"+backup)
 	expect(neon, "b@"+backup)
 	quota[variant] = AntigravityModelQuota{RemainingFraction: .20}
-	quota[flash] = AntigravityModelQuota{RemainingFraction: .02}
+	quota[flash] = AntigravityModelQuota{RemainingFraction: .05}
 	r.manager.SetAntigravityModelQuota(a.ID, time.Now(), quota)
 	expect(neon, "catalog-a@"+neon)
 	expect(flash, "b@"+backup)
@@ -73,7 +73,7 @@ func TestModelRoutingAntigravityPerCatalogModel(t *testing.T) {
 func TestModelRoutingAntigravityUnknownAndReset(t *testing.T) {
 	const model = "gemini-3.8-flash-tiered"
 	now := time.Now()
-	low := AntigravityModelQuota{RemainingFraction: .02}
+	low := AntigravityModelQuota{RemainingFraction: .05}
 	for _, tc := range []struct {
 		name  string
 		at    time.Time
@@ -94,7 +94,7 @@ func TestModelRoutingAntigravityUnknownAndReset(t *testing.T) {
 			r.manager.SetAntigravityModelQuota("a", tc.at, map[string]AntigravityModelQuota{tc.id: tc.quota})
 			r.execute(model, "antigravity")
 			r.wantCalls("a@" + model)
-			r.manager.SetAntigravityModelQuota("a", now, map[string]AntigravityModelQuota{model: {RemainingFraction: .04}})
+			r.manager.SetAntigravityModelQuota("a", now, map[string]AntigravityModelQuota{model: {RemainingFraction: .12}})
 			r.execute(model, "antigravity")
 			r.wantCalls("a@" + model)
 		})
@@ -107,7 +107,7 @@ func TestModelRoutingAntigravityOtherLoginAndRelaxedPass(t *testing.T) {
 	r.add(&Auth{ID: "a", Provider: "antigravity", Attributes: map[string]string{"priority": "100"}}, model)
 	r.login("b", "antigravity", model)
 	r.add(&Auth{ID: "c", Provider: "codex", Quota: observedModelQuota("codex", time.Now(), map[string]string{"x-codex-primary-used-percent": "98"})}, "backup")
-	low := map[string]AntigravityModelQuota{model: {RemainingFraction: .02}}
+	low := map[string]AntigravityModelQuota{model: {RemainingFraction: .05}}
 	r.manager.SetAntigravityModelQuota("a", time.Now(), low)
 	r.execute(model, "antigravity")
 	r.wantCalls("b@" + model)

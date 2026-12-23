@@ -266,7 +266,7 @@ func TestModelRoutingQuotaSwitchAndRecovery(t *testing.T) {
 		r.manager.MarkResult(ctx, Result{AuthID: "native", Provider: "codex", Model: model, Success: true})
 	}
 	for _, tc := range []struct{ used, want string }{
-		{"", "native"}, {"96", "native"}, {"97", "other"}, {"96", "other"}, {"95", "other"}, {"94", "native"},
+		{"", "native"}, {"89", "native"}, {"90", "other"}, {"89", "other"}, {"85", "other"}, {"84", "native"},
 	} {
 		if tc.used != "" {
 			observe(tc.used)

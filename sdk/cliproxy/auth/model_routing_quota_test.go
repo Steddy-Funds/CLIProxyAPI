@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -320,4 +321,111 @@ func TestModelRoutingCodexWeekKeepsItsStateInAnotherSlot(t *testing.T) {
 			t.Fatalf("week at %s%% in the %s slot is not low", step.used, step.slot)
 		}
 	}
+}
+
+func TestModelRoutingFreeResetLiftsTheReserve(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	reserve := quotaReserve{low: 10, recoverAbove: 15, resetSoon: 5 * time.Hour}
+	for _, provider := range []struct{ name, used, reset string }{
+		{"claude", "anthropic-ratelimit-unified-7d-utilization", "anthropic-ratelimit-unified-7d-reset"},
+		{"codex", "x-codex-secondary-used-percent", "x-codex-secondary-reset-at"},
+	} {
+		t.Run(provider.name, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			for _, step := range []struct {
+				name       string
+				resets     map[string]FreeReset
+				used       float64
+				a, bystand bool
+			}{
+				{"nothing known", nil, 90, true, true},
+				{"a has one", map[string]FreeReset{"a": {ReadAt: now}}, 90, false, true},
+				{"the last percent", map[string]FreeReset{"a": {ReadAt: now}}, 99.5, false, true},
+				{"nothing left", map[string]FreeReset{"a": {ReadAt: now}}, 100, true, true},
+				{"back above nothing", map[string]FreeReset{"a": {ReadAt: now}}, 99, false, true},
+				{"redeemed or unknown", map[string]FreeReset{}, 99, true, true},
+				{"held until above 15", nil, 85, true, true},
+				{"back above 15", nil, 84, false, false},
+				{"open between the marks", nil, 89, false, false},
+			} {
+				m.SetFreeResets(step.resets)
+				used := step.used
+				if provider.name == "claude" {
+					used /= 100
+				}
+				quota := observedModelQuota(provider.name, now, map[string]string{
+					provider.used:  strconv.FormatFloat(used, 'f', -1, 64),
+					provider.reset: strconv.FormatInt(now.Add(72*time.Hour).Unix(), 10),
+				})
+				for id, want := range map[string]bool{"a": step.a, "b": step.bystand} {
+					if got := m.modelRouteQuota.isLow(&Auth{ID: id, Provider: provider.name, Quota: quota}, "", now, reserve); got != want {
+						t.Fatalf("%s: login %s low = %v, want %v", step.name, id, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestModelRoutingFreeResetMustBeFreshAndUnexpired(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	for _, tc := range []struct {
+		name    string
+		reset   FreeReset
+		wantLow bool
+	}{
+		{"just read, never expires", FreeReset{ReadAt: now}, false},
+		{"as old as counts", FreeReset{ReadAt: now.Add(-maxFreeResetAge)}, false},
+		{"too old", FreeReset{ReadAt: now.Add(-maxFreeResetAge - time.Second)}, true},
+		{"read in a future the clock left", FreeReset{ReadAt: now.Add(48 * time.Hour)}, true},
+		{"expires later", FreeReset{ReadAt: now, Until: now.Add(time.Second)}, false},
+		{"expired since", FreeReset{ReadAt: now.Add(-time.Minute), Until: now}, true},
+		{"zero", FreeReset{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			m.SetFreeResets(map[string]FreeReset{"a": tc.reset})
+			auth := &Auth{ID: "a", Provider: "claude", Quota: observedModelQuota("claude", now, map[string]string{
+				"anthropic-ratelimit-unified-7d-utilization": "0.95",
+			})}
+			if got := m.modelRouteQuota.isLow(auth, "", now, quotaReserve{low: 10, recoverAbove: 15}); got != tc.wantLow {
+				t.Fatalf("low = %v, want %v", got, tc.wantLow)
+			}
+		})
+	}
+}
+
+func TestModelRoutingRemovedLoginLeavesNoFreeReset(t *testing.T) {
+	now := time.Now()
+	m := NewManager(nil, nil, nil)
+	given := map[string]FreeReset{"a": {ReadAt: now}, "b": {ReadAt: now}}
+	m.SetFreeResets(given)
+	m.modelRouteQuota.forget("a")
+	if m.modelRouteQuota.freeResets["a"].usable(now) || !m.modelRouteQuota.freeResets["b"].usable(now) || len(given) != 2 {
+		t.Fatalf("known = %v, given = %v", m.modelRouteQuota.freeResets, given)
+	}
+}
+
+// The poller publishes while requests are judged. Run with -race.
+func TestModelRoutingFreeResetsWhileJudging(t *testing.T) {
+	now := time.Now()
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "a", Provider: "claude", Quota: observedModelQuota("claude", now, map[string]string{
+		"anthropic-ratelimit-unified-7d-utilization": "0.95",
+	})}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 500 {
+				m.modelRouteQuota.isLow(auth, "", now, quotaReserve{low: 10, recoverAbove: 15})
+			}
+		})
+	}
+	resets := map[string]FreeReset{"a": {ReadAt: now}}
+	for range 500 {
+		m.SetFreeResets(resets)
+		m.modelRouteQuota.forget("a")
+		m.SetFreeResets(nil)
+	}
+	wg.Wait()
 }

@@ -16,9 +16,9 @@ the routes. Reloading the configuration updates subsequent requests.
 ```yaml
 model-routing:
   enabled: false
-  low-quota-percent: 3
-  recover-quota-percent: 5
-  reset-soon-hours: 12
+  low-quota-percent: 10
+  recover-quota-percent: 15
+  reset-soon-hours: 5
   routes:
     - model: gemini-4-neon
       providers: []
@@ -75,7 +75,9 @@ remains.
 ## Quota and recovery
 
 The proxy uses response headers and the model catalogs it already fetches.
-Routing adds no quota polling or extra upstream requests.
+Routing adds no quota polling or extra upstream requests. Which logins have a
+[free reset](#free-resets) left comes from the [usage history](usage-history.md)
+poller, when that is on.
 
 | Provider | Signals used |
 | --- | --- |
@@ -102,22 +104,42 @@ demand. Quota is held in memory only. Restoring a catalog at startup leaves
 quota unknown until a fresh fetch. Missing or invalid entries, windows whose
 `resetTime` has passed, and observations older than six hours are unknown.
 
-At or below `low-quota-percent` (default 3), the proxy sets the credential aside
+At or below `low-quota-percent` (default 10), the proxy sets the credential aside
 for the affected models. It returns when remaining quota rises **above**
-`recover-quota-percent` (default 5). Between the thresholds it keeps its previous
+`recover-quota-percent` (default 15). Between the thresholds it keeps its previous
 state. Missing or expired data clears the low state.
 Both percentages are clamped to 0–100. The recovery threshold is raised to the
 low threshold if necessary.
 
-A window that resets within `reset-soon-hours` (default 12) is not held back: what
+A window that resets within `reset-soon-hours` (default 5) is not held back: what
 is left of it would be lost at the reset, so it may be used to zero. `0` keeps the
 reserve until the reset, and the setting is clamped to 0–168. The normal mark
 stays when the reset time is unknown. A window with nothing left or refused by
 the provider stays set aside, and so does a login in a scheduler cooldown.
 
-Each window is judged on its own. A 5-hour window is always within 12 hours of its
+Each window is judged on its own. A 5-hour window is always within 5 hours of its
 reset, so at the default it is used up freely, but it never lifts the reserve of
-a week that is days from its own reset.
+a week that is days from its own reset. A week keeps its reserve until its last
+5 hours.
+
+### Free resets
+
+A free reset is one the account's owner can redeem by hand to refill its week.
+A login that has one left keeps nothing back: it is set aside only once a window
+has 0% remaining, whatever the two percentages say, and returns above 0%. A login
+without one keeps the normal reserve. Each login is judged by its own free resets.
+The proxy never redeems one.
+
+The usage history poller reads them from the Claude and Codex usage endpoints at
+least every half hour (or every `interval`, when that is longer). A login keeps the
+normal reserve while its free resets are not known:
+
+- usage history is off, or the login has not been read yet
+- its last read failed, or the answer did not say
+- its last read is more than an hour old. With an `interval` above one hour, a
+  free reset counts only for the first hour after each read
+- the last of the free resets it had has expired since
+- its provider has none to read, such as Antigravity
 
 The first pass skips low credentials. If no step succeeds and the errors allow
 fallback, the proxy revisits providers where it set aside at least one low

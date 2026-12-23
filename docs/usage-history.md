@@ -27,13 +27,13 @@ are used and nothing is sent. Otherwise the proxy asks the provider's usage endp
 That is not an inference call, and it goes through the same proxy as the login's other
 traffic.
 
-Headers can leave a limit out: Claude names the Fable week only in answers of Fable
-models. So a busy login's endpoint is asked too when one of its windows has had no
-reading for half an hour, and once when it was never asked.
+Headers never name a login's free resets, and can leave a limit out: Claude names the
+Fable week only in answers of Fable models. So a busy login's endpoint is asked too, at
+least every half hour. With an `interval` above that, it is asked in every poll.
 
 | Provider | Usage endpoint |
 | --- | --- |
-| Claude | `GET api.anthropic.com/api/oauth/usage` |
+| Claude | `GET api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1` |
 | Codex | `GET chatgpt.com/backend-api/wham/usage` |
 | Antigravity | `POST v1internal:retrieveUserQuotaSummary` |
 
@@ -41,7 +41,10 @@ A failed read is recorded as a gap, never as 0%. That login then waits: one inte
 then twice as long after each further failure up to an hour, or longer when the provider
 sends `Retry-After`. The other logins are not affected.
 
-Polling never changes routing, cooldowns or the headers the proxy keeps.
+Polling feeds one thing to [model routing](model-routing.md#free-resets): which logins
+have a free reset left. Those are used to zero, the others keep a reserve. It changes
+nothing else in routing, and no cooldown or header the proxy keeps. It only reads free
+resets and never redeems one.
 
 **Antigravity credits**: with `oauth.providers.antigravity.antigravity-credits` on, any
 authenticated Antigravity request refreshes the login's credits hint when that is due. A
@@ -60,13 +63,21 @@ answer text.
 
 | Kind | Fields |
 | --- | --- |
-| `reading` | `observed_at`, `source` (`response-headers` or `usage-endpoint`), and `windows`: each `name`, `used_percent`, `resets_at` when known, `limited` when the provider refuses requests |
+| `reading` | `observed_at`, `source` (`response-headers` or `usage-endpoint`), and `windows`: each `name`, `used_percent`, `resets_at` when known, `limited` when the provider refuses requests. From the usage endpoint also `free_resets` and `free_resets_until` |
 | `reset` | `window`, `reset`, `from_percent`, `to_percent`, `was_resets_at`, `resets_at` |
 | `limit` | `window`, `to_percent`, `resets_at` |
 | `gap` | `reason` (such as `http_429`, `timeout`, `network`), `failures` in a row, `retry_at` |
 
 A window is named by its length, `5h` or `7d`, with a narrower limit's scope after a
 colon: `7d:fable`, `5h:gemini`. A window the provider did not report is absent.
+
+`free_resets` is how many resets the login can redeem by hand right now to refill its
+week. Claude: the resets left in grants that clear `seven_day` and are usable, not paused
+and not expired, 0 when the login is not eligible. A grant that clears only other windows
+is not counted. Codex: its `available_count`. It is absent when the answer did not say, as
+in records from before the field existed. `free_resets_until` is the latest expiry among
+those counted, absent when one of them never expires or none is left. Codex gives no
+expiry.
 
 `reset` is one of:
 
