@@ -1,0 +1,619 @@
+package keybudget
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
+)
+
+const (
+	redeemProvider = "claude"
+
+	emptyFromPercent = 95
+	leastFall        = 3
+
+	looksAgainAfter    = 10 * time.Minute
+	refillIsNewsFor    = time.Hour
+	pollShowsTheEnd    = 2 * time.Minute
+	noPollShowsTheEnd  = 2 * time.Hour
+	attemptsKeptFor    = 35 * 24 * time.Hour
+	attemptsReadBefore = 7
+	attemptsReadAfter  = 35
+	savingTimeout      = 5 * time.Second
+	resetReadTimeout   = 15 * time.Second
+	redeemTimeout      = 25 * time.Second
+	finishingGrace     = time.Second
+
+	RedeemedAttempted = "attempted"
+	RedeemedWorked    = "worked"
+	RedeemedFailed    = "failed"
+	RedeemedUnknown   = "unknown"
+
+	RedeemBlockedNoOrganization = "no_organization_id"
+	RedeemBlockedUnread         = "unread"
+)
+
+type RedeemableLogin struct {
+	Organization string
+	Do           func(ctx context.Context, req *http.Request) (*http.Response, error)
+}
+
+type RedeemDeps struct {
+	BaseURL   string
+	Login     func(authID string) (RedeemableLogin, bool)
+	Enforcing func(provider string, now time.Time) bool
+	Refilled  func(ctx context.Context, authID string, before time.Time) error
+	Publish   func([]LoginLevels)
+}
+
+type Redeemer struct {
+	budgets *Budgets
+	deps    RedeemDeps
+	claude  claudeResets
+
+	levels   atomic.Pointer[[]LoginLevels]
+	looking  atomic.Bool
+	lastLook atomic.Pointer[time.Time]
+
+	mu       sync.Mutex
+	loaded   bool
+	attempts []redemption
+
+	following sync.Mutex
+	cleared   map[string]time.Time
+
+	life  sync.Mutex
+	ended bool
+	ctx   context.Context
+	stop  context.CancelFunc
+	tasks sync.WaitGroup
+}
+
+type redemption struct {
+	ID       string    `json:"id"`
+	Day      string    `json:"day"`
+	At       time.Time `json:"at"`
+	Key      string    `json:"key"`
+	Index    string    `json:"index"`
+	Used     float64   `json:"used"`
+	ResetsAt time.Time `json:"resets_at"`
+	End      string    `json:"end,omitempty"`
+}
+
+type savedRedemptions struct {
+	V        int          `json:"v"`
+	Attempts []redemption `json:"attempts"`
+}
+
+func NewRedeemer(budgets *Budgets, deps RedeemDeps) *Redeemer {
+	ctx, stop := context.WithCancel(context.Background())
+	return &Redeemer{
+		budgets: budgets, deps: deps, claude: newClaudeResets(deps.BaseURL),
+		cleared: map[string]time.Time{}, ctx: ctx, stop: stop,
+	}
+}
+
+func (r *Redeemer) Refused(key, mode string, providers []string, err error, now time.Time) {
+	if r == nil || mode != config.KeyBudgetModeNitro || !slices.Contains(providers, redeemProvider) || !nothingLeftToServe(err) {
+		return
+	}
+	if r.looking.Load() || r.lookedLately(now) || len(r.outOfQuota(now)) == 0 || !r.looking.CompareAndSwap(false, true) {
+		return
+	}
+	started := r.inBackground("a free reset wasn't redeemed", func(ctx context.Context) {
+		defer r.looking.Store(false)
+		r.redeemOne(ctx, key)
+	})
+	if !started {
+		r.looking.Store(false)
+	}
+}
+
+func nothingLeftToServe(err error) bool {
+	if denied, ok := errors.AsType[*auth.BudgetDenied](err); ok && denied != nil {
+		return false
+	}
+	if refused, ok := errors.AsType[*auth.Error](err); ok && refused != nil && refused.Code == "auth_unavailable" {
+		return true
+	}
+	status, ok := errors.AsType[interface {
+		error
+		StatusCode() int
+	}](err)
+	return ok && status.StatusCode() == http.StatusTooManyRequests
+}
+
+func (r *Redeemer) outOfQuota(now time.Time) []LoginLevels {
+	var out []LoginLevels
+	for _, login := range r.enabledLogins() {
+		if unread(login, now) || !withoutQuota(login, now) {
+			return nil
+		}
+		out = append(out, login)
+	}
+	return out
+}
+
+func (r *Redeemer) enabledLogins() []LoginLevels {
+	var out []LoginLevels
+	if levels := r.levels.Load(); levels != nil {
+		for _, login := range *levels {
+			if providerName(login.Provider) == redeemProvider && r.budgets.loginEnabled(login) {
+				out = append(out, login)
+			}
+		}
+	}
+	return out
+}
+
+func unread(login LoginLevels, now time.Time) bool {
+	_, known := levelOf(login, Window7d)
+	return !known || now.Sub(login.ReadAt).Abs() > levelLife
+}
+
+func withoutQuota(login LoginLevels, now time.Time) bool {
+	return slices.ContainsFunc(login.Levels, func(level Level) bool {
+		return (level.Window == Window7d || level.Window == Window5h) && level.Used >= emptyFromPercent && level.ResetsAt.After(now)
+	})
+}
+
+func levelOf(login LoginLevels, window string) (Level, bool) {
+	at := slices.IndexFunc(login.Levels, func(level Level) bool { return level.Window == window })
+	if at < 0 {
+		return Level{}, false
+	}
+	return login.Levels[at], true
+}
+
+func (r *Redeemer) redeemOne(ctx context.Context, key string) {
+	now := r.budgets.now()
+	block := r.budgets.Block()
+	if !r.mayRedeem(block, now) || r.lookedLately(now) {
+		return
+	}
+	r.lastLook.Store(&now)
+	for _, login := range r.candidates(block.AgentLimits.RedemptionsPerDay, now) {
+		if ctx.Err() != nil {
+			return
+		}
+		access, ok := r.access(login.AuthID)
+		if !ok {
+			continue
+		}
+		reading, err := r.claude.read(ctx, access, r.budgets.now())
+		if err != nil {
+			log.Infof("key budgets: login %s wasn't redeemed, its usage can't be read: %v", login.Index, err)
+			continue
+		}
+		now = r.budgets.now()
+		if !worthRedeeming(reading, block.Nitro.MinHoursToReset, now) {
+			continue
+		}
+		attempt, err := r.storeAttempt(ctx, key, login, reading)
+		if err != nil {
+			log.Warnf("key budgets: login %s wasn't redeemed: %v", login.Index, err)
+			return
+		}
+		r.claim(ctx, access, login, reading, attempt)
+		return
+	}
+}
+
+func (r *Redeemer) mayRedeem(block *config.KeyBudgetsConfig, now time.Time) bool {
+	return block != nil && block.Enforce != config.KeyBudgetEnforceOff && block.AgentLimits.RedemptionsPerDay > 0 &&
+		r.deps.Enforcing != nil && r.deps.Enforcing(redeemProvider, now)
+}
+
+func (r *Redeemer) lookedLately(now time.Time) bool {
+	last := r.lastLook.Load()
+	return last != nil && now.Sub(*last).Abs() < looksAgainAfter
+}
+
+func (r *Redeemer) access(authID string) (RedeemableLogin, bool) {
+	if r.deps.Login == nil {
+		return RedeemableLogin{}, false
+	}
+	access, ok := r.deps.Login(authID)
+	access.Organization = strings.TrimSpace(access.Organization)
+	return access, ok && access.Do != nil && organizationID.MatchString(access.Organization)
+}
+
+func (r *Redeemer) candidates(perDay int, now time.Time) []LoginLevels {
+	logins := r.outOfQuota(now)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.loadLocked(now); err != nil {
+		log.Warnf("key budgets: no free reset is redeemed, earlier ones can't be read: %v", err)
+		return nil
+	}
+	if r.countLocked(now) >= perDay || r.waitsForItsEndLocked(logins) {
+		return nil
+	}
+	logins = slices.DeleteFunc(logins, func(login LoginLevels) bool {
+		week, _ := levelOf(login, Window7d)
+		return week.Used < emptyFromPercent || !week.ResetsAt.After(now) || !login.FreeResetsKnown || login.FreeResets <= 0 ||
+			r.triedTodayLocked(login.Index, now)
+	})
+	slices.SortStableFunc(logins, func(a, b LoginLevels) int {
+		weekA, _ := levelOf(a, Window7d)
+		weekB, _ := levelOf(b, Window7d)
+		return weekB.ResetsAt.Compare(weekA.ResetsAt)
+	})
+	return logins
+}
+
+func worthRedeeming(reading claudeReading, minHours float64, now time.Time) bool {
+	if reading.used < emptyFromPercent || !reading.resetsAt.After(now) || reading.grant == "" {
+		return false
+	}
+	grantIsLostFirst := !reading.grantEndsAt.IsZero() && reading.grantEndsAt.Before(reading.resetsAt)
+	return grantIsLostFirst || reading.resetsAt.Sub(now).Hours() > minHours
+}
+
+var (
+	errRedeemedToday = errors.New("today's redemptions are used")
+	errNoLongerDue   = errors.New("it isn't due any more")
+)
+
+func (r *Redeemer) storeAttempt(ctx context.Context, key string, login LoginLevels, reading claudeReading) (redemption, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.budgets.now()
+	block := r.budgets.Block()
+	if !r.mayRedeem(block, now) || !r.budgets.loginEnabled(login) || len(r.outOfQuota(now)) == 0 {
+		return redemption{}, errNoLongerDue
+	}
+	if err := r.loadLocked(now); err != nil {
+		return redemption{}, err
+	}
+	if r.countLocked(now) >= block.AgentLimits.RedemptionsPerDay {
+		return redemption{}, errRedeemedToday
+	}
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return redemption{}, err
+	}
+	attempt := redemption{
+		ID: hex.EncodeToString(id), Day: dayOf(now, r.zone()).Format(time.DateOnly), At: now.UTC(),
+		Key: key, Index: login.Index, Used: reading.used, ResetsAt: reading.resetsAt,
+	}
+	if err := r.saveLocked(ctx, append(slices.Clone(r.attempts), attempt), attempt.Day); err != nil {
+		return redemption{}, err
+	}
+	r.attempts = append(r.attempts, attempt)
+	return attempt, nil
+}
+
+func (r *Redeemer) claim(ctx context.Context, access RedeemableLogin, login LoginLevels, reading claudeReading, attempt redemption) {
+	r.tell(attempt, login.Masked, RedeemedAttempted, attempt.At)
+	log.Infof("key budgets: redeeming a free reset of login %s for key %s", login.Index, attempt.Key)
+	end := r.claude.redeem(ctx, access, reading.grant, attempt.ID)
+	if end == RedeemedFailed {
+		r.finish(attempt.ID, login.Masked, end)
+		return
+	}
+	answered := r.budgets.now()
+	after, err := r.claude.read(ctx, access, answered)
+	fell := err == nil && after.used <= reading.used-leastFall && answered.Before(reading.resetsAt)
+	if end == "" && fell {
+		end = RedeemedWorked
+	}
+	if end != RedeemedWorked {
+		return
+	}
+	r.finish(attempt.ID, login.Masked, end)
+	r.clear(ctx, login.AuthID, answered)
+	if fell {
+		r.publish(login.Index, after, answered)
+	}
+}
+
+func (r *Redeemer) publish(index string, after claudeReading, at time.Time) {
+	for {
+		last := r.levels.Load()
+		if last == nil {
+			return
+		}
+		levels := slices.Clone(*last)
+		at := at.UTC().Truncate(time.Second)
+		place := slices.IndexFunc(levels, func(login LoginLevels) bool { return login.Index == index })
+		if place < 0 {
+			return
+		}
+		login := &levels[place]
+		login.ReadAt, login.RefilledAt = at, at
+		login.Levels = after.levels()
+		login.FreeResetsKnown, login.FreeResets, login.FreeUntil = false, 0, time.Time{}
+		if r.levels.CompareAndSwap(last, &levels) {
+			if r.deps.Publish != nil {
+				r.deps.Publish(levels)
+			}
+			return
+		}
+	}
+}
+
+func (r *Redeemer) SetLevels(levels []LoginLevels) {
+	if r == nil {
+		return
+	}
+	r.levels.Store(&levels)
+	if len(levels) == 0 {
+		return
+	}
+	r.inBackground("a refilled login wasn't cleared", r.follow)
+}
+
+func (r *Redeemer) follow(ctx context.Context) {
+	r.following.Lock()
+	defer r.following.Unlock()
+	now := r.budgets.now()
+	block := r.budgets.Block()
+	if block == nil {
+		return
+	}
+	levels := *r.levels.Load()
+	if block.Enforce != config.KeyBudgetEnforceOff {
+		for _, login := range levels {
+			r.clearOnce(ctx, login, now)
+		}
+	}
+	r.settle(levels, now)
+}
+
+func (r *Redeemer) clearOnce(ctx context.Context, login LoginLevels, now time.Time) {
+	if login.RefilledAt.IsZero() || !login.RefilledAt.After(r.cleared[login.AuthID]) || now.Sub(login.RefilledAt).Abs() > refillIsNewsFor ||
+		withoutQuota(login, now) || !r.budgets.loginEnabled(login) {
+		return
+	}
+	if r.clear(ctx, login.AuthID, login.RefilledAt) {
+		r.cleared[login.AuthID] = login.RefilledAt
+	}
+}
+
+func (r *Redeemer) clear(ctx context.Context, authID string, before time.Time) bool {
+	if r.deps.Refilled == nil {
+		return false
+	}
+	if err := r.deps.Refilled(ctx, authID, before); err != nil {
+		log.Warn("key budgets: a refilled login keeps its cooldown for now")
+		return false
+	}
+	return true
+}
+
+func (r *Redeemer) settle(levels []LoginLevels, now time.Time) {
+	open := r.openAttempts(now)
+	if r.looking.Load() {
+		return
+	}
+	for _, attempt := range open {
+		place := slices.IndexFunc(levels, func(login LoginLevels) bool { return login.Index == attempt.Index })
+		login := LoginLevels{Index: attempt.Index}
+		if place >= 0 {
+			login = levels[place]
+		}
+		if end := attempt.endBy(login, now); end != "" {
+			r.tell(attempt, login.Masked, RedeemedAttempted, attempt.At)
+			r.finish(attempt.ID, login.Masked, end)
+		}
+	}
+}
+
+func (r *Redeemer) openAttempts(now time.Time) []redemption {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.loadLocked(now) != nil {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(r.attempts), func(attempt redemption) bool { return attempt.End != "" })
+}
+
+func (a redemption) endBy(login LoginLevels, now time.Time) string {
+	week, known := levelOf(login, Window7d)
+	readAfter := known && login.ReadAt.After(a.At)
+	ownResetCameFirst := !login.ReadAt.Before(a.ResetsAt)
+	switch {
+	case !login.RefilledAt.Before(a.At.Truncate(time.Second)) && login.RefilledAt.Before(a.ResetsAt):
+		return RedeemedWorked
+	case readAfter && ownResetCameFirst:
+		return RedeemedUnknown
+	case readAfter && week.Used <= a.Used-leastFall:
+		return RedeemedWorked
+	case readAfter && login.ReadAt.Sub(a.At) >= pollShowsTheEnd:
+		return RedeemedFailed
+	case now.Sub(a.At) >= noPollShowsTheEnd:
+		return RedeemedUnknown
+	}
+	return ""
+}
+
+func (r *Redeemer) finish(id, masked, end string) {
+	attempt, open := r.endAttempt(id, end)
+	if !open {
+		return
+	}
+	log.Infof("key budgets: redeeming a free reset of login %s: %s", attempt.Index, end)
+	r.tell(attempt, masked, end, r.budgets.now())
+}
+
+func (r *Redeemer) endAttempt(id, end string) (redemption, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	place := slices.IndexFunc(r.attempts, func(attempt redemption) bool { return attempt.ID == id })
+	if place < 0 || r.attempts[place].End != "" {
+		return redemption{}, false
+	}
+	r.attempts[place].End = end
+	attempt := r.attempts[place]
+	if err := r.saveLocked(context.WithoutCancel(r.ctx), r.attempts, attempt.Day); err != nil {
+		log.Warnf("key budgets: how a redemption ended wasn't written: %v", err)
+	}
+	return attempt, true
+}
+
+func (r *Redeemer) tell(attempt redemption, masked, reason string, at time.Time) {
+	stage := "end"
+	if reason == RedeemedAttempted {
+		stage = reason
+	}
+	r.budgets.Neighbours().Feed.Add(Event{
+		ID: "redemption-" + attempt.ID + "-" + stage, At: at.UTC(), Kind: EventRedemption, Provider: redeemProvider,
+		Key: attempt.Key, Reason: reason,
+		Detail: map[string]any{"login": masked, "index": attempt.Index, "attempt": attempt.ID},
+	})
+}
+
+func (r *Redeemer) Redemptions(now time.Time) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.loadLocked(now); err != nil {
+		panic("key budgets: the redemptions can't be read")
+	}
+	return r.countLocked(now)
+}
+
+func (r *Redeemer) countLocked(now time.Time) int {
+	today, count := dayOf(now, r.zone()), 0
+	for _, attempt := range r.attempts {
+		if !attempt.At.Before(today) {
+			count++
+		}
+	}
+	return count
+}
+
+func (r *Redeemer) triedTodayLocked(index string, now time.Time) bool {
+	today := dayOf(now, r.zone())
+	return slices.ContainsFunc(r.attempts, func(attempt redemption) bool {
+		return attempt.Index == index && !attempt.At.Before(today)
+	})
+}
+
+func (r *Redeemer) waitsForItsEndLocked(logins []LoginLevels) bool {
+	return slices.ContainsFunc(r.attempts, func(attempt redemption) bool {
+		if attempt.End == "" {
+			return true
+		}
+		return attempt.End == RedeemedWorked && slices.ContainsFunc(logins, func(login LoginLevels) bool {
+			return login.Index == attempt.Index && !login.ReadAt.After(attempt.At)
+		})
+	})
+}
+
+func (r *Redeemer) zone() *time.Location {
+	if current := r.budgets.state.Load(); current != nil {
+		return current.zone
+	}
+	return time.UTC
+}
+
+func (r *Redeemer) loadLocked(now time.Time) error {
+	if r.loaded {
+		return nil
+	}
+	var attempts []redemption
+	store := r.budgets.Neighbours().Store
+	today := dayOf(now, r.zone())
+	for days := -attemptsReadBefore; days <= attemptsReadAfter; days++ {
+		var saved savedRedemptions
+		if _, err := store.Load(redeemKey(today.AddDate(0, 0, days).Format(time.DateOnly)), &saved); err != nil {
+			return err
+		}
+		attempts = append(attempts, saved.Attempts...)
+	}
+	r.attempts, r.loaded = attempts, true
+	return nil
+}
+
+func redeemKey(day string) string { return "redeem:" + day }
+
+func (r *Redeemer) saveLocked(ctx context.Context, attempts []redemption, day string) error {
+	ctx, cancel := context.WithTimeout(ctx, savingTimeout)
+	defer cancel()
+	saved := savedRedemptions{V: 1}
+	for _, attempt := range attempts {
+		if attempt.Day == day {
+			saved.Attempts = append(saved.Attempts, attempt)
+		}
+	}
+	return r.budgets.Neighbours().Store.SaveNow(ctx, redeemKey(day), saved, attemptsKeptFor)
+}
+
+func (r *Redeemer) Describe(status *Status, now time.Time) {
+	levels := r.levels.Load()
+	if levels == nil {
+		return
+	}
+	blocked := map[string]string{}
+	for _, login := range *levels {
+		if providerName(login.Provider) != redeemProvider {
+			continue
+		}
+		if r.budgets.loginEnabled(login) && unread(login, now) {
+			blocked[login.Index] = RedeemBlockedUnread
+		} else if _, ok := r.access(login.AuthID); !ok {
+			blocked[login.Index] = RedeemBlockedNoOrganization
+		}
+	}
+	for i := range status.Providers {
+		logins := status.Providers[i].Logins
+		for j := range logins {
+			if why, ok := blocked[logins[j].Index]; ok {
+				logins[j].RedeemBlocked = &why
+			}
+		}
+	}
+}
+
+func (r *Redeemer) inBackground(lost string, work func(context.Context)) bool {
+	r.life.Lock()
+	defer r.life.Unlock()
+	if r.ended {
+		return false
+	}
+	r.tasks.Go(func() {
+		defer r.budgets.recovered(lost)
+		work(r.ctx)
+	})
+	return true
+}
+
+func (r *Redeemer) Finish(ctx context.Context) error {
+	r.life.Lock()
+	r.ended = true
+	r.life.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.tasks.Wait()
+	}()
+	grace := time.NewTimer(finishingGrace)
+	defer grace.Stop()
+	defer r.stop()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-grace.C:
+	}
+	r.stop()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

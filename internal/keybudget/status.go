@@ -130,6 +130,7 @@ type LoginStatus struct {
 	FreeResets         *int       `json:"free_resets"`
 	FreeResetExpiresAt *time.Time `json:"free_reset_expires_at"`
 	USDPerPercent      *float64   `json:"usd_per_percent"`
+	RedeemBlocked      *string    `json:"redeem_blocked"`
 }
 
 type KeyStatus struct {

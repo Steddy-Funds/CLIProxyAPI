@@ -41,6 +41,7 @@ type Gate struct {
 	spareOneByOne sync.Mutex
 
 	earlierUseRead atomic.Bool
+	refills        atomic.Pointer[Redeemer]
 
 	mu        sync.Mutex
 	policy    *policy
@@ -130,6 +131,8 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 func (g *Gate) SetControls(controls Controls) {
 	g.controls = steadyControls{Neighbours{Controls: controls}.OrNone().Controls}
 }
+
+func (g *Gate) RefillWith(redeemer *Redeemer) { g.refills.Store(redeemer) }
 
 func (g *Gate) SetConfig(block *config.KeyBudgetsConfig) {
 	var next *policy
@@ -590,6 +593,7 @@ func (g *Gate) report(who standing, names []string, err error, now time.Time) {
 	if !enforces || len(names) == 0 {
 		return
 	}
+	g.refills.Load().Refused(who.name, who.modeNow(g.controls, now), names, err, now)
 	for _, name := range names {
 		if !g.read(name, now).spent {
 			return

@@ -37,6 +37,10 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 	s.keyBudgetGate = keybudget.NewGate(nil, deps, budgets.Neighbours())
 	budgets.Join(keybudget.Neighbours{Pots: s.keyBudgetGate})
 	budgets.DescribeWith(s.keyBudgetGate)
+	s.keyBudgetRedeemer = keybudget.NewRedeemer(budgets, s.keyBudgetRedeemDeps(budgets))
+	s.keyBudgetGate.RefillWith(s.keyBudgetRedeemer)
+	budgets.DescribeWith(s.keyBudgetRedeemer)
+	s.flushBeforeKeyBudgetLedger("a free reset being redeemed", s.keyBudgetRedeemer.Finish)
 	s.stopKeyBudgetGate = func() {}
 	s.flushBeforeKeyBudgetLedger("the limited keys' pot", func(context.Context) error {
 		s.stopKeyBudgetGate()
@@ -49,6 +53,7 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
 	s.keyBudgets.SetLevels(levels)
 	s.keyBudgetGate.SetLevels(levels)
+	s.keyBudgetRedeemer.SetLevels(levels)
 }
 
 func (s *Service) startKeyBudgetGate() {

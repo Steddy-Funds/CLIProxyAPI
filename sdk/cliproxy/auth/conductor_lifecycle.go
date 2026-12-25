@@ -997,6 +997,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.Generation = existing.Generation + 1
 	}
 	auth.ClearFileSnapshot()
+	auth.forgetQuotaReadings(m.refilledAt[auth.ID])
 	authClone := auth.Clone()
 	if validAntigravityModelEnumAuth(existingBeforeSave) && !SameAntigravityModelCatalogScope(existingBeforeSave, authClone) {
 		m.modelRouteQuota.forget(auth.ID)
