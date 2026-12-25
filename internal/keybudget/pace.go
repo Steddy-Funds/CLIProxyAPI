@@ -41,6 +41,8 @@ type pot struct {
 	LowSince time.Time          `json:"low_since"`
 	Base     time.Time          `json:"base"`
 	Seen     map[string]float64 `json:"seen"`
+
+	paid float64
 }
 
 const potVersion = 1
@@ -56,6 +58,7 @@ func (p *pot) fill(pace evenPace, now time.Time) {
 func (p *pot) pay(usd float64) (beyond float64) {
 	paid := min(usd, p.USD)
 	p.USD -= paid
+	p.paid += paid
 	return usd - paid
 }
 

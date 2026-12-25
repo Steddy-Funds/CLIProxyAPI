@@ -101,8 +101,10 @@ Usage runs out in this order:
    above it are still owed, past its own guarantee too.
 
 A hold takes the place of the flat reserve of [model routing](model-routing.md) on its
-provider. When the usage history, the ledger or the block can't be read, keys are served as
-if there were no budgets. So is every call while no key names could be read.
+provider. When the usage history or the block can't be read, keys are served as if there were
+no budgets. So is every call while no key names could be read. While the ledger can't be read,
+the budgets hold on what was used since the start: the pot goes on from what it held before,
+and a hold counts no earlier use as spent.
 
 ### The pace
 

@@ -99,11 +99,12 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	b := g.compute(policy, levels, rates, name, now)
 	b.version = version
 	b.enforcing = policy.Enforce == config.KeyBudgetEnforceOn || ready
-	next, earlierUseRead := now.Truncate(time.Hour).Add(-seenFor), g.earlierUseRead.Load()
+	next, merges := now.Truncate(time.Hour).Add(-seenFor), g.mergesOfEarlierUse()
 	if base.IsZero() || base.After(now) {
 		base = next
 	}
 	uses := g.usesOf(policy, b, name, base, next, now)
+	mergedMeanwhile := g.mergesOfEarlierUse() != merges
 
 	g.mu.Lock()
 	if g.policy != policy {
@@ -115,9 +116,9 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 		if p.pot == nil {
 			p.pot = newPot(b.pace, uses, next, now)
 		}
-		if !earlierUseRead || p.countedTooEarly {
+		if p.baselineAt != merges || mergedMeanwhile {
 			p.pot.countFrom(uses, next)
-			p.countedTooEarly = !earlierUseRead
+			p.baselineAt = merges
 		}
 		g.settlePot(p, b, uses, name, next, now)
 	}
@@ -150,8 +151,12 @@ func (g *Gate) loadPot(policy *policy, name string, p *provider, now time.Time) 
 	if !found || err != nil || saved.V != potVersion {
 		return
 	}
-	p.ready, p.saved = p.ready || saved.Ready, saved
+	p.ready, p.saved = p.ready || saved.Ready, saved.copy()
 	if saved.Pot != nil {
+		if untilNow := p.pot; untilNow != nil {
+			saved.Pot.USD = max(0, saved.Pot.USD-untilNow.paid)
+			saved.Pot.Base, saved.Pot.Seen = untilNow.Base, untilNow.Seen
+		}
 		p.pot = saved.Pot
 	}
 }
@@ -271,18 +276,15 @@ func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time
 	return uses
 }
 
-type ledgerThatLoads interface {
-	Loaded() (loaded bool, lost int)
+type ledgerThatReadsEarlierUse interface {
+	MergesOfEarlierUse() int64
 }
 
-func (g *Gate) noteEarlierUse() {
-	if g.earlierUseRead.Load() {
-		return
+func (g *Gate) mergesOfEarlierUse() int64 {
+	if book, reads := g.ledger.(ledgerThatReadsEarlierUse); reads {
+		return book.MergesOfEarlierUse()
 	}
-	if book, reads := g.ledger.(ledgerThatLoads); reads {
-		loaded, _ := book.Loaded()
-		g.earlierUseRead.Store(loaded)
-	}
+	return 0
 }
 
 func newPot(pace evenPace, uses []potUse, base, now time.Time) *pot {
@@ -336,13 +338,16 @@ func (p *provider) toSave(now time.Time) (savedPot, bool) {
 }
 
 func (p *provider) asSaved() savedPot {
-	saved := savedPot{V: potVersion, Ready: p.ready}
-	if p.pot != nil {
-		pot := *p.pot
+	return savedPot{V: potVersion, Ready: p.ready, Pot: p.pot}.copy()
+}
+
+func (s savedPot) copy() savedPot {
+	if s.Pot != nil {
+		pot := *s.Pot
 		pot.Seen = maps.Clone(pot.Seen)
-		saved.Pot = &pot
+		s.Pot = &pot
 	}
-	return saved
+	return s
 }
 
 func (g *Gate) bookBeyond(now time.Time) {

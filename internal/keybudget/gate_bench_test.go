@@ -25,9 +25,36 @@ type gateLedger struct {
 	panics bool
 
 	cacheReadsCountHalf bool
+
+	merges        int64
+	beforeNextSum func()
 }
 
-func (l *gateLedger) Sum(f Filter, _ time.Time) Spend {
+func (l *gateLedger) MergesOfEarlierUse() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.merges
+}
+
+func (l *gateLedger) mergeEarlierUse(key, provider string, usd float64, at time.Time) {
+	l.spend(key, provider, usd, at)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.merges++
+}
+
+func (l *gateLedger) Sum(f Filter, now time.Time) Spend {
+	l.mu.Lock()
+	first := l.beforeNextSum
+	l.beforeNextSum = nil
+	l.mu.Unlock()
+	if first != nil {
+		first()
+	}
+	return l.sum(f, now)
+}
+
+func (l *gateLedger) sum(f Filter, _ time.Time) Spend {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.panics {

@@ -47,6 +47,12 @@ func runGateway(path string) int {
 		fmt.Println("config:", err)
 		return 1
 	}
+	if stored := os.Getenv(slowStoreEnv); stored != "" {
+		if err = serveFromASlowStore(stored); err != nil {
+			fmt.Println("store:", err)
+			return 1
+		}
+	}
 	service, err := NewBuilder().WithConfig(cfg).WithConfigPath(path).Build()
 	if err != nil {
 		fmt.Println("build:", err)

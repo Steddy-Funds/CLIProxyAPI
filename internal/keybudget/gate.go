@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -39,8 +38,6 @@ type Gate struct {
 	writing       sync.Mutex
 	spareOneByOne sync.Mutex
 
-	earlierUseRead atomic.Bool
-
 	mu        sync.Mutex
 	policy    *policy
 	rates     Rates
@@ -70,7 +67,7 @@ type provider struct {
 	loadAt time.Time
 	saved  savedPot
 
-	countedTooEarly bool
+	baselineAt int64
 
 	reserved int64
 	inside   map[string]int64
@@ -125,8 +122,6 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 	if g.enabled == nil {
 		g.enabled = func(string) bool { return true }
 	}
-	_, reads := g.ledger.(ledgerThatLoads)
-	g.earlierUseRead.Store(!reads)
 	g.SetConfig(block)
 	return g
 }
@@ -213,7 +208,6 @@ func (g *Gate) Refresh(now time.Time) {
 	}
 	g.mu.Unlock()
 	if enforces {
-		g.noteEarlierUse()
 		for name := range names {
 			g.write(name, now)
 		}
@@ -240,8 +234,10 @@ func (g *Gate) SaveBeforeShutdown(now time.Time) {
 	}
 }
 
-func (p *policy) enforces() bool {
-	return p != nil && p.Enforce != config.KeyBudgetEnforceOff
+func (p *policy) enforces() bool { return p != nil && enforces(&p.KeyBudgetsConfig) }
+
+func enforces(block *config.KeyBudgetsConfig) bool {
+	return block != nil && block.Enforce != config.KeyBudgetEnforceOff
 }
 
 func providerName(name string) string { return strings.ToLower(strings.TrimSpace(name)) }

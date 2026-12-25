@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -74,10 +75,9 @@ func (e *enforcedGateway) restart(how syscall.Signal) {
 	e.gateway = e.files.start(e.t)
 	e.untilItWatchesAndKnows(percentUsedWithAFullPot)
 	eventually(e.t, "budgets are enforced again", func() bool { return e.provider("claude").Get("pot").IsObject() }, func() string { return e.status("client-manager").Raw })
-	e.untilTheGateHasReadTheLedger()
 }
 
-func (e *enforcedGateway) untilTheGateHasReadTheLedger() {
+func (e *enforcedGateway) untilTheGateHasRefreshed() {
 	e.t.Helper()
 	const refreshes = 4
 	potAtEachRefresh := map[string]bool{}
@@ -182,6 +182,105 @@ func TestTheManagersChangesOpenALimitedKeyWithinTheDaysBounds(t *testing.T) {
 	e.mustCall("/v1/messages", "client-product", claudeCall, nil)
 	if own := e.told("client-product"); slices.ContainsFunc(own, func(event string) bool { return strings.Contains(event, "change ") }) {
 		t.Errorf("a reader sees the changes of others: %v", own)
+	}
+	e.checkLog()
+}
+
+const slowStoreEnv = "KEY_BUDGET_TEST_SLOW_STORE"
+
+type storeSlowToGiveHours struct {
+	kvstore.KVClient
+	slowWhileThere string
+}
+
+func serveFromASlowStore(path string) error {
+	store, err := kvstore.OpenBoltStore(path)
+	if err != nil {
+		return err
+	}
+	slow := storeSlowToGiveHours{store, path + ".slow"}
+	kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) { return slow, true, nil })
+	return nil
+}
+
+func (s storeSlowToGiveHours) KVMGet(ctx context.Context, keys ...string) ([][]byte, []bool, error) {
+	isSlow := func() bool {
+		_, err := os.Stat(s.slowWhileThere)
+		return err == nil
+	}
+	for asksForHours := strings.HasPrefix(keys[0], "kb:v1:hour:"); asksForHours && isSlow(); {
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return s.KVClient.KVMGet(ctx, keys...)
+}
+
+func (e *enforcedGateway) restartOnASlowStore() (answersAgain func()) {
+	e.t.Helper()
+	e.checkLog()
+	e.end(syscall.SIGTERM)
+	stored := filepath.Join(e.files.dir, "slow.db")
+	if err := os.Rename(filepath.Join(e.files.dir, "kv.db"), stored); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(stored+".slow", nil, 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	e.files.env = append(e.files.env, slowStoreEnv+"="+stored)
+	e.gateway = e.files.start(e.t)
+	e.untilItWatchesAndKnows(percentUsedWithAFullPot)
+	eventually(e.t, "budgets are enforced again", func() bool { return e.provider("claude").Get("pot").IsObject() }, func() string { return e.status("client-manager").Raw })
+	return func() {
+		e.t.Helper()
+		if err := os.Remove(stored + ".slow"); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+func TestASlowStoreLiftsNeitherThePaceNorTheDaysDollars(t *testing.T) {
+	t.Parallel()
+	e := startEnforcedGateway(t, "on", "limited", percentUsedWithAFullPot)
+	pot := func() float64 { return e.provider("claude").Get("pot.usd").Float() }
+	eventually(t, "the pot is there", func() bool { return pot() > 0 }, func() string { return e.status("client-manager").Raw })
+	paidOnce := pot() - enforcedUSDPerCall/2
+	e.spend("agent", 1)
+	eventually(t, "the pot pays before the restart", func() bool { return pot() < paidOnce }, func() string { return e.provider("claude").Raw })
+	e.mustChange(`"id":"extra-1","op":"extra","usd":30,"minutes":60`)
+
+	answersAgain := e.restartOnASlowStore()
+	if used := e.used("agent").Get("today.usd").Float(); used != 0 {
+		t.Fatalf("the ledger is read already: $%v", used)
+	}
+	calls := 0
+	for left := pot(); left > 0; left -= enforcedUSDPerCall {
+		e.spend("agent", 1)
+		calls++
+	}
+	eventually(t, "the pot is empty with the ledger unread", func() bool { return pot() <= 0 }, func() string { return e.provider("claude").Raw })
+	pastThePot := e.addedByAgents()
+	if pastThePot <= 0 || pastThePot >= enforcedUSDPerCall {
+		t.Errorf("$%v are booked on the day for the call that emptied the pot", pastThePot)
+	}
+	e.spend("agent", 1)
+	calls++
+	e.eventuallyTold("the extra ended by its dollars", "change_ended dollars")
+	e.refusal("pace")
+
+	added := e.addedByAgents()
+	answersAgain()
+	eventually(t, "the earlier use is back", func() bool {
+		return e.used("agent").Get("today.usd").Float() == float64(calls+1)*enforcedUSDPerCall
+	}, func() string { return e.used("agent").Raw })
+	e.untilTheGateHasRefreshed()
+	if again := e.addedByAgents(); again != added {
+		t.Errorf("$%v were added before the ledger was read and $%v after", added, again)
+	}
+	if left := pot(); left <= 0 || left > 1 {
+		t.Errorf("the pot holds $%v, want what filled since it was empty", left)
 	}
 	e.checkLog()
 }

@@ -1,6 +1,7 @@
 package keybudget
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -220,8 +221,21 @@ func TestManyCallersStopAtTheKeepLineOfTheRealChanges(t *testing.T) {
 }
 
 func TestAnExtraOpensAnEmptyPotAndEndsByItsDollars(t *testing.T) {
+	t.Run("ledger read", func(t *testing.T) {
+		w := newWholeBench(t)
+		w.ledger.mergeEarlierUse("swarm", "claude", 25, gateNoon.Add(-time.Hour))
+		w.spendsAnExtra(t)
+	})
+	t.Run("a store that never answers the gate and the ledger", func(t *testing.T) {
+		w := newWholeBench(t)
+		w.store.broken = errors.New("no answer")
+		w.spendsAnExtra(t)
+	})
+}
+
+func (w *wholeBench) spendsAnExtra(t *testing.T) {
+	t.Helper()
 	const callUSD, extraUSD = 2.0, 6.0
-	w := newWholeBench(t)
 	w.ledger.recent["swarm"] = callUSD
 	login := halfUsed("a", "claude")
 	w.runs(gateNoon, gateNoon, login)
