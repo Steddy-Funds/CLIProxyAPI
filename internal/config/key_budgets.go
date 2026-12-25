@@ -208,6 +208,9 @@ func (c *KeyBudgetsConfig) validateKeys() error {
 		if key.Name == KeyBudgetOtherKey && key.Mode == KeyBudgetModeControl {
 			return fmt.Errorf("%s: %s stands for every key without a name and can't be control", at, KeyBudgetOtherKey)
 		}
+		if key.Mode == KeyBudgetModeControl && key.SubagentsAs != "" {
+			return fmt.Errorf("%s is control, so its sub-agents make no calls either and subagents-as can't be set", at)
+		}
 		if i == 0 && key.Mode != KeyBudgetModeFree && key.Mode != KeyBudgetModeNitro {
 			return errors.New("the first key of key-budgets must be free or nitro")
 		}

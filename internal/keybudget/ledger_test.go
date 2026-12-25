@@ -63,7 +63,7 @@ func (c *flakyClient) KVSync(context.Context) error {
 	return nil
 }
 
-func openStore(t *testing.T) *flakyClient {
+func openStore(t testing.TB) *flakyClient {
 	t.Helper()
 	store, err := kvstore.OpenBoltStore(filepath.Join(t.TempDir(), "kv.db"), kvstore.WithSyncMode("never"), kvstore.WithNowFunc(func() time.Time { return testNow }))
 	if err != nil {
@@ -294,6 +294,39 @@ func TestUseIsKept35Days(t *testing.T) {
 	if calls := ledger.Sum(Filter{}, testNow).Calls; calls != 1 || len(ledger.hours) != 1 {
 		t.Errorf("%d calls, %d hours", calls, len(ledger.hours))
 	}
+}
+
+func TestOldUseIsDroppedWithoutAStoreToo(t *testing.T) {
+	ledger := NewBook(storeOn(nil), testPrices(t, nil))
+	ledger.Add(use("a", "claude", "1", testNow), million(1))
+	later := testNow.Add(36 * 24 * time.Hour)
+	ledger.Add(use("a", "claude", "1", later), million(1))
+	if err := ledger.Load(context.Background(), later); err == nil {
+		t.Fatal("there is a store")
+	}
+	if len(ledger.hours) != 1 {
+		t.Errorf("%d hours are kept", len(ledger.hours))
+	}
+}
+
+func TestAPanicInRepricingLeavesTheLedgerUsable(t *testing.T) {
+	ledger := NewBook(storeOn(nil), testPrices(t, nil))
+	ledger.Add(use("a", "claude", "1", testNow), million(1))
+	for of := range ledger.recent {
+		ledger.recent[of] = nil
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("nothing panicked")
+			}
+		}()
+		ledger.SetPrices(testPrices(t, nil))
+	}()
+	if !ledger.mu.TryLock() {
+		t.Fatal("the ledger stays locked")
+	}
+	ledger.mu.Unlock()
 }
 
 func TestRecentIsThe90thPercentileOfTheLastCalls(t *testing.T) {

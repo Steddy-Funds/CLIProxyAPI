@@ -516,6 +516,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		}
 		helps.InitializeApplyPatchStream(translationCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
 		var streamUsage helps.StreamUsageBuffer
+		reporter.TrackStreamUsage(&streamUsage)
 		var seenDone bool
 		var terminalDelivered bool
 		var sawFinishReason bool

@@ -16,11 +16,13 @@ const openRouterList = `{"data":[
 {"id":"~anthropic/claude-opus-latest","pricing":{"prompt":"0.000001","completion":"0.000001"}},
 {"id":"openrouter/auto","pricing":{"prompt":"-1","completion":"-1"}},
 {"id":"openai/gpt-5.5","pricing":{"prompt":"0.000005","completion":"0.00003","input_cache_read":"0.0000005","overrides":[{"min_prompt_tokens":272000,"prompt":"0.00001","completion":"0.000045","input_cache_read":"0.000001"}]}},
+{"id":"vendor/free-cache","pricing":{"prompt":"0.000001","completion":"0.000002","input_cache_read":"0"}},
 {"id":"vendor/by-hour","pricing":{"prompt":"0.0000001","completion":"0.0000002","overrides":[{"start_hour":1,"prompt":"0.00009"}]}},
-{"id":"vendor/odd-step","pricing":{"prompt":"0.000001","completion":"0.000002","overrides":[{"min_prompt_tokens":128000,"prompt":"0.000002"}]}}
+{"id":"vendor/odd-step","pricing":{"prompt":"0.000001","completion":"0.000002","overrides":[{"min_prompt_tokens":128000,"prompt":"0.000002"}]}},
+{"id":"vendor/no-cache-price","pricing":{"prompt":"0.00003","completion":"0.00018","overrides":[{"min_prompt_tokens":272000,"prompt":"0.00006","completion":"0.00027"}]}}
 ]}`
 
-func testPrices(t *testing.T, overrides map[string]config.ModelPrice) *Prices {
+func testPrices(t testing.TB, overrides map[string]config.ModelPrice) *Prices {
 	t.Helper()
 	table, err := PriceTableFromOpenRouter([]byte(openRouterList), time.Unix(1_800_000_000, 0))
 	if err != nil {
@@ -44,7 +46,7 @@ func TestListLeavesOutVariantsAliasesAndRouters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(table.Models) != 4 {
+	if len(table.Models) != 6 {
 		t.Errorf("models: %v", table.Models)
 	}
 	if steps := table.Models["vendor/by-hour"]; len(steps) != 1 || steps[0].Input != 0.1 {
@@ -91,6 +93,29 @@ func TestPromptOfAThresholdsSizeIsStillInTheBandBelow(t *testing.T) {
 	tokens := Tokens{Uncached: 1_000_000, Output: 1_000_000}
 	if below, above := prices.Cost("codex", "gpt-5.5", Band(272_000), "", tokens).USD, prices.Cost("codex", "gpt-5.5", Band(272_001), "", tokens).USD; !closeTo(below, 35) || !closeTo(above, 55) {
 		t.Errorf("below %v, above %v", below, above)
+	}
+}
+
+func TestAPromptBandWithoutACachePriceChargesItsOwnInputPrice(t *testing.T) {
+	table, err := PriceTableFromOpenRouter([]byte(openRouterList), time.Unix(1_800_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := table.Models["vendor/no-cache-price"]
+	if len(steps) != 2 {
+		t.Fatalf("steps: %v", steps)
+	}
+	for i, input := range []float64{30, 60} {
+		if step := steps[i]; step.Input != input || step.CacheRead != input || step.CacheWrite5m != input || step.CacheWrite1h != input {
+			t.Errorf("step %d: %+v, want %v for each class of the prompt", i, step, input)
+		}
+	}
+	if free := table.Models["vendor/free-cache"][0]; free.CacheRead != 0 || free.CacheWrite5m != 1 {
+		t.Errorf("cache reads listed as free: %+v", free)
+	}
+	long := table.Models["vendor/odd-step"][1]
+	if long.CacheRead != 2 || long.Output != 2 {
+		t.Errorf("an output price the band leaves out: %+v", long)
 	}
 }
 

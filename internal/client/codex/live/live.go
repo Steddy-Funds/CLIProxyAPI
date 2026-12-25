@@ -58,9 +58,10 @@ type mediaRelayFactory interface {
 }
 
 type mediaSessionRoute struct {
-	proxyURL   string
-	credential string
-	authIndex  string
+	proxyURL        string
+	credential      string
+	authIndex       string
+	observeUpstream func([]byte)
 }
 
 type mediaSessionLimiter struct {
@@ -290,6 +291,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		}()
 	}
 
+	responses := newCallUsage(detachedUsageContext(ctx, c), model, selected)
 	if mediaRelay != nil {
 		clientOffer, errSDP := callRequestSDP(upstreamBody, upstreamContentType)
 		if errSDP != nil {
@@ -301,6 +303,8 @@ func (h *Handler) Handle(c *gin.Context) {
 			proxyURL:   proxyURLForAuth(runtimeConfig, selected),
 			credential: mediaCredentialName(selected, selectedIndex),
 			authIndex:  selectedIndex,
+
+			observeUpstream: responses.observe,
 		})
 		if errSDP != nil {
 			writeLiveError(c, clienterror.HTTPStatusFromErrorOr(errSDP, http.StatusBadGateway), errSDP.Error())
@@ -351,8 +355,10 @@ func (h *Handler) Handle(c *gin.Context) {
 		writeLiveError(c, clienterror.HTTPStatusFromErrorOr(errContext, http.StatusRequestTimeout), errContext.Error())
 		return
 	}
+	reporter := helps.NewUsageReporter(ctx, "codex", model, selected)
 	resp, errRequest := performRequest(selected)
 	if errRequest != nil {
+		reporter.PublishFailure(ctx, errRequest)
 		if selection != nil {
 			selection.End("request_failed")
 		}
@@ -376,6 +382,8 @@ func (h *Handler) Handle(c *gin.Context) {
 		if errBind := selection.Bind(closeResponseBody); errBind != nil {
 			if resp.StatusCode == http.StatusUnauthorized {
 				h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", model)
+			} else {
+				reporter.PublishFailure(ctx, errBind)
 			}
 			selection.End("response_bind_failed")
 			writeLiveError(c, http.StatusServiceUnavailable, errBind.Error())
@@ -390,6 +398,8 @@ func (h *Handler) Handle(c *gin.Context) {
 		helps.AppendAPIResponseChunk(ctx, runtimeConfig, responseBody)
 		if selection != nil && resp.StatusCode == http.StatusUnauthorized {
 			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", model, responseBody)
+		} else {
+			reporter.PublishFailure(ctx, errResponse)
 		}
 		helps.RecordAPIResponseError(ctx, runtimeConfig, errResponse)
 		message := "Failed to read Codex live response"
@@ -405,6 +415,8 @@ func (h *Handler) Handle(c *gin.Context) {
 	if selection != nil && resp.StatusCode == http.StatusUnauthorized {
 		h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", model, responseBody)
 		log.WithField("status", resp.StatusCode).Warnf("codex live upstream request failed: %s", logging.SafeDiagnosticForLog(string(responseBody)))
+	} else {
+		reporter.PublishRelayedResponse(ctx, resp.StatusCode, responseBody)
 	}
 	responseBodyToWrite := responseBody
 	success := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
@@ -445,6 +457,7 @@ func (h *Handler) Handle(c *gin.Context) {
 				authID:          selected.ID,
 				model:           model,
 				media:           mediaSession,
+				usage:           responses,
 				sessionID:       clientMeta.SessionID,
 				parentSessionID: clientMeta.ParentSessionID,
 			}

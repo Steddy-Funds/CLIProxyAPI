@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,7 +32,7 @@ func testBlock(namesFile string) *config.KeyBudgetsConfig {
 	return &block
 }
 
-func budgetsFor(t *testing.T, deps Deps, names map[string]string) *Budgets {
+func budgetsFor(t testing.TB, deps Deps, names map[string]string) *Budgets {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "key-names.json")
 	writeNames(t, path, names)
@@ -123,6 +124,16 @@ func TestSettleNamesTheKeyAndItsSubagents(t *testing.T) {
 		if got := budgets.Settle(test.principal, test.header, test.frame); got != test.want {
 			t.Errorf("%s: %+v, want %+v", name, got, test.want)
 		}
+	}
+}
+
+func TestAControlKeysSubagentsMakeNoCallsEither(t *testing.T) {
+	budgets := budgetsFor(t, Deps{}, map[string]string{"k3": "manager"})
+	manager := budgets.state.Load().keys["manager"]
+	manager.SubagentsAs = "swarm"
+	budgets.state.Load().keys["manager"] = manager
+	if got := budgets.Settle("k3", http.Header{"X-Claude-Code-Agent-Id": {"a1"}}, nil); got != (Settled{Key: "manager", Control: true}) {
+		t.Errorf("%+v", got)
 	}
 }
 
@@ -418,5 +429,32 @@ func TestBlocksCacheReadWeightAppliesAtOnceAndLeavesTheStatusAlone(t *testing.T)
 	}
 	if now := statusOf(t, budgets, "swarm").Get("keys").Raw; now != shown {
 		t.Errorf("the status changed from %s to %s", shown, now)
+	}
+}
+
+func BenchmarkWhatACallWaitsFor(b *testing.B) {
+	names := make(map[string]string, 50)
+	for i := range 50 {
+		names[fmt.Sprintf("k%d", i)] = fmt.Sprintf("name-%d", i)
+	}
+	names["agent-key"] = "agent"
+	budgets := budgetsFor(b, Deps{}, names)
+	turnMetadata := `"client_metadata":{"x-codex-turn-metadata":"{\"subagent_kind\":\"thread_spawn\"}"}`
+	input := `"input":[{"role":"user","content":"` + strings.Repeat("a line of text\\n", 1_400_000/16) + `"}]`
+	for name, call := range map[string]struct {
+		header http.Header
+		frame  []byte
+	}{
+		"http":                    {http.Header{"X-Claude-Code-Agent-Id": {"a1"}}, nil},
+		"websocket, 1.4 MB frame": {http.Header{}, []byte(`{"type":"response.create",` + input + `,` + turnMetadata + `}`)},
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if budgets.Settle("agent-key", call.header, call.frame).Key != "swarm" {
+					b.Fatal("the mark isn't seen")
+				}
+			}
+		})
 	}
 }

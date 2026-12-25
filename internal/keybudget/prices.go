@@ -1,6 +1,7 @@
 package keybudget
 
 import (
+	"cmp"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -313,7 +314,7 @@ func PriceTableFromOpenRouter(list []byte, readAt time.Time) (PriceTable, error)
 		if strings.HasPrefix(model.ID, "~") || strings.Contains(model.ID, ":") {
 			continue
 		}
-		base, ok, err := model.Pricing.rate(Rate{})
+		base, ok, err := model.Pricing.rate()
 		if err != nil {
 			return table, fmt.Errorf("model %s: %w", model.ID, err)
 		}
@@ -326,7 +327,7 @@ func PriceTableFromOpenRouter(list []byte, readAt time.Time) (PriceTable, error)
 			if appliesByTimeOfDay {
 				continue
 			}
-			rate, okRate, errRate := override.rate(base)
+			rate, okRate, errRate := override.over(model.Pricing.openRouterPricing).rate()
 			if errRate != nil || !okRate {
 				return table, fmt.Errorf("model %s has a bad override", model.ID)
 			}
@@ -353,10 +354,22 @@ func nearestBand(threshold int64) uint8 {
 	return uint8(best)
 }
 
-func (p openRouterPricing) rate(base Rate) (rate Rate, ok bool, err error) {
-	read := func(text string, missing float64) float64 {
+func (p openRouterPricing) over(base openRouterPricing) openRouterPricing {
+	return openRouterPricing{
+		Prompt:            cmp.Or(p.Prompt, base.Prompt),
+		Completion:        cmp.Or(p.Completion, base.Completion),
+		InputCacheRead:    cmp.Or(p.InputCacheRead, base.InputCacheRead),
+		InputCacheWrite:   cmp.Or(p.InputCacheWrite, base.InputCacheWrite),
+		InputCacheWrite1h: cmp.Or(p.InputCacheWrite1h, base.InputCacheWrite1h),
+		WebSearch:         cmp.Or(p.WebSearch, base.WebSearch),
+	}
+}
+
+func (p openRouterPricing) rate() (rate Rate, ok bool, err error) {
+	perToken := func(listed ...string) float64 {
+		text := cmp.Or(listed...)
 		if text == "" {
-			return missing
+			return 0
 		}
 		value, errParse := strconv.ParseFloat(text, 64)
 		if errParse != nil || math.IsNaN(value) || math.IsInf(value, 0) {
@@ -365,20 +378,14 @@ func (p openRouterPricing) rate(base Rate) (rate Rate, ok bool, err error) {
 		}
 		return value
 	}
-	perMillion := func(text string, missing float64) float64 {
-		return math.Round(read(text, missing/1e6)*1e6*1e9) / 1e9
+	perMillion := func(listed ...string) float64 { return math.Round(perToken(listed...)*1e6*1e9) / 1e9 }
+	rate = Rate{
+		Input:        perMillion(p.Prompt),
+		Output:       perMillion(p.Completion),
+		CacheRead:    perMillion(p.InputCacheRead, p.Prompt),
+		CacheWrite5m: perMillion(p.InputCacheWrite, p.Prompt),
+		CacheWrite1h: perMillion(p.InputCacheWrite1h, p.InputCacheWrite, p.Prompt),
+		WebSearch:    perToken(p.WebSearch),
 	}
-	rate.Input = perMillion(p.Prompt, base.Input)
-	rate.Output = perMillion(p.Completion, base.Output)
-	or := func(value, fallback float64) float64 {
-		if value > 0 {
-			return value
-		}
-		return fallback
-	}
-	rate.CacheRead = perMillion(p.InputCacheRead, or(base.CacheRead, rate.Input))
-	rate.CacheWrite5m = perMillion(p.InputCacheWrite, or(base.CacheWrite5m, rate.Input))
-	rate.CacheWrite1h = perMillion(p.InputCacheWrite1h, or(base.CacheWrite1h, rate.CacheWrite5m))
-	rate.WebSearch = read(p.WebSearch, base.WebSearch)
 	return rate, err == nil && rate.Input >= 0 && rate.Output >= 0, err
 }
