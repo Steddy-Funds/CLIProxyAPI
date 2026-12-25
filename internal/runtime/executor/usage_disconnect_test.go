@@ -23,6 +23,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
 )
 
 func logClientBytes(t *testing.T, chunks [][]byte) {
@@ -295,6 +296,28 @@ func TestClaudeNonStreamCutOffKeepsReportedUsage(t *testing.T) {
 	ledger.Expect(t, usagetest.Record{Failed: true, Input: 10, Output: 2})
 }
 
+func TestClaudeNonStreamSuccessWithoutUsageLeavesOneRecord(t *testing.T) {
+	ledger := usagetest.NewLedger(t)
+	ctx, _ := ledger.Context(t)
+	ctx = scriptedUpstream(ctx, "text/event-stream", &scriptedStreamBody{chunks: [][]byte{[]byte(strings.Join([]string{
+		`data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[]}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+		`data: {"type":"content_block_stop","index":0}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+		`data: {"type":"message_stop"}`,
+	}, "\n\n") + "\n\n")}})
+	auth := &cliproxyauth.Auth{ID: ledger.AuthID, Attributes: map[string]string{"api_key": "test-key", "base_url": "https://example.invalid"}}
+	_, errExecute := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{
+		Model:   "claude-sonnet-4-6",
+		Payload: []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`),
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI})
+	if errExecute != nil {
+		t.Fatal(errExecute)
+	}
+	ledger.Expect(t, usagetest.Record{})
+}
+
 type expiringContext struct {
 	context.Context
 	done    chan struct{}
@@ -463,6 +486,38 @@ func TestAntigravityClaudeExecuteFailureKeepsReportedUsage(t *testing.T) {
 	}
 }
 
+func TestAntigravityRetryEndingInExhaustedBudgetKeepsTheRetriedUsage(t *testing.T) {
+	installFakeTPUSleeper(t, nil)
+	const continues = `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"CONTINUATION","continuationToken":"next"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}}` + "\n\n"
+	const retriedLeg = `data: {"response":{"usageMetadata":{"candidatesTokenCount":3,"totalTokenCount":3}}}` + "\n\n"
+	responses := []*http.Response{
+		{StatusCode: http.StatusOK, Body: &scriptedStreamBody{chunks: [][]byte{[]byte(continues)}}},
+		{StatusCode: http.StatusOK, Body: &scriptedStreamBody{chunks: [][]byte{[]byte(retriedLeg)}, finalErr: errors.New("incomplete envelope: unexpected EOF")}},
+		{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"max_output_tokens budget has already been exhausted for this continuation"}}`))},
+	}
+	ledger := usagetest.NewLedger(t)
+	ctx, _ := ledger.Context(t)
+	var next atomic.Int32
+	ctx = context.WithValue(ctx, "cliproxy.roundtripper", http.RoundTripper(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		n := int(next.Add(1))
+		if n > len(responses) {
+			return nil, errors.New("unexpected extra upstream request")
+		}
+		response := responses[n-1]
+		response.Request = r
+		response.Header = http.Header{"Content-Type": {"text/event-stream"}}
+		return response, nil
+	})))
+	_, errExecute := NewAntigravityExecutor(&config.Config{}).Execute(ctx, newIssue7882Auth(ledger.AuthID, "https://example.invalid"), cliproxyexecutor.Request{
+		Model:   "claude-sonnet-4-6",
+		Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`),
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, ResponseFormat: sdktranslator.FormatClaude})
+	if errExecute != nil {
+		t.Fatal(errExecute)
+	}
+	ledger.Expect(t, usagetest.Record{Failed: true, Output: 3}, usagetest.Record{Input: 10, Output: 2})
+}
+
 func TestAntigravityInternalRetryRecordsBothAttempts(t *testing.T) {
 	const usageOnly = `data: {"response":{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}}` + "\n\n"
 	const finished = `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}}` + "\n\n"
@@ -609,6 +664,59 @@ func TestWebsocketStreamLeavesOneUsageRecord(t *testing.T) {
 			})
 		}
 	}
+}
+
+type terminalResponseHook struct{ onTerminal func() }
+
+func (h terminalResponseHook) Levels() []log.Level { return []log.Level{log.InfoLevel} }
+
+func (h terminalResponseHook) Fire(entry *log.Entry) error {
+	if strings.Contains(entry.Message, "upstream terminal response") {
+		h.onTerminal()
+	}
+	return nil
+}
+
+func TestXAIWebsocketClientLeavingAfterCompletionKeepsTheSuccess(t *testing.T) {
+	server := websocketUpstream(t, func(conn *websocket.Conn) {
+		if _, _, errRead := conn.ReadMessage(); errRead != nil {
+			t.Errorf("read request: %v", errRead)
+			return
+		}
+		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"r1","output":[],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}`)); errWrite != nil {
+			t.Errorf("write frame: %v", errWrite)
+		}
+		_, _, _ = conn.ReadMessage()
+	})
+	ledger := usagetest.NewLedger(t)
+	ctx, disconnect := ledger.Context(t)
+	logger := log.StandardLogger()
+	previousLevel := logger.GetLevel()
+	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	t.Cleanup(func() {
+		logger.SetLevel(previousLevel)
+		logger.ReplaceHooks(previousHooks)
+	})
+	logger.SetLevel(log.InfoLevel)
+	left := make(chan struct{})
+	logger.AddHook(terminalResponseHook{onTerminal: func() {
+		disconnect()
+		close(left)
+	}})
+
+	auth := &cliproxyauth.Auth{ID: ledger.AuthID, Provider: "xai", Attributes: map[string]string{"base_url": server.URL, "websockets": "true"}, Metadata: map[string]any{"access_token": "test-token"}}
+	opts := passthroughOptions(sdktranslator.FormatOpenAIResponse)
+	opts.Metadata = map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: t.Name()}
+	result, errExecute := NewXAIWebsocketsExecutor(&config.Config{}).ExecuteStream(cliproxyexecutor.WithDownstreamWebsocket(ctx), auth, cliproxyexecutor.Request{
+		Model: "grok-4.3", Payload: []byte(`{"model":"grok-4.3","stream":true,"input":[{"type":"message","role":"user","content":"hi"}]}`),
+	}, opts)
+	if errExecute != nil {
+		t.Fatal(errExecute)
+	}
+	<-left
+	for range result.Chunks {
+	}
+	ledger.Expect(t, usagetest.Record{Input: 10, Output: 5})
 }
 
 func TestCodexDuplexDisconnectLeavesOneRecordPerCreate(t *testing.T) {

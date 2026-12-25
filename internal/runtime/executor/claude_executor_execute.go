@@ -511,7 +511,9 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
 	if upstreamStream {
-		streamUsage.Publish(ctx, reporter)
+		if !streamUsage.Publish(ctx, reporter) {
+			reporter.EnsurePublished(ctx)
+		}
 	} else {
 		reporter.Publish(ctx, helps.ParseClaudeUsage(data))
 	}

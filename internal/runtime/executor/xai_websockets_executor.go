@@ -935,8 +935,9 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 
 		var streamUsage helps.StreamUsageBuffer
 		reporter.TrackStreamUsage(&streamUsage)
+		upstreamCompleted := false
 		defer func() {
-			if terminateErr != nil {
+			if terminateErr != nil && !upstreamCompleted {
 				reporter.PublishFailure(ctx, terminateErr)
 			}
 			reporter.PublishStreamEnd(ctx, true)
@@ -1081,6 +1082,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					case "response.output_item.done":
 						xaiCollectOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
 					case "response.completed":
+						upstreamCompleted = true
 						logXAIWebsocketTerminalResponse(executionSessionID, authID, wsURL, eventType, payload)
 						payload = xaiPatchCompletedOutput(payload, outputItemsByIndex, outputItemsFallback)
 						payload = xaiNormalizeReasoningSummaryData(payload)
@@ -1090,6 +1092,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 							recordedTranscript = true
 						}
 					case "response.done":
+						upstreamCompleted = true
 						logXAIWebsocketTerminalResponse(executionSessionID, authID, wsURL, eventType, payload)
 						if !warmupRequest && idMapper != nil && idMapper.state != nil && !recordedTranscript {
 							idMapper.state.recordTranscriptTurn(transcriptInput, payload, transcriptReset)

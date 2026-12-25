@@ -1161,6 +1161,15 @@ claudeLegLoop:
 			legSawTerminalFinish bool
 			legLastPayload       []byte
 		)
+		recordSupersededAttempt := func() {
+			if len(legUsageRaw) == 0 {
+				return
+			}
+			supersededUsage := antigravityUsageBuffer(legUsageRaw)
+			reporter.PublishSupersededAttempt(ctx, &supersededUsage, errAntigravityAttemptSuperseded)
+			seenUsage = antigravityUsageBuffer(accumulatedUsage)
+			legUsageRaw = nil
+		}
 		legRetried401 := false
 		aicodeLocGen := uint64(0)
 	claudeAttemptLoop:
@@ -1341,6 +1350,7 @@ claudeLegLoop:
 						replayAccumulator.ObserveSSELine(synthFrame)
 					}
 					rawPayloads = append(rawPayloads, synthFrame)
+					recordSupersededAttempt()
 					break claudeLegLoop
 				}
 				var retryable bool
@@ -1374,15 +1384,10 @@ claudeLegLoop:
 			}
 			helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 
-			if len(legUsageRaw) > 0 {
-				supersededUsage := antigravityUsageBuffer(legUsageRaw)
-				reporter.PublishSupersededAttempt(ctx, &supersededUsage, errAntigravityAttemptSuperseded)
-				seenUsage = antigravityUsageBuffer(accumulatedUsage)
-			}
+			recordSupersededAttempt()
 			legRawPayloads = nil
 			legPendingPayload = nil
 			legPendingFilterMsg = ""
-			legUsageRaw = nil
 			legContinuationToken = ""
 			legSawContinuation = false
 			legSawTerminalFinish = false
