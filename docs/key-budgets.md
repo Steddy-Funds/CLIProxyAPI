@@ -33,15 +33,17 @@ key-budgets:
 | `cushion-percent` | percent kept on top of a hold, which only keys with a guarantee may use | `2` |
 | `burst-hours` | how many hours of pace the pot of the `limited` keys can save up | `12` |
 | `prices` | your own prices for a model, in dollars per million tokens, and `web-search` in dollars per search | the shipped list |
+| `nitro.min-hours-to-reset` | a free reset is redeemed only when the login's own reset is further away than this | `48` |
+| `agent-limits.redemptions-per-day` | how many free resets may be redeemed in a day, by all `nitro` keys together. `0` redeems none | `1` |
 | `keys` | the keys by name, the most important first | none |
 
-`spare`, `nitro` and `agent-limits` are checked, and don't do anything yet.
+`spare` and the rest of `agent-limits` are checked, and don't do anything yet.
 
 A key's `mode`:
 
 - `free`: no pace. A named key that isn't under `keys` is `free` without a guarantee.
 - `limited`: shares one pot per provider with the other `limited` keys (The pace).
-- `nitro`: served like `free` so far.
+- `nitro`: served like `free`, and redeems a free reset when Claude is used up (Free resets).
 - `spare`: always refused so far, also with `enforce: off`.
 - `control`: gets a `403` with `"code": "control_key"` on every route behind a client key
   but `/v1/budgets`, and sees every key there.
@@ -110,6 +112,28 @@ out of it, those still running included, with cache reads at `cache-read-weight`
 empty, the pot opens again at an hour's worth of pace, or at a twelfth of the time left
 until the reset when that is less.
 
+### Free resets
+
+When a `nitro` key is refused because every enabled Claude login is used up, the proxy
+redeems one free reset in the background. That call still fails, and its retry gets through.
+A redeemed reset can't be undone, so all of this has to hold:
+
+- The levels of every enabled Claude login are under an hour old. One that can't be read
+  blocks redemptions until it is read again or disabled.
+- A fresh read of each of them shows none that can serve again, and the one to redeem at 95%
+  or more of its week, with a free reset left.
+- The login's own reset is more than `nitro.min-hours-to-reset` away, or the free reset
+  expires before it.
+- The day's `redemptions-per-day` aren't used up, and the login wasn't tried today. The day
+  is the one of `timezone`.
+
+The attempt is saved before the request leaves and is never repeated, whatever the answer.
+When there was none, the next reading of the levels says whether it worked. After a look
+that redeems nothing, the next one comes 10 minutes later at the earliest.
+
+A login that was refilled before its reset, by the proxy or by hand, loses its cooldown and
+its last quota reading, so it serves again at once.
+
 ### The refusal
 
 A refused call reaches no login and no upstream, sets no cooldown and isn't retried. A route
@@ -148,7 +172,9 @@ key and every login, with the login's email masked. Without the block the answer
   that found every login used up.
 - `providers[].enforcing`, `pace_usd_per_hour`, and `pot` with its dollars, its most, when it
   opens again (`opens_at`) and since when it has been under two hours of pace (`low_since`).
-- `providers[].logins[]`: `held_percent` and `cushion_percent`.
+- `providers[].logins[]`: `held_percent` and `cushion_percent`. `redeem_blocked` says why a
+  Claude login's free reset can't be redeemed: `no_organization_id` when its file lacks the
+  id, `unread` when its levels can't be read. `null` when nothing is in the way.
 - `levels_read_at`: the oldest last reading among the enabled logins that report a limit
   for the whole login. `levels_stale` is true when it is over an hour old.
 - `problems`: what is wrong with the ledger, the block, the names or the prices.
@@ -178,5 +204,7 @@ Sums per hour, key, provider, login, model, prompt size and service tier, for 35
 the proxy's KV store (`server.kv-store`) under `kb:v1:`. A login is stored by its index,
 never by its email. The pots and the day's refusals are kept there too. All of it is written
 every 10 seconds and at shutdown, after the last usage records are in. A crash loses up to
-10 seconds. When the store is off or can't be read, counting goes on in memory, `problems`
+10 seconds. Redemptions are the exception: each is saved before its request leaves, and
+nothing is redeemed when that fails. After restoring the store from a backup, the day's count
+of redemptions can be one short. When the store is off or can't be read, counting goes on in memory, `problems`
 says so, and calls aren't affected. In Home mode the ledger is off, and no call is refused.

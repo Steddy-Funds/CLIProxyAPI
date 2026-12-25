@@ -29,6 +29,7 @@ func (s *Service) keyBudgetRedeemDeps(budgets *keybudget.Budgets) keybudget.Rede
 			}, true
 		},
 		Enforcing: s.keyBudgetGate.Enforcing,
+		ModeNow:   s.keyBudgetGate.ModeNow,
 		Refilled: func(ctx context.Context, authID string, before time.Time) error {
 			s.coreManager.ForgetQuotaReading(authID, before)
 			_, _, err := s.coreManager.ResetQuota(ctx, authID)

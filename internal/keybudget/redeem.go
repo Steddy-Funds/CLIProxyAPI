@@ -53,6 +53,7 @@ type RedeemDeps struct {
 	BaseURL   string
 	Login     func(authID string) (RedeemableLogin, bool)
 	Enforcing func(provider string, now time.Time) bool
+	ModeNow   func(key string, now time.Time) string
 	Refilled  func(ctx context.Context, authID string, before time.Time) error
 	Publish   func([]LoginLevels)
 }
@@ -70,8 +71,9 @@ type Redeemer struct {
 	loaded   bool
 	attempts []redemption
 
-	following sync.Mutex
-	cleared   map[string]time.Time
+	following     sync.Mutex
+	cleared       map[string]time.Time
+	clearedByLook map[string]time.Time
 
 	life  sync.Mutex
 	ended bool
@@ -100,7 +102,7 @@ func NewRedeemer(budgets *Budgets, deps RedeemDeps) *Redeemer {
 	ctx, stop := context.WithCancel(context.Background())
 	return &Redeemer{
 		budgets: budgets, deps: deps, claude: newClaudeResets(deps.BaseURL),
-		cleared: map[string]time.Time{}, ctx: ctx, stop: stop,
+		cleared: map[string]time.Time{}, clearedByLook: map[string]time.Time{}, ctx: ctx, stop: stop,
 	}
 }
 
@@ -176,28 +178,38 @@ func levelOf(login LoginLevels, window string) (Level, bool) {
 	return login.Levels[at], true
 }
 
+func (g *Gate) ModeNow(key string, now time.Time) string {
+	g.mu.Lock()
+	inForce := g.policy
+	g.mu.Unlock()
+	if inForce == nil {
+		return ""
+	}
+	return inForce.standing(key).modeNow(g.controls, now)
+}
+
 func (r *Redeemer) redeemOne(ctx context.Context, key string) {
 	now := r.budgets.now()
 	block := r.budgets.Block()
-	if !r.mayRedeem(block, now) || r.lookedLately(now) {
+	if !r.mayRedeem(key, block, now) || r.lookedLately(now) {
 		return
 	}
 	r.lastLook.Store(&now)
-	for _, login := range r.candidates(block.AgentLimits.RedemptionsPerDay, now) {
-		if ctx.Err() != nil {
-			return
-		}
+	candidates := slices.DeleteFunc(r.candidates(block.AgentLimits.RedemptionsPerDay, now), func(login LoginLevels) bool {
+		_, ok := r.access(login.AuthID)
+		return !ok
+	})
+	if len(candidates) == 0 {
+		return
+	}
+	readings, allOut := r.readEach(ctx, r.outOfQuota(now))
+	if !allOut {
+		return
+	}
+	for _, login := range candidates {
+		reading := readings[login.Index]
 		access, ok := r.access(login.AuthID)
-		if !ok {
-			continue
-		}
-		reading, err := r.claude.read(ctx, access, r.budgets.now())
-		if err != nil {
-			log.Infof("key budgets: login %s wasn't redeemed, its usage can't be read: %v", login.Index, err)
-			continue
-		}
-		now = r.budgets.now()
-		if !worthRedeeming(reading, block.Nitro.MinHoursToReset, now) {
+		if !ok || !worthRedeeming(reading, block.Nitro.MinHoursToReset, r.budgets.now()) {
 			continue
 		}
 		attempt, err := r.storeAttempt(ctx, key, login, reading)
@@ -210,9 +222,37 @@ func (r *Redeemer) redeemOne(ctx context.Context, key string) {
 	}
 }
 
-func (r *Redeemer) mayRedeem(block *config.KeyBudgetsConfig, now time.Time) bool {
+func (r *Redeemer) readEach(ctx context.Context, logins []LoginLevels) (readings map[string]claudeReading, allOut bool) {
+	readings = make(map[string]claudeReading, len(logins))
+	for _, login := range logins {
+		access, ok := r.deps.Login(login.AuthID)
+		if !ok || access.Do == nil {
+			log.Infof("key budgets: no free reset is redeemed, login %s is gone", login.Index)
+			return nil, false
+		}
+		reading, err := r.claude.read(ctx, access, r.budgets.now())
+		if err != nil {
+			log.Infof("key budgets: no free reset is redeemed, the usage of login %s can't be read: %v", login.Index, err)
+			return nil, false
+		}
+		now := r.budgets.now()
+		if !withoutQuota(LoginLevels{Levels: reading.levels()}, now) {
+			log.Infof("key budgets: no free reset is redeemed, login %s has quota again", login.Index)
+			if week, known := levelOf(login, Window7d); known && reading.used <= week.Used-leastFall && now.Before(week.ResetsAt) {
+				r.clearNow(ctx, login.AuthID, now)
+				r.publish(login.Index, reading, now)
+			}
+			return nil, false
+		}
+		readings[login.Index] = reading
+	}
+	return readings, len(readings) > 0
+}
+
+func (r *Redeemer) mayRedeem(key string, block *config.KeyBudgetsConfig, now time.Time) bool {
 	return block != nil && block.Enforce != config.KeyBudgetEnforceOff && block.AgentLimits.RedemptionsPerDay > 0 &&
-		r.deps.Enforcing != nil && r.deps.Enforcing(redeemProvider, now)
+		r.deps.Enforcing != nil && r.deps.Enforcing(redeemProvider, now) &&
+		r.deps.ModeNow != nil && r.deps.ModeNow(key, now) == config.KeyBudgetModeNitro
 }
 
 func (r *Redeemer) lookedLately(now time.Time) bool {
@@ -267,13 +307,14 @@ var (
 )
 
 func (r *Redeemer) storeAttempt(ctx context.Context, key string, login LoginLevels, reading claudeReading) (redemption, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	now := r.budgets.now()
 	block := r.budgets.Block()
-	if !r.mayRedeem(block, now) || !r.budgets.loginEnabled(login) || len(r.outOfQuota(now)) == 0 {
+	if !r.mayRedeem(key, block, now) || !r.budgets.loginEnabled(login) || len(r.outOfQuota(now)) == 0 ||
+		!worthRedeeming(reading, block.Nitro.MinHoursToReset, now) {
 		return redemption{}, errNoLongerDue
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err := r.loadLocked(now); err != nil {
 		return redemption{}, err
 	}
@@ -313,7 +354,7 @@ func (r *Redeemer) claim(ctx context.Context, access RedeemableLogin, login Logi
 		return
 	}
 	r.finish(attempt.ID, login.Masked, end)
-	r.clear(ctx, login.AuthID, answered)
+	r.clearNow(ctx, login.AuthID, answered)
 	if fell {
 		r.publish(login.Index, after, answered)
 	}
@@ -373,24 +414,39 @@ func (r *Redeemer) follow(ctx context.Context) {
 }
 
 func (r *Redeemer) clearOnce(ctx context.Context, login LoginLevels, now time.Time) {
+	if at, ok := r.clearedByLook[login.AuthID]; ok && login.ReadAt.After(at) {
+		delete(r.clearedByLook, login.AuthID)
+		if login.RefilledAt.After(at) {
+			r.cleared[login.AuthID] = login.RefilledAt
+		}
+	}
+	week, _ := levelOf(login, Window7d)
+	usedUpAgain := week.Used >= emptyFromPercent && week.ResetsAt.After(now)
 	if login.RefilledAt.IsZero() || !login.RefilledAt.After(r.cleared[login.AuthID]) || now.Sub(login.RefilledAt).Abs() > refillIsNewsFor ||
-		withoutQuota(login, now) || !r.budgets.loginEnabled(login) {
+		usedUpAgain || !r.budgets.loginEnabled(login) {
 		return
 	}
-	if r.clear(ctx, login.AuthID, login.RefilledAt) {
-		r.cleared[login.AuthID] = login.RefilledAt
-	}
+	r.clear(ctx, login.AuthID, login.RefilledAt)
+	r.cleared[login.AuthID] = login.RefilledAt
 }
 
-func (r *Redeemer) clear(ctx context.Context, authID string, before time.Time) bool {
+func (r *Redeemer) clearNow(ctx context.Context, authID string, at time.Time) {
+	r.following.Lock()
+	defer r.following.Unlock()
+	if block := r.budgets.Block(); block == nil || block.Enforce == config.KeyBudgetEnforceOff {
+		return
+	}
+	r.clear(ctx, authID, at)
+	r.clearedByLook[authID] = at
+}
+
+func (r *Redeemer) clear(ctx context.Context, authID string, before time.Time) {
 	if r.deps.Refilled == nil {
-		return false
+		return
 	}
 	if err := r.deps.Refilled(ctx, authID, before); err != nil {
-		log.Warn("key budgets: a refilled login keeps its cooldown for now")
-		return false
+		log.Warn("key budgets: that a refilled login's cooldown is over wasn't written, a restart may bring it back")
 	}
-	return true
 }
 
 func (r *Redeemer) settle(levels []LoginLevels, now time.Time) {
