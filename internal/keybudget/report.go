@@ -166,13 +166,13 @@ func (b *Budgets) providerReports(readings []LoginLevels, used map[string]map[st
 }
 
 func (b *Budgets) loginReport(reading LoginLevels, rates Rates) LoginStatus {
-	resets := reading.FreeResets
 	report := LoginStatus{
-		Login:              reading.Masked,
-		Index:              reading.Index,
-		Enabled:            b.deps.Enabled == nil || b.deps.Enabled(reading.AuthID),
-		FreeResets:         &resets,
-		FreeResetExpiresAt: At(reading.FreeUntil),
+		Login:   reading.Masked,
+		Index:   reading.Index,
+		Enabled: b.deps.Enabled == nil || b.deps.Enabled(reading.AuthID),
+	}
+	if reading.FreeResetsKnown {
+		report.FreeResets, report.FreeResetExpiresAt = &reading.FreeResets, At(reading.FreeUntil)
 	}
 	for _, level := range reading.Levels {
 		if level.Window == Window7d {
@@ -181,7 +181,8 @@ func (b *Budgets) loginReport(reading LoginLevels, rates Rates) LoginStatus {
 		}
 	}
 	if usd, known := rates.PerPercent(reading.Index, Window7d); known {
-		report.USDPerPercent = &usd
+		outside := rates.OutsideUse(reading.Index)
+		report.USDPerPercent, report.OutsideUse = &usd, &outside
 	}
 	return report
 }
@@ -197,6 +198,7 @@ func errorCheck(rates Rates, provider string) *ErrorCheck {
 		Needed:       check.Needed,
 		Margin:       check.Margin,
 		FailingSince: At(check.FailingSince),
+		OutsideUse:   check.OutsideUse,
 	}
 	if check.MarginThatPasses > 0 {
 		report.MarginThatPasses = &check.MarginThatPasses

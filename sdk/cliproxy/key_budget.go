@@ -24,7 +24,7 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 	return keybudget.New(keybudget.Deps{
 		Enabled: func(authID string) bool {
 			login, ok := s.coreManager.GetByID(authID)
-			return ok && !login.Disabled && login.Status != coreauth.StatusDisabled
+			return ok && loginIsOn(login)
 		},
 		ProviderOf: func(authID string) string {
 			if login, ok := s.coreManager.GetByID(authID); ok {
@@ -43,10 +43,53 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 	if cfg.Home.Enabled {
 		block = nil
 	}
+	counted := s.keyBudgets.Counting()
 	s.keyBudgets.Apply(block)
+	if s.keyBudgets.Counting() != counted {
+		s.keyBudgetRates.CountingSwitched()
+	}
 	if block != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
 		s.usageMgr().RegisterNamed(keyBudgetsUsagePlugin, s.keyBudgets)
 	}
+}
+
+func (s *Service) startKeyBudgetRates() {
+	if s.keyBudgets == nil {
+		return
+	}
+	s.keyBudgetRates = keybudget.StartLearning(s.keyBudgets)
+	s.coreManager.AddHook(loginSwitches{learning: s.keyBudgetRates})
+	s.flushBeforeKeyBudgetLedger("what the rates learned last", s.keyBudgetRates.Finish)
+}
+
+func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
+	s.keyBudgets.SetLevels(levels)
+	s.keyBudgetRates.Learn(levels)
+}
+
+type loginSwitches struct {
+	coreauth.NoopHook
+	learning *keybudget.Learning
+}
+
+func (loginSwitches) NeedsOriginalRequestOnResult() bool { return false }
+
+func (h loginSwitches) OnAuthRegistered(ctx context.Context, login *coreauth.Auth) {
+	if login != nil {
+		wasGoneUntilNow := false
+		h.learning.LoginSwitched(login.EnsureIndex(), wasGoneUntilNow)
+	}
+	h.OnAuthUpdated(ctx, login)
+}
+
+func (h loginSwitches) OnAuthUpdated(_ context.Context, login *coreauth.Auth) {
+	if login != nil {
+		h.learning.LoginSwitched(login.EnsureIndex(), loginIsOn(login))
+	}
+}
+
+func loginIsOn(login *coreauth.Auth) bool {
+	return !login.Disabled && login.Status != coreauth.StatusDisabled
 }
 
 type keyBudgetPart struct {

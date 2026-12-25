@@ -33,7 +33,7 @@ func TestStatusWritesWhatItLacksAsNull(t *testing.T) {
 	if data, err = json.Marshal(Disabled{Version: StatusVersion}); err != nil || string(data) != `{"version":1,"enabled":false}` {
 		t.Errorf("disabled: %s %v", data, err)
 	}
-	if data, err = json.Marshal(LoginStatus{}); err != nil || strings.Count(string(data), "null") != 7 || !strings.Contains(string(data), `"enabled":false`) {
+	if data, err = json.Marshal(LoginStatus{}); err != nil || strings.Count(string(data), "null") != 8 || !strings.Contains(string(data), `"enabled":false`) {
 		t.Errorf("login: %s %v", data, err)
 	}
 }

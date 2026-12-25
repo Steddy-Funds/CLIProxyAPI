@@ -97,6 +97,7 @@ type Service struct {
 	keyBudgets         *keybudget.Budgets
 	keyBudgetsCounting atomic.Bool
 	keyBudgetParts     []keyBudgetPart
+	keyBudgetRates     *keybudget.Learning
 
 	// kvStoreManaged tracks whether this service instance owns local KVStore lifecycle.
 	kvStoreManaged atomic.Bool
