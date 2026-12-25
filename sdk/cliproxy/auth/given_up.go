@@ -55,7 +55,10 @@ func (m *Manager) givenUpSince(authID string) (givenUpReason, time.Time) {
 	if m == nil {
 		return "", time.Time{}
 	}
-	note := m.rememberGivingUp(context.Background(), authID, time.Now())
+	note, isMineToSave := m.noteGivingUp(authID, time.Now())
+	if isMineToSave {
+		go m.saveGivenUp(context.Background(), authID)
+	}
 	return note.reason, note.since
 }
 
@@ -142,23 +145,32 @@ func (m *Manager) noteGivingUpLocked(authID string, now time.Time) (note givenUp
 }
 
 func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.Time) givenUpNote {
+	note, isMineToSave := m.noteGivingUp(authID, now)
+	if isMineToSave {
+		m.saveGivenUp(ctx, authID)
+	}
+	return note
+}
+
+func (m *Manager) noteGivingUp(authID string, now time.Time) (note givenUpNote, isMineToSave bool) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	note, isSaved := m.noteGivingUpLocked(authID, now)
 	_, isSaving := m.askedToSaveGivenUp[authID]
 	if !isSaved {
 		m.askToSaveGivenUpLocked(authID, now)
 	}
-	m.mu.Unlock()
-	if isSaved || isSaving {
-		return note
-	}
+	return note, !isSaved && !isSaving
+}
+
+func (m *Manager) saveGivenUp(ctx context.Context, authID string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	madeWay := 0
 	for asked := m.takeAskedSave(authID); !asked.IsZero(); asked = m.takeAskedSave(authID) {
 		saving, stop := context.WithCancel(withMetadataPersistContext(WithoutSkipPersist(context.WithoutCancel(ctx))))
-		m.saveGivingUp(saving, stop, authID, asked)
+		m.saveGivenUpOnce(saving, stop, authID, asked)
 		hadToMakeWay := saving.Err() != nil
 		stop()
 		if !hadToMakeWay {
@@ -171,7 +183,6 @@ func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.
 			m.mu.Unlock()
 		}
 	}
-	return note
 }
 
 func (m *Manager) askToSaveGivenUpLocked(authID string, now time.Time) {
@@ -194,7 +205,7 @@ func (m *Manager) takeAskedSave(authID string) (asked time.Time) {
 	return asked
 }
 
-func (m *Manager) saveGivingUp(saving context.Context, makeWay context.CancelFunc, authID string, now time.Time) {
+func (m *Manager) saveGivenUpOnce(saving context.Context, makeWay context.CancelFunc, authID string, now time.Time) {
 	releaseMutation, err := m.lockAuthMutationWithPersistCancel(saving, authID, makeWay)
 	if err != nil {
 		return

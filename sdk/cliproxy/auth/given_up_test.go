@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -78,6 +79,31 @@ func (m *Manager) change(t *testing.T, id string, change func(*Auth)) {
 	change(m.auths[id])
 }
 
+func (m *Manager) isSavingANote(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, isSaving := m.askedToSaveGivenUp[id]
+	return isSaving
+}
+
+func (m *Manager) onceSaved(id string, ask func()) {
+	isSomeoneElseSaving := m.isSavingANote(id)
+	ask()
+	for !isSomeoneElseSaving && m.isSavingANote(id) {
+		runtime.Gosched()
+	}
+}
+
+func (m *Manager) signInNeededOnceSaved(id string) (since time.Time, needed bool) {
+	m.onceSaved(id, func() { since, needed = m.LoginNeedsSignInSince(id) })
+	return since, needed
+}
+
+func (m *Manager) heldOnceSaved(id string) (reason string, since time.Time, held bool) {
+	m.onceSaved(id, func() { reason, since, held = m.LoginHeldByProvider(id) })
+	return reason, since, held
+}
+
 func signedOut(auth *Auth) {
 	auth.RequiresSignIn = true
 	auth.Metadata["expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
@@ -139,8 +165,8 @@ func TestWhyTheGatewayGaveUpOnALogin(t *testing.T) {
 			m, id := file.loaded(t), file.saved.ID
 			m.change(t, id, test.now)
 			before := time.Now().Truncate(time.Second)
-			signInSince, signIn := m.LoginNeedsSignInSince(id)
-			why, heldSince, held := m.LoginHeldByProvider(id)
+			signInSince, signIn := m.signInNeededOnceSaved(id)
+			why, heldSince, held := m.heldOnceSaved(id)
 			if signIn != test.signIn || why != test.held || held != (test.held != "") {
 				t.Fatalf("needs a sign-in: %t, held: %q %t", signIn, why, held)
 			}
@@ -158,10 +184,10 @@ func TestWhyTheGatewayGaveUpOnALogin(t *testing.T) {
 		})
 	}
 	m := madeUpLogin("claude", nil).loaded(t)
-	if _, needed := m.LoginNeedsSignInSince("made-up"); needed {
+	if _, needed := m.signInNeededOnceSaved("made-up"); needed {
 		t.Error("a login nobody has")
 	}
-	if _, _, held := m.LoginHeldByProvider("made-up"); held {
+	if _, _, held := m.heldOnceSaved("made-up"); held {
 		t.Error("a login nobody has")
 	}
 }
@@ -174,8 +200,8 @@ func TestSinceWhenStaysWhatItWasAfterARestart(t *testing.T) {
 		sinceIn      func(*Manager, string) (time.Time, bool)
 		afterRestart func(*Auth)
 	}{
-		"signed out, before a call finds it again": {"codex", signedOut, (*Manager).LoginNeedsSignInSince, func(*Auth) {}},
-		"signed out, found again":                  {"codex", signedOut, (*Manager).LoginNeedsSignInSince, signedOut},
+		"signed out, before a call finds it again": {"codex", signedOut, (*Manager).signInNeededOnceSaved, func(*Auth) {}},
+		"signed out, found again":                  {"codex", signedOut, (*Manager).signInNeededOnceSaved, signedOut},
 		"on hold":                                  {"claude", heldByAnthropic, heldSince, func(*Auth) {}},
 		"against the terms":                        {"antigravity", againstGooglesTerms, heldSince, func(*Auth) {}},
 	} {
@@ -202,7 +228,7 @@ func TestSinceWhenStaysWhatItWasAfterARestart(t *testing.T) {
 }
 
 func heldSince(m *Manager, id string) (time.Time, bool) {
-	_, since, held := m.LoginHeldByProvider(id)
+	_, since, held := m.heldOnceSaved(id)
 	return since, held
 }
 
@@ -247,14 +273,14 @@ func TestWhatEndsANeededSignIn(t *testing.T) {
 			file := madeUpLogin("claude", nil)
 			m, id := file.loaded(t), file.saved.ID
 			m.change(t, id, signedOut)
-			m.LoginNeedsSignInSince(id)
+			m.signInNeededOnceSaved(id)
 			file.noteIsFrom(t, longAgo)
 			delete(file.saved.Metadata, "expired")
 			m = file.loaded(t)
 			for _, step := range test.steps {
 				step(t, m, id)
 			}
-			since, needed := m.LoginNeedsSignInSince(id)
+			since, needed := m.signInNeededOnceSaved(id)
 			if needed != test.needed || needed && !since.Equal(longAgo) {
 				t.Errorf("%v %t", since, needed)
 			}
@@ -269,7 +295,7 @@ func TestALoginRefusedOnceNeedsNoSignIn(t *testing.T) {
 	file := madeUpLogin("claude", nil)
 	m, id := file.loaded(t), file.saved.ID
 	m.MarkResult(context.Background(), Result{AuthID: id, Provider: "claude", Model: budgetModel, Error: &Error{HTTPStatus: http.StatusUnauthorized, Message: "401"}})
-	if since, needed := m.LoginNeedsSignInSince(id); needed {
+	if since, needed := m.signInNeededOnceSaved(id); needed {
 		t.Errorf("since %v", since)
 	}
 }
@@ -278,7 +304,7 @@ func TestAHoldThatEndedAndCameBackHasANewTime(t *testing.T) {
 	longAgo := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	file := madeUpLogin("claude", heldByAnthropic)
 	m, id := file.loaded(t), file.saved.ID
-	m.LoginHeldByProvider(id)
+	m.heldOnceSaved(id)
 	file.noteIsFrom(t, longAgo)
 	m = file.loaded(t)
 	auth, _ := m.GetByID(id)
@@ -287,11 +313,11 @@ func TestAHoldThatEndedAndCameBackHasANewTime(t *testing.T) {
 	if _, err := m.Update(context.Background(), auth); err != nil {
 		t.Fatal(err)
 	}
-	if why, _, held := m.LoginHeldByProvider(id); held {
+	if why, _, held := m.heldOnceSaved(id); held {
 		t.Fatalf("still held: %s", why)
 	}
 	m.change(t, id, heldByAnthropic)
-	if _, since, held := m.LoginHeldByProvider(id); !held || since.Equal(longAgo) {
+	if _, since, held := m.heldOnceSaved(id); !held || since.Equal(longAgo) {
 		t.Errorf("%v %t", since, held)
 	}
 }
@@ -345,8 +371,8 @@ func TestOnlyTheNoteChangesInAFileChangedByHand(t *testing.T) {
 			})
 			m, id := file.loaded(t), file.saved.ID
 			m.change(t, id, refusedForGood)
-			since, needed := m.LoginNeedsSignInSince(id)
-			if again, _ := m.LoginNeedsSignInSince(id); !needed || since.IsZero() || !again.Equal(since) {
+			since, needed := m.signInNeededOnceSaved(id)
+			if again, _ := m.signInNeededOnceSaved(id); !needed || since.IsZero() || !again.Equal(since) {
 				t.Errorf("%v, then %v, needed %t", since, again, needed)
 			}
 			if file.saves != test.saves {
@@ -375,7 +401,7 @@ func TestADeletedFileIsNotWrittenAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.change(t, id, refusedForGood)
-	if _, needed := m.LoginNeedsSignInSince(id); !needed || file.saves != 0 {
+	if _, needed := m.signInNeededOnceSaved(id); !needed || file.saves != 0 {
 		t.Errorf("needed %t, saved %d times", needed, file.saves)
 	}
 }
@@ -385,14 +411,14 @@ func TestAHoldIsNotedOnceItsFileHasTheHold(t *testing.T) {
 	path := file.onDisk(t, func(map[string]any) {})
 	m, id := file.loaded(t), file.saved.ID
 	m.change(t, id, heldByAnthropic)
-	_, since, held := m.LoginHeldByProvider(id)
+	_, since, held := m.heldOnceSaved(id)
 	if !held || file.saves != 0 {
 		t.Fatalf("held %t, saved %d times over a file that doesn't have the hold", held, file.saves)
 	}
 	onHold, _ := m.GetByID(id)
 	onHold.Metadata["disabled"] = true
 	writeLogin(t, path, onHold.Metadata)
-	if _, again, _ := m.LoginHeldByProvider(id); !again.Equal(since) || file.saves != 1 || !file.saved.Disabled {
+	if _, again, _ := m.heldOnceSaved(id); !again.Equal(since) || file.saves != 1 || !file.saved.Disabled {
 		t.Errorf("since %v, then %v, saved %d times", since, again, file.saves)
 	}
 }
@@ -401,15 +427,15 @@ func TestANoteThatCouldNotBeTakenOutIsTakenOutLater(t *testing.T) {
 	file := madeUpLogin("claude", nil)
 	m, id := file.loaded(t), file.saved.ID
 	m.change(t, id, refusedForGood)
-	m.LoginNeedsSignInSince(id)
+	m.signInNeededOnceSaved(id)
 	m = file.loaded(t)
 	m.change(t, id, func(auth *Auth) { auth.Metadata["refresh_token"] = "a-new-refresh-token" })
 	file.refuse = func(context.Context) error { return errors.New("no room on the disk") }
-	if since, needed := m.LoginNeedsSignInSince(id); needed {
+	if since, needed := m.signInNeededOnceSaved(id); needed {
 		t.Fatalf("signed in again, needed since %v", since)
 	}
 	file.refuse = nil
-	m.LoginNeedsSignInSince(id)
+	m.signInNeededOnceSaved(id)
 	if note, stays := file.saved.Metadata[givenUpKey]; stays {
 		t.Errorf("still in the file: %v", note)
 	}
@@ -422,12 +448,12 @@ func TestANoteOutlivesAnUpdateThatDidNotKnowIt(t *testing.T) {
 	m.change(t, id, refusedForGood)
 	beforeTheNote, _ := m.GetByID(id)
 	m.change(t, id, func(auth *Auth) { m.givenUp = map[string]givenUpNote{id: {signInNeeded, longAgo, grantInUse(auth)}} })
-	m.LoginNeedsSignInSince(id)
+	m.signInNeededOnceSaved(id)
 	if _, err := m.Update(context.Background(), beforeTheNote); err != nil {
 		t.Fatal(err)
 	}
 	m.change(t, id, refusedForGood)
-	if since, needed := m.LoginNeedsSignInSince(id); !needed || !since.Equal(longAgo) {
+	if since, needed := m.signInNeededOnceSaved(id); !needed || !since.Equal(longAgo) {
 		t.Errorf("%v %t", since, needed)
 	}
 	if _, noted := file.saved.Metadata[givenUpKey]; !noted {
@@ -451,8 +477,45 @@ func TestASaveThatHasToMakeWayWritesNothingAndGoesAgain(t *testing.T) {
 		}
 		return read(path)
 	}
-	if _, needed := m.LoginNeedsSignInSince(id); !needed || reads != 3 || file.saves != 1 {
+	if _, needed := m.signInNeededOnceSaved(id); !needed || reads != 3 || file.saves != 1 {
 		t.Errorf("needed %t, tried %d times, saved %d times", needed, reads, file.saves)
+	}
+}
+
+func TestAskingAboutALoginNeverWaitsForItsFile(t *testing.T) {
+	for name, held := range map[string]bool{"signed out": false, "on hold": true} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin("claude", nil)
+			m, id := file.loaded(t), file.saved.ID
+			m.change(t, id, refusedForGood)
+			if held {
+				m.change(t, id, heldByAnthropic)
+			}
+			saving, goOn := make(chan struct{}, 8), make(chan struct{})
+			file.refuse = func(context.Context) error { saving <- struct{}{}; <-goOn; return nil }
+			answered := make(chan bool, 1)
+			go func() {
+				_, isSignedOut := m.LoginNeedsSignInSince(id)
+				_, _, isHeld := m.LoginHeldByProvider(id)
+				answered <- isSignedOut != held && isHeld == held
+			}()
+			<-saving
+			select {
+			case isRight := <-answered:
+				if !isRight {
+					t.Error("the wrong answer")
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("no answer while the login's file is being written")
+			}
+			close(goOn)
+			for m.isSavingANote(id) {
+				runtime.Gosched()
+			}
+			if note := savedNote(file.saved); note.since.IsZero() {
+				t.Error("answered, but never saved")
+			}
+		})
 	}
 }
 
@@ -469,12 +532,12 @@ func TestASaveThatAlwaysHasToMakeWayWaitsForTheNextQuestion(t *testing.T) {
 		}
 		return read(path)
 	}
-	since, needed := m.LoginNeedsSignInSince(id)
+	since, needed := m.signInNeededOnceSaved(id)
 	if !needed || reads != 1+savesAgainAfterMakingWay || file.saves != 0 {
 		t.Errorf("needed %t, tried %d times, saved %d times", needed, reads, file.saves)
 	}
 	isBusy = false
-	if again, _ := m.LoginNeedsSignInSince(id); !again.Equal(since) || file.saves != 1 {
+	if again, _ := m.signInNeededOnceSaved(id); !again.Equal(since) || file.saves != 1 {
 		t.Errorf("since %v, then %v, saved %d times", since, again, file.saves)
 	}
 }
@@ -549,7 +612,7 @@ func TestANoteThatCouldNotBeSavedIsSavedLater(t *testing.T) {
 	m, id := file.loaded(t), file.saved.ID
 	m.change(t, id, refusedForGood)
 	file.refuse = func(context.Context) error { return errors.New("no room on the disk") }
-	if _, needed := m.LoginNeedsSignInSince(id); !needed {
+	if _, needed := m.signInNeededOnceSaved(id); !needed {
 		t.Fatal("the gateway gave up on it")
 	}
 	m.change(t, id, func(*Auth) {
@@ -557,15 +620,15 @@ func TestANoteThatCouldNotBeSavedIsSavedLater(t *testing.T) {
 		note.since = longAgo
 		m.givenUp[id] = note
 	})
-	if since, _ := m.LoginNeedsSignInSince(id); !since.Equal(longAgo) {
+	if since, _ := m.signInNeededOnceSaved(id); !since.Equal(longAgo) {
 		t.Errorf("since %v while it can't be saved", since)
 	}
 	file.refuse = nil
-	m.LoginNeedsSignInSince(id)
+	m.signInNeededOnceSaved(id)
 	if file.saves != 1 {
 		t.Fatalf("saved %d times", file.saves)
 	}
-	if since, needed := file.loaded(t).LoginNeedsSignInSince(id); !needed || !since.Equal(longAgo) {
+	if since, needed := file.loaded(t).signInNeededOnceSaved(id); !needed || !since.Equal(longAgo) {
 		t.Errorf("after a restart: %v %t", since, needed)
 	}
 }
@@ -575,12 +638,12 @@ func TestAHoldDoesNotTakeOverTheTimeOfASignIn(t *testing.T) {
 	file := madeUpLogin("claude", nil)
 	m, id := file.loaded(t), file.saved.ID
 	m.change(t, id, refusedForGood)
-	m.LoginNeedsSignInSince(id)
+	m.signInNeededOnceSaved(id)
 	file.noteIsFrom(t, longAgo)
 	m = file.loaded(t)
 	m.change(t, id, heldByAnthropic)
 	file.refuse = func(context.Context) error { return errors.New("no room on the disk") }
-	if why, since, held := m.LoginHeldByProvider(id); !held || since.IsZero() || since.Equal(longAgo) {
+	if why, since, held := m.heldOnceSaved(id); !held || since.IsZero() || since.Equal(longAgo) {
 		t.Errorf("%s since %v, held %t", why, since, held)
 	}
 }
@@ -607,11 +670,11 @@ func TestANoteEndsWithTheLoginItIsAbout(t *testing.T) {
 			file := madeUpLogin("antigravity", test.login)
 			m, id := file.loaded(t), file.saved.ID
 			m.change(t, id, refusedForGood)
-			if _, needed := m.LoginNeedsSignInSince(id); !needed {
+			if _, needed := m.signInNeededOnceSaved(id); !needed {
 				t.Fatal("the gateway gave up on it")
 			}
 			test.now(file.saved)
-			if since, needed := file.loaded(t).LoginNeedsSignInSince(id); needed != test.needed {
+			if since, needed := file.loaded(t).signInNeededOnceSaved(id); needed != test.needed {
 				t.Errorf("%v %t", since, needed)
 			}
 			if _, stays := file.saved.Metadata[givenUpKey]; stays != test.needed {
@@ -639,7 +702,7 @@ func TestSavingANoteMakesWayForAnUpdate(t *testing.T) {
 	}
 	go func() {
 		defer close(asked)
-		m.LoginNeedsSignInSince(id)
+		m.signInNeededOnceSaved(id)
 	}()
 	<-saving
 	updated := make(chan error, 1)
@@ -690,7 +753,7 @@ func TestANoteWaitsForTokensThatAreNotInTheFileYet(t *testing.T) {
 			m, id := file.loaded(t), file.saved.ID
 			m.change(t, id, refusedForGood)
 			m.change(t, id, test.change)
-			if _, needed := m.LoginNeedsSignInSince(id); !needed || file.saves != test.saves {
+			if _, needed := m.signInNeededOnceSaved(id); !needed || file.saves != test.saves {
 				t.Fatalf("needed %t, saved %d times, want %d", needed, file.saves, test.saves)
 			}
 			if test.saves > 0 && (file.saved.CodexRefreshPatch != nil || !hasSavedNote(file.saved)) {
@@ -706,7 +769,7 @@ func TestALoginSwitchedBackOnByHandIsNotNotedAsHeld(t *testing.T) {
 	file.onDisk(t, leftover)
 	m, id := file.loaded(t), file.saved.ID
 	m.change(t, id, againstGooglesTerms)
-	if why, _, _ := m.LoginHeldByProvider(id); why != "terms" || file.saves != 0 {
+	if why, _, _ := m.heldOnceSaved(id); why != "terms" || file.saves != 0 {
 		t.Errorf("held for %q, saved %d times over a file that is switched on", why, file.saves)
 	}
 
@@ -718,10 +781,10 @@ func TestALoginSwitchedBackOnByHandIsNotNotedAsHeld(t *testing.T) {
 		auth.Status = StatusError
 		auth.Metadata[antigravityTOSDisabledReasonKey] = "TOS_VIOLATION"
 	})
-	if _, needed := m.LoginNeedsSignInSince(id); !needed || file.saves != 1 {
+	if _, needed := m.signInNeededOnceSaved(id); !needed || file.saves != 1 {
 		t.Errorf("needed %t, saved %d times", needed, file.saves)
 	}
-	if why, _, held := m.LoginHeldByProvider(id); held {
+	if why, _, held := m.heldOnceSaved(id); held {
 		t.Errorf("switched on, and held for %q", why)
 	}
 }
@@ -742,23 +805,23 @@ func TestOneSaveAtATimeForALogin(t *testing.T) {
 	}
 	go func() {
 		defer close(saved)
-		m.LoginNeedsSignInSince(id)
+		m.signInNeededOnceSaved(id)
 	}()
 	<-saving
 	for range 50 {
-		if _, needed := m.LoginNeedsSignInSince(id); !needed {
+		if _, needed := m.signInNeededOnceSaved(id); !needed {
 			t.Error("not needed while it is being saved")
 		}
 	}
 	m.change(t, id, heldByAnthropic)
-	_, since, _ := m.LoginHeldByProvider(id)
+	_, since, _ := m.heldOnceSaved(id)
 	close(goOn)
 	<-saved
 	if tries != 2 {
 		t.Errorf("tried %d times, want once for the sign-in and once for the hold", tries)
 	}
 	file.refuse = nil
-	if _, again, held := m.LoginHeldByProvider(id); !held || !again.Equal(since) || file.saves != 1 {
+	if _, again, held := m.heldOnceSaved(id); !held || !again.Equal(since) || file.saves != 1 {
 		t.Errorf("since %v, then %v, saved %d times", since, again, file.saves)
 	}
 }
@@ -772,7 +835,7 @@ func TestARemovedLoginTakesItsNoteAlong(t *testing.T) {
 			file := madeUpLogin("claude", nil)
 			m, id := file.loaded(t), file.saved.ID
 			m.change(t, id, refusedForGood)
-			m.LoginNeedsSignInSince(id)
+			m.signInNeededOnceSaved(id)
 			if err := remove(m, id); err != nil {
 				t.Fatal(err)
 			}
@@ -796,11 +859,11 @@ func TestAHoldSavedWhileItsNoteLooksForItIsNoted(t *testing.T) {
 		before, err := read(path)
 		if reads++; reads == 1 {
 			writeLogin(t, path, onHold.Metadata)
-			m.LoginHeldByProvider(id)
+			m.heldOnceSaved(id)
 		}
 		return before, err
 	}
-	if _, _, held := m.LoginHeldByProvider(id); !held || reads != 2 || file.saves != 1 {
+	if _, _, held := m.heldOnceSaved(id); !held || reads != 2 || file.saves != 1 {
 		t.Errorf("held %t, read %d times, saved %d times", held, reads, file.saves)
 	}
 }
