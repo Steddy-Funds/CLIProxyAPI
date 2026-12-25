@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gorilla/websocket"
 )
 
 type fakeProviders struct {
@@ -99,6 +100,10 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 		f.resets.redeem(w, r, body)
 		return
 	}
+	if websocket.IsWebSocketUpgrade(r) {
+		f.useTheLimitUpInTheSecondTurn(w, r)
+		return
+	}
 	inFiveDays := time.Now().Add(5 * 24 * time.Hour)
 	switch r.URL.Path {
 	case "/v1/messages":
@@ -146,6 +151,8 @@ const (
 	aLoginIsSignedOut
 	aLoginFails
 	aLoginIsUsedUpWithNoTime
+	aLoginIsUsedUpAsTheStreamOpens
+	aLoginIsUsedUpInMidStream
 )
 
 func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) bool {
@@ -155,6 +162,13 @@ func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) 
 	case aLoginIsUsedUpWithNoTime:
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`)
+	case aLoginIsUsedUpAsTheStreamOpens, aLoginIsUsedUpInMidStream:
+		w.Header().Set("Content-Type", "text/event-stream")
+		if says == aLoginIsUsedUpInMidStream {
+			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"half an ans\"}\n\n")
+			_ = http.NewResponseController(w).Flush()
+		}
+		_, _ = fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", f.usedUpInAStream())
 	case aLoginIsSignedOut:
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"Invalid authentication credentials"}}`)
@@ -163,6 +177,26 @@ func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) 
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"Internal server error"}}`)
 	}
 	return says != aLoginServes
+}
+
+func (f *fakeProviders) usedUpInAStream() string {
+	return fmt.Sprintf(`{"type":"response.failed","response":{"id":"r1","status":"failed","error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d,"resets_in_seconds":%d}}}`, f.opensAt.Unix(), int(time.Until(f.opensAt).Seconds()))
+}
+
+func (f *fakeProviders) useTheLimitUpInTheSecondTurn(w http.ResponseWriter, r *http.Request) {
+	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	for _, answer := range []string{`{"type":"response.completed","response":{"id":"r1","output":[]}}`, f.usedUpInAStream()} {
+		if _, _, err = conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"r1"}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(answer))
+	}
+	_, _, _ = conn.ReadMessage()
 }
 
 func (f *fakeProviders) sayTheLimitIsUsedUp(w http.ResponseWriter, claude bool) {

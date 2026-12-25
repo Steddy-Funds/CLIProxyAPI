@@ -806,6 +806,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	defer func() {
 		result = budget.finishWithStream(ctx, result, m.whyTheCallFailed(ctx, budget, err, steps, opts))
 	}()
+	ctx = m.reportingStreamFailures(ctx, budget, steps, opts)
 	if routed {
 		result, err = m.executeRoutedStream(ctx, plan, req, opts)
 		return result, m.whyNoLogin(ctx, err, steps, opts)
@@ -915,7 +916,7 @@ func (m *Manager) executeStreamDirect(ctx context.Context, providers []string, r
 				}
 				var bootstrapErr *streamBootstrapError
 				if errors.As(preferredErr, &bootstrapErr) && bootstrapErr != nil {
-					return streamErrorResult(bootstrapErr.Headers(), preferredErr), nil
+					return streamBootstrapFailure(ctx, bootstrapErr, preferredErr)
 				}
 				return nil, preferredErr
 			}

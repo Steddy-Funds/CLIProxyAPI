@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -14,6 +15,11 @@ import (
 
 func providersOutGateway(t *testing.T, routing string, claudeSays, codexSays int32) noLoginGateway {
 	t.Helper()
+	return providersOutGatewayWith(t, routing, claudeSays, codexSays, func(gatewayFiles) {})
+}
+
+func providersOutGatewayWith(t *testing.T, routing string, claudeSays, codexSays int32, change func(gatewayFiles)) noLoginGateway {
+	t.Helper()
 	upstream, _ := fakeUpstream(t)
 	fake := fakeProvidersBehindAProxy(t)
 	fake.claudeSays.Store(claudeSays)
@@ -25,6 +31,7 @@ func providersOutGateway(t *testing.T, routing string, claudeSays, codexSays int
 	files.edit(t, noRoutes, routing)
 	files.addLogin(t, "codex", "bert@example.com", fake.proxyURL, false)
 	files.addLogin(t, "claude", "anna@example.com", fake.proxyURL, false)
+	change(files)
 	return noLoginGateway{files.startServing(t, "house-model", "gpt-6.2-sol", "claude-opus-5-5"), fake}
 }
 
@@ -82,6 +89,56 @@ func TestAWebsocketTurnOnAUsedUpProviderIsListedAsEmpty(t *testing.T) {
 	turn(t, g.websocket("/backend-api/codex/responses", "client-agent"), websocketTurn)
 	if !g.emptyOn("codex", "gpt-6.2-sol") {
 		t.Errorf("%s", g.used("agent").Get("last_refused").Raw)
+	}
+}
+
+func TestALimitUsedUpInAnOpenStreamIsListedAsEmpty(t *testing.T) {
+	t.Parallel()
+	const steering = "upstream: {codex: {response-steering: true}}\nrouting:\n"
+	stream := func(g noLoginGateway) string {
+		_, body := g.call(http.MethodPost, "/v1/responses", "client-agent", codexCall, nil)
+		return body
+	}
+	secondTurn := func(g noLoginGateway) string {
+		conn := g.websocket("/v1/responses", "client-agent")
+		first := turn(t, conn, websocketTurn)
+		if listed := g.used("agent").Get("last_refused").Raw; first.Get("type").String() != "response.completed" || listed != "[]" {
+			t.Errorf("the first turn: %s, listed %s", first.Raw, listed)
+		}
+		return turn(t, conn, websocketTurn).Raw
+	}
+	enforced := func(files gatewayFiles) {
+		files.edit(t, `enforce: "off"`, `enforce: "on"`)
+		files.edit(t, "{name: agent, mode: free,", "{name: agent, mode: limited,")
+	}
+	for name, open := range map[string]struct {
+		routing   string
+		codexSays int32
+		use       func(noLoginGateway) string
+	}{
+		"as it opens":                {noRoutes, aLoginIsUsedUpAsTheStreamOpens, stream},
+		"as it opens on a route":     {codexOnlyRoute, aLoginIsUsedUpAsTheStreamOpens, stream},
+		"after half an answer":       {noRoutes, aLoginIsUsedUpInMidStream, stream},
+		"after half on a route":      {codexOnlyRoute, aLoginIsUsedUpInMidStream, stream},
+		"in the second turn of many": {steering, aLoginServes, secondTurn},
+	} {
+		for enforce, change := range map[string]func(gatewayFiles){"off": func(gatewayFiles) {}, "on": enforced} {
+			t.Run(name+" with enforce "+enforce, func(t *testing.T) {
+				t.Parallel()
+				g := providersOutGatewayWith(t, open.routing, aLoginServes, open.codexSays, func(files gatewayFiles) {
+					change(files)
+					files.setInLogin(t, "codex-bert@example.com.json", "websockets", open.routing == steering)
+				})
+				said := open.use(g)
+				if !strings.Contains(said, usageLimitReached) {
+					t.Errorf("the client is told %s", said)
+				}
+				eventually(t, "the entry is listed", func() bool { return g.emptyOn("codex", "gpt-6.2-sol") }, func() string { return said + g.used("agent").Get("last_refused").Raw })
+				if entries := g.used("agent").Get("last_refused.#").Int(); entries != 1 {
+					t.Errorf("%d entries", entries)
+				}
+			})
+		}
 	}
 }
 

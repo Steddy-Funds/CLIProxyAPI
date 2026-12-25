@@ -263,7 +263,12 @@ func (f gatewayFiles) writeLogin(t *testing.T, name string, login []byte) {
 
 func (f gatewayFiles) expireLogin(t *testing.T, name string) {
 	t.Helper()
-	login, err := ojson.SetBytes(f.readLogin(t, name), "expired", time.Now().Add(-time.Hour).Format(time.RFC3339))
+	f.setInLogin(t, name, "expired", time.Now().Add(-time.Hour).Format(time.RFC3339))
+}
+
+func (f gatewayFiles) setInLogin(t *testing.T, name, field string, value any) {
+	t.Helper()
+	login, err := ojson.SetBytes(f.readLogin(t, name), field, value)
 	if err != nil {
 		t.Fatal(err)
 	}

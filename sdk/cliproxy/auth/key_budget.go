@@ -334,7 +334,7 @@ func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string
 	if err != nil {
 		err = m.budgetDenialOr(ctx, err, []string{provider}, model, opts)
 		err = m.loginsOffOr(ctx, err, steps, opts)
-		view.finish(m.whyTheCallFailed(ctx, view, err, steps, opts))
+		view.finish(m.usedUpOr(ctx, view, err, steps, opts))
 		return nil, nil, err
 	}
 	if ctx != nil && ctx.Done() != nil {

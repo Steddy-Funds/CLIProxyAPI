@@ -109,6 +109,45 @@ func TestWhyNoLoginLeavesTheAnswerOfAHomeGatewayAlone(t *testing.T) {
 	}
 }
 
+func TestOnlyAUsedUpLimitExplainsAFailedCall(t *testing.T) {
+	const model = "gpt-why-failed"
+	quota := &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached", Message: "quota exceeded"}
+	slowDown := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "slow down"}
+	unavailable := &Error{Code: "auth_unavailable", Message: "no auth available"}
+	for name, state := range map[string]struct {
+		loginSaid            *Error
+		callSaid             error
+		home, notAskedBefore bool
+		usedUp               bool
+	}{
+		"the limit is used up":                    {loginSaid: quota, callSaid: quota, usedUp: true},
+		"no login is left, and nobody looked why": {loginSaid: quota, callSaid: unavailable, notAskedBefore: true, usedUp: true},
+		"no login is left, and it's known why":    {loginSaid: quota, callSaid: unavailable},
+		"a short pause":                           {loginSaid: slowDown, callSaid: slowDown},
+		"another error":                           {loginSaid: quota, callSaid: &Error{HTTPStatus: http.StatusBadRequest, Message: "bad request"}},
+		"the call itself is stopped":              {loginSaid: quota, callSaid: wrapRequestStopError(quota)},
+		"a Home gateway":                          {loginSaid: quota, callSaid: quota, home: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			test := newModelRouteTest(t, model)
+			test.cfg.Home.Enabled = state.home
+			test.manager.SetConfig(test.cfg)
+			id, opens := strings.ReplaceAll(t.Name(), "/", "-"), time.Hour
+			test.add(&Auth{ID: id, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"email": "one@example.com"}}, model)
+			test.manager.MarkResult(context.Background(), Result{AuthID: id, Provider: "codex", Model: model, RetryAfter: &opens, Error: state.loginSaid})
+			why := test.manager.whyTheCallFailed
+			if state.notAskedBefore {
+				why = test.manager.usedUpOr
+			}
+			reporting := View{}.ReportingFailures(func(error, time.Time) {})
+			err := why(context.Background(), reporting, state.callSaid, stepsOf([]string{"codex"}, model), cliproxyexecutor.Options{})
+			if _, explained := errors.AsType[*NoLogin](err); explained != state.usedUp {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+}
+
 func refuseSignIn(auth *Auth) {
 	auth.Status, auth.Unavailable = StatusError, true
 	auth.LastError = &Error{HTTPStatus: http.StatusUnauthorized, Code: "unauthorized", Message: "sign in again"}

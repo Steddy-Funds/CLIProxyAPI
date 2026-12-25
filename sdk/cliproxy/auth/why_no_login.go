@@ -194,17 +194,24 @@ func (m *Manager) whatBlocksEveryLogin(ctx context.Context, steps []modelRouteSt
 }
 
 func (m *Manager) whyTheCallFailed(ctx context.Context, view View, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
-	if err == nil || view.reportFailed == nil {
+	if saysThatNoLoginIsLeft(err) {
 		return err
 	}
+	return m.usedUpOr(ctx, view, err, steps, opts)
+}
+
+func (m *Manager) usedUpOr(ctx context.Context, view View, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	if err == nil || view.reportFailed == nil || m.HomeEnabled() || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+		return err
+	}
+	err = unwrapExecutionBoundaryError(err)
 	if _, refused := errors.AsType[*BudgetDenied](err); refused {
 		return err
 	}
 	if _, explained := errors.AsType[*NoLogin](err); explained {
 		return err
 	}
-	err = m.whyNoLogin(ctx, unwrapExecutionBoundaryError(err), steps, opts)
-	if _, explained := errors.AsType[*NoLogin](err); explained || statusCodeFromError(err) != http.StatusTooManyRequests {
+	if statusCodeFromError(err) != http.StatusTooManyRequests && !saysThatNoLoginIsLeft(err) {
 		return err
 	}
 	now := time.Now()
@@ -212,6 +219,36 @@ func (m *Manager) whyTheCallFailed(ctx context.Context, view View, err error, st
 		return left.usedUpError(err, now)
 	}
 	return err
+}
+
+func saysThatNoLoginIsLeft(err error) bool {
+	unavailable, ok := errors.AsType[*Error](err)
+	return ok && unavailable.Code == "auth_unavailable" || isAlreadyToldUntilWhen(err)
+}
+
+type streamFailureContextKey struct{}
+
+func (m *Manager) reportingStreamFailures(ctx context.Context, view View, steps []modelRouteStep, opts cliproxyexecutor.Options) context.Context {
+	if view.reportFailed == nil {
+		return ctx
+	}
+	whatSelectionNeeds := cliproxyexecutor.Options{SourceFormat: opts.SourceFormat, Metadata: opts.Metadata, Headers: opts.Headers}
+	return context.WithValue(ctx, streamFailureContextKey{}, func(err error) {
+		current := view
+		if turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn); ok {
+			current = turn.current()
+		}
+		current.ReportFailure(m.usedUpOr(ctx, current, err, steps, whatSelectionNeeds), time.Now())
+	})
+}
+
+func reportStreamFailure(ctx context.Context, err error) {
+	if ctx == nil {
+		return
+	}
+	if report, ok := ctx.Value(streamFailureContextKey{}).(func(error)); ok {
+		report(err)
+	}
 }
 
 func stepsOf(providers []string, model string) (steps []modelRouteStep) {
