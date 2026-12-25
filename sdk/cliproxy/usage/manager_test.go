@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -447,5 +448,50 @@ func TestManagerDoneOnNilAndZeroValueManager(t *testing.T) {
 	case <-zeroMgr.Done():
 	default:
 		t.Fatal("zero-value Manager Done() did not close after Stop")
+	}
+}
+
+type slowPlugin struct {
+	release chan struct{}
+	handled atomic.Int64
+}
+
+func (p *slowPlugin) HandleUsage(context.Context, Record) {
+	<-p.release
+	p.handled.Add(1)
+}
+
+func TestAfterPublishedComesOnceEverythingBeforeItIsHandled(t *testing.T) {
+	manager, plugin := NewManager(0), &slowPlugin{release: make(chan struct{})}
+	manager.Register(plugin)
+	never := false
+	manager.AfterPublished(func() { never = true })
+	if !never {
+		t.Error("nothing was published, and the caller still waits")
+	}
+	for range 3 {
+		manager.Publish(context.Background(), Record{})
+	}
+	reached := make(chan int64, 1)
+	manager.AfterPublished(func() { reached <- plugin.handled.Load() })
+	manager.Publish(context.Background(), Record{})
+	select {
+	case handled := <-reached:
+		t.Fatalf("reached after %d of 3 records", handled)
+	default:
+	}
+	for range 3 {
+		plugin.release <- struct{}{}
+	}
+	if handled := <-reached; handled != 3 {
+		t.Errorf("reached after %d records", handled)
+	}
+	close(plugin.release)
+	manager.Stop()
+	<-manager.Done()
+	stopped := false
+	manager.AfterPublished(func() { stopped = true })
+	if !stopped {
+		t.Error("a stopped queue never answers")
 	}
 }

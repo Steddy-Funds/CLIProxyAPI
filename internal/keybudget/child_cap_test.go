@@ -1,0 +1,196 @@
+package keybudget
+
+import (
+	"context"
+	"crypto/sha256"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+type capBench struct {
+	t        *testing.T
+	cap      *ChildCap
+	children *ChildKeys
+	ledger   *gateLedger
+}
+
+func newCapBench(t *testing.T, capUSD *float64) *capBench {
+	b := &capBench{t: t, children: NewChildKeys(), ledger: &gateLedger{recent: map[string]float64{}}}
+	b.children.SetParents([]string{"agents"})
+	b.put(capUSD)
+	b.cap = NewChildCap(b.children, b.ledger, func(reached func()) { reached() })
+	return b
+}
+
+func (b *capBench) put(capUSD *float64) {
+	b.t.Helper()
+	child := Child{ID: "child-1", Parent: "agents", CapUSD: capUSD, ExpiresAt: testNow.Add(time.Hour)}
+	if _, err := b.children.Put(child, sha256.Sum256([]byte("child-1")), testNow); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+func (b *capBench) spend(usd float64) { b.children.Book("child-1", ChildUse{USD: usd}, testNow) }
+
+func (b *capBench) admit(providers ...string) (end func(), denied *auth.ChildKeyDenied) {
+	return b.cap.AdmitChild(b.t.Context(), "child-1", "agents", providers, testNow)
+}
+
+func (b *capBench) wantServed(when string) (end func()) {
+	b.t.Helper()
+	end, denied := b.admit("claude")
+	if denied != nil {
+		b.t.Fatalf("%s: %v", when, denied)
+	}
+	return end
+}
+
+func (b *capBench) wantRefused(when string) {
+	b.t.Helper()
+	if _, denied := b.admit("claude"); denied == nil || denied.ErrorCode() != "child_key_spent" {
+		b.t.Fatalf("%s: %v", when, denied)
+	}
+}
+
+func (b *capBench) refused() int64 { return b.children.byID["child-1"].refused }
+
+func TestAChildIsRefusedAtItsCap(t *testing.T) {
+	b := newCapBench(t, new(2.0))
+	b.wantServed("a new child")()
+	b.spend(1.9999)
+	b.wantServed("just below the cap")()
+	b.spend(0.0001)
+	b.wantRefused("at the cap")
+	b.put(new(3.0))
+	b.wantServed("a raised cap")()
+	b.put(new(1.0))
+	b.wantRefused("a cap lowered below what is used")
+	b.put(nil)
+	b.wantServed("no cap")()
+	b.put(new(0.0))
+	b.wantRefused("a cap of nothing")
+	if got := b.refused(); got != 3 {
+		t.Errorf("%d refusals counted, want 3", got)
+	}
+}
+
+func TestAChildWhoseCentsDontAddUpInBinaryIsRefusedAtItsCap(t *testing.T) {
+	b := newCapBench(t, new(0.3))
+	for range 3 {
+		b.spend(0.1)
+	}
+	b.wantRefused("three times ten cents")
+	b = newCapBench(t, new(0.8))
+	for range 8 {
+		b.spend(0.1)
+	}
+	b.wantRefused("eight times ten cents")
+}
+
+func TestCallsUnderWayCountWithWhatACallOfTheParentCosts(t *testing.T) {
+	b := newCapBench(t, new(10.0))
+	b.ledger.recent["agents"] = 4
+	var ends []func()
+	for range 3 {
+		ends = append(ends, b.wantServed("below the cap with the calls under way"))
+	}
+	b.wantRefused("$12 are under way")
+	ends[0]()
+	b.wantServed("one of them ended and cost nothing")
+}
+
+func TestACallOfUnknownCostCountsAQuarter(t *testing.T) {
+	b := newCapBench(t, new(0.5))
+	b.wantServed("the first")
+	b.wantServed("the second")
+	b.wantRefused("$0.50 are under way")
+}
+
+func TestOfTenCallsAtOnceOnlyWhatFitsGetsThrough(t *testing.T) {
+	for _, room := range []struct {
+		capUSD, usedUSD, callUSD float64
+		want                     int64
+	}{{10, 9, 1, 1}, {10, 9.5, 1, 1}, {10, 7, 1, 3}, {10, 10, 1, 0}, {0, 0, 1, 0}, {10, 0, 0.1, 10}} {
+		b := newCapBench(t, &room.capUSD)
+		b.ledger.recent["agents"] = room.callUSD
+		b.spend(room.usedUSD)
+		var served atomic.Int64
+		var calls sync.WaitGroup
+		for range 10 {
+			calls.Go(func() {
+				if _, denied := b.admit("claude"); denied == nil {
+					served.Add(1)
+				}
+			})
+		}
+		calls.Wait()
+		if served.Load() != room.want || b.refused() != 10-room.want {
+			t.Errorf("$%v of $%v used, $%v a call: %d served and %d refused, want %d served", room.usedUSD, room.capUSD, room.callUSD, served.Load(), b.refused(), room.want)
+		}
+	}
+}
+
+func TestTheNextCallWaitsUntilTheLastOneIsBooked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(2.0))
+		var reached func()
+		b.cap = NewChildCap(b.children, b.ledger, func(done func()) { reached = done })
+		b.wantServed("a new child")()
+		go func() {
+			time.Sleep(longestWaitForABooking / 2)
+			b.spend(5)
+			reached()
+		}()
+		b.wantRefused("the last call cost more than the cap")
+	})
+}
+
+func TestACallWaitsForABookingOnlySoLong(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(0.5))
+		b.cap = NewChildCap(b.children, b.ledger, func(func()) {})
+		b.wantServed("a new child")()
+		started := time.Now()
+		b.wantServed("a booking that never comes")()
+		if waited := time.Since(started); waited != longestWaitForABooking {
+			t.Errorf("waited %s", waited)
+		}
+		b.wantRefused("what was never booked still counts")
+
+		ctx, leave := context.WithCancel(t.Context())
+		leave()
+		started = time.Now()
+		b.cap.AdmitChild(ctx, "child-1", "agents", nil, testNow)
+		if waited := time.Since(started); waited != 0 {
+			t.Errorf("a caller that left waited %s", waited)
+		}
+	})
+}
+
+func TestAChildKeepsNoRecordOfCallsThatEnded(t *testing.T) {
+	b := newCapBench(t, nil)
+	first, second := b.wantServed("one"), b.wantServed("two")
+	first()
+	second()
+	if len(b.cap.underWay) != 0 {
+		t.Errorf("%d children are still remembered", len(b.cap.underWay))
+	}
+}
+
+func TestOneChildsCallsAreNotAnothers(t *testing.T) {
+	b := newCapBench(t, new(0.25))
+	other := Child{ID: "child-2", Parent: "agents", CapUSD: new(0.25), ExpiresAt: testNow.Add(time.Hour)}
+	if _, err := b.children.Put(other, sha256.Sum256([]byte("child-2")), testNow); err != nil {
+		t.Fatal(err)
+	}
+	b.wantServed("the first child")
+	b.wantRefused("its second call")
+	if _, denied := b.cap.AdmitChild(t.Context(), "child-2", "agents", []string{"claude"}, testNow); denied != nil {
+		t.Errorf("the other child: %v", denied)
+	}
+}
