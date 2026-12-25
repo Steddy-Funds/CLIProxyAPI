@@ -450,12 +450,22 @@ func TestAChangeDuringTheFirstReadWaitsForItAndLoadsOnce(t *testing.T) {
 	var both sync.WaitGroup
 	both.Go(func() { b.c.Tick(noon) })
 	<-reading
-	both.Go(func() { b.must(limitsOff(60), noon) })
-	for range 100_000 {
+	asking := make(chan struct{})
+	var refusal *APIError
+	both.Go(func() {
+		request := limitsOff(60)
+		request.ID, request.Reason, request.Thread = "second", "r", "t"
+		_, refusal = b.c.Change(context.Background(), "manager", request, func() time.Time { close(asking); return noon })
+	})
+	<-asking
+	for range 1000 {
 		runtime.Gosched()
 	}
 	close(goOn)
 	both.Wait()
+	if refusal != nil {
+		t.Errorf("refused, though the store answered: %+v", *refusal)
+	}
 	if got := reads.Load(); got != 1 || b.c.ExtraUSD(noon) != 80 {
 		t.Errorf("read %d times, extra %v", got, b.c.ExtraUSD(noon))
 	}
@@ -483,6 +493,31 @@ func TestAHangingLookForAnEarlierChangeDoesntHoldUpTheNext(t *testing.T) {
 		answer()
 		b.must(extra(100, 60), noon)
 		b.refused(aged, noon, CodeIDReused)
+	})
+}
+
+func TestARepeatTakesTheLateAnswerForItsOwnID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t)
+		request := mode("long", "off", 60)
+		request.ID = "made"
+		first := b.must(request, noon)
+		b.store.batch()
+		delete(b.store.disk, controlKey)
+		b.restart(noon)
+		reads, answer := b.store.hangsAt(changeKey)
+		defer answer()
+		b.refusedWithin(loadingTimeout, request)
+		answer()
+		if again := b.must(request, noon.Add(time.Minute)); !again.Until.Equal(*first.Until) || again.ID != first.ID {
+			t.Errorf("the repeat got %+v, want %+v", again, first)
+		}
+		if got := reads.Load(); got != 1 {
+			t.Errorf("read %d times, want 1", got)
+		}
+		if b.c.Mode("long", noon) == ModeOff {
+			t.Error("the repeat made the change again")
+		}
 	})
 }
 
