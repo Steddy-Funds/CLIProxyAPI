@@ -60,7 +60,7 @@ type ResponseWriterWrapper struct {
 	finalized           bool                        // finalized prevents post-Finalize writes (e.g. outer recovery) from reopening stream writers.
 	firstChunkTimestamp time.Time                   // firstChunkTimestamp captures TTFB for streaming responses.
 
-	childKeyRefused bool
+	childKeyRefusedWith int
 }
 
 // NewResponseWriterWrapper creates and initializes a new ResponseWriterWrapper.
@@ -1099,10 +1099,11 @@ func cleanupFileBodySources(sources ...*logging.FileBodySource) {
 	}
 }
 
-func (w *ResponseWriterWrapper) NoteChildKeyRefused() { w.childKeyRefused = true }
+func (w *ResponseWriterWrapper) NoteChildKeyRefused(status int) { w.childKeyRefusedWith = status }
 
 func (w *ResponseWriterWrapper) onlyRefusedAChildKey(apiErrors []*interfaces.ErrorMessage) bool {
-	anotherErrorWasAnswered := w.effectiveStatusCode() >= http.StatusBadRequest && !w.childKeyRefused
+	status := w.effectiveStatusCode()
+	anotherErrorWasAnswered := status >= http.StatusBadRequest && status != w.childKeyRefusedWith
 	return !w.panicked && !anotherErrorWasAnswered && !slices.ContainsFunc(apiErrors, func(errMsg *interfaces.ErrorMessage) bool {
 		return !isClientCancellationErrorMessage(errMsg) && !isChildKeyRefusal(errMsg.Error)
 	})

@@ -48,12 +48,12 @@ func (d *ChildKeyDenied) ErrorCode() string   { return d.code }
 func (d *ChildKeyDenied) StatusCode() int     { return d.status }
 func (d *ChildKeyDenied) IsRequestStop() bool { return true }
 
-type childKeyRefusalNoter interface{ NoteChildKeyRefused() }
+type childKeyRefusalNoter interface{ NoteChildKeyRefused(status int) }
 
-func noteChildKeyRefused(w http.ResponseWriter) {
+func noteChildKeyRefused(w http.ResponseWriter, status int) {
 	for {
 		if noter, ok := w.(childKeyRefusalNoter); ok {
-			noter.NoteChildKeyRefused()
+			noter.NoteChildKeyRefused(status)
 			return
 		}
 		wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
