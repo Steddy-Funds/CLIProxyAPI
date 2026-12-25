@@ -168,17 +168,3 @@ func TestSwitchingTheLastLoginOffAndOnAgain(t *testing.T) {
 	g.switchInTheDashboard(password, "claude-one.json", false)
 	eventually(t, "a login comes back", func() bool { return !says() }, g.log.String)
 }
-
-func TestARouteWhoseFirstModelLostEveryLoginNamesNoProviderWhileTheNextIsOn(t *testing.T) {
-	upstream, _ := fakeUpstream(t)
-	files := gatewayIn(t, upstream, "")
-	files.withLoginsForKeys(t, upstream)
-	files.edit(t, "routing:\n", "model-routing: {enabled: true, routes: [{model: claude-opus-5-5, fallbacks: [{model: gpt-6.2-sol}]}]}\nrouting:\n")
-	files.login(t, "claude", "one", true)
-	files.login(t, "codex", "one", false)
-	g := files.startServing(t, "house-model", "gpt-6.2-sol")
-	status, body := g.call(http.MethodPost, "/v1/messages", "client-agent", claudeCall, nil)
-	if status != http.StatusBadRequest || !strings.Contains(body, "unknown provider for model claude-opus-5-5") {
-		t.Errorf("%d %s", status, body)
-	}
-}

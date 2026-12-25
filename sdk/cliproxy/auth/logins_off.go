@@ -13,7 +13,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -89,59 +88,79 @@ func (o *LoginsOff) websocketFrame(time.Time) []byte {
 	return mustMarshal(frame)
 }
 
-func (m *Manager) LoginsOffForUnroutable(model string) *LoginsOff {
+func (m *Manager) LoginsOffForUnroutable(model string) (off *LoginsOff, routeGoesOnFrom []string) {
 	if m == nil || m.HomeEnabled() {
+		return nil, nil
+	}
+	model = strings.TrimSpace(model)
+	route, _ := m.modelRoute(thinking.ParseSuffix(model).ModelName)
+	off = loginsOffOf(m.switchedOffProviders(model, route.Providers))
+	switch {
+	case len(route.Fallbacks) == 0:
+		return off, nil
+	case off != nil:
+		return off, off.Providers
+	}
+	return nil, m.providersAboutToListModel(model, route.Providers)
+}
+
+func (m *Manager) switchedOffProviders(model string, allowed []string) []string {
+	off, another := m.loginsOff(model, func(auth *Auth) bool { return allowsProvider(allowed, auth) })
+	if another {
 		return nil
 	}
-	targets := m.routeTargets(model)
-	var off []string
-	for i, target := range targets {
-		servedBy := func(provider string) bool {
-			return len(target.Providers) == 0 || slices.ContainsFunc(target.Providers, func(allowed string) bool {
-				return canonicalSchedulingProvider(allowed) == canonicalSchedulingProvider(provider)
-			})
-		}
-		if slices.ContainsFunc(util.GetProviderName(thinking.ParseSuffix(target.Model).ModelName), servedBy) {
-			return nil
-		}
-		switchedOff, another := m.loginsOff(target.Model, func(auth *Auth) bool { return servedBy(auth.Provider) })
-		if another || (i == 0 && len(switchedOff) == 0) {
-			return nil
-		}
-		off = append(off, switchedOff...)
-	}
-	return loginsOffOf(off)
+	return off
 }
 
-func (m *Manager) routeTargets(model string) []config.ModelRouteTarget {
-	asked := config.ModelRouteTarget{Model: strings.TrimSpace(model)}
-	cfg := m.runtimeConfigSnapshot()
-	if cfg == nil || !cfg.ModelRouting.Enabled {
-		return []config.ModelRouteTarget{asked}
-	}
-	name := thinking.ParseSuffix(asked.Model).ModelName
-	for _, route := range cfg.ModelRouting.Routes {
-		if strings.EqualFold(route.Model, name) {
-			asked.Providers = route.Providers
-			return append([]config.ModelRouteTarget{asked}, route.Fallbacks...)
-		}
-	}
-	return []config.ModelRouteTarget{asked}
+func allowsProvider(allowed []string, auth *Auth) bool {
+	return len(allowed) == 0 || slices.ContainsFunc(allowed, func(provider string) bool {
+		return canonicalSchedulingProvider(provider) == canonicalSchedulingProvider(auth.Provider)
+	})
 }
 
-func (m *Manager) loginsOffOr(ctx context.Context, err error, provider, model string, opts cliproxyexecutor.Options) error {
+func (m *Manager) providersAboutToListModel(model string, allowed []string) (providers []string) {
+	cfg, models := m.runtimeConfigSnapshot(), registry.GetGlobalRegistry()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, auth := range m.auths {
+		provider := canonicalSchedulingProvider(auth.Provider)
+		if isLoginProvider(provider) && !isAuthDisabled(auth) && allowsProvider(allowed, auth) &&
+			!slices.Contains(providers, provider) && m.isAboutToListModel(cfg, models, auth, model) {
+			providers = append(providers, provider)
+		}
+	}
+	return providers
+}
+
+func (m *Manager) isAboutToListModel(cfg *config.Config, models *registry.ModelRegistry, auth *Auth, model string) bool {
+	return len(models.GetModelsForClient(auth.ID)) == 0 &&
+		(canonicalSchedulingProvider(auth.Provider) == "antigravity" || m.couldServe(cfg, auth, model))
+}
+
+func (m *Manager) loginsOffOr(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
 	if _, refused := errors.AsType[*BudgetDenied](err); refused || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	eligibility.budget = nil
-	off, another := m.loginsOff(model, func(auth *Auth) bool {
-		return canonicalSchedulingProvider(auth.Provider) == canonicalSchedulingProvider(provider) && eligibility.allows(auth, model)
-	})
-	if refusal := loginsOffOf(off); refusal != nil && !another {
-		return refusal
+	if off := m.everyLoginOff(ctx, steps, opts); off != nil {
+		return off
 	}
 	return err
+}
+
+func (m *Manager) everyLoginOff(ctx context.Context, steps []modelRouteStep, opts cliproxyexecutor.Options) *LoginsOff {
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility.budget = nil
+	var providers []string
+	for _, step := range steps {
+		off, another := m.loginsOff(step.model, func(auth *Auth) bool {
+			return canonicalSchedulingProvider(auth.Provider) == step.provider && eligibility.allows(auth, step.model)
+		})
+		if another || len(off) == 0 {
+			return nil
+		}
+		providers = append(providers, off...)
+	}
+	return loginsOffOf(providers)
 }
 
 func loginsOffOf(providers []string) *LoginsOff {
@@ -170,8 +189,7 @@ func (m *Manager) loginsOff(model string, considered func(*Auth) bool) (off []st
 		}
 		if !isAuthDisabled(auth) {
 			switchedOn[provider] = true
-			catalogPending := len(models.GetModelsForClient(auth.ID)) == 0 && (provider == "antigravity" || m.couldServe(cfg, auth, model))
-			if catalogPending || m.authSupportsRouteModel(models, auth, model) {
+			if m.isAboutToListModel(cfg, models, auth, model) || m.authSupportsRouteModel(models, auth, model) {
 				return nil, true
 			}
 			continue

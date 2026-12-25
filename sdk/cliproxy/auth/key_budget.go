@@ -276,16 +276,23 @@ func (m *Manager) AdmitPluginExecutor(ctx context.Context, executorID string) er
 	return err
 }
 
-func (plan modelRoutePlan) providers() []string {
-	providers := make([]string, len(plan.steps))
-	for i, step := range plan.steps {
+func (m *Manager) admitStepsToBudget(ctx context.Context, steps []modelRouteStep, opts cliproxyexecutor.Options) (context.Context, View, error) {
+	if m.activeKeyBudget() == nil {
+		return ctx, View{}, nil
+	}
+	if off := m.everyLoginOff(ctx, steps, opts); off != nil {
+		return ctx, View{}, off
+	}
+	providers := make([]string, len(steps))
+	for i, step := range steps {
 		providers[i] = step.provider
 	}
-	return providers
+	return m.admitToBudget(ctx, providers)
 }
 
 func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
-	ctx, view, err := m.admitToBudget(ctx, []string{provider})
+	steps := stepsOf([]string{provider}, model)
+	ctx, view, err := m.admitStepsToBudget(ctx, steps, opts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -298,7 +305,7 @@ func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string
 	auth, executor, err := m.pickNextLegacy(ctx, provider, model, opts, tried)
 	if err != nil {
 		err = m.budgetDenialOr(ctx, err, []string{provider}, model, opts)
-		err = m.loginsOffOr(ctx, err, provider, model, opts)
+		err = m.loginsOffOr(ctx, err, steps, opts)
 		view.finish(err)
 		return nil, nil, err
 	}

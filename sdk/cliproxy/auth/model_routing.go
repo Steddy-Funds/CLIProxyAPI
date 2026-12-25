@@ -53,10 +53,8 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 		return modelRoutePlan{}, false
 	}
 	parsed := thinking.ParseSuffix(strings.TrimSpace(req.Model))
-	i := slices.IndexFunc(cfg.ModelRouting.Routes, func(route internalconfig.ModelRoute) bool {
-		return strings.EqualFold(route.Model, parsed.ModelName)
-	})
-	if i < 0 {
+	route, ok := m.modelRoute(parsed.ModelName)
+	if !ok {
 		return modelRoutePlan{}, false
 	}
 	if ctx == nil {
@@ -66,11 +64,10 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 		return modelRoutePlan{}, false
 	}
 
-	route := cfg.ModelRouting.Routes[i]
 	var plan modelRoutePlan
 	plan.reserve.low, plan.reserve.recoverAbove = cfg.ModelRouting.QuotaThresholds()
 	plan.reserve.resetSoon = cfg.ModelRouting.ResetSoon()
-	plan.addModel(req.Model, providers, route.Providers)
+	m.addModelToPlan(&plan, req.Model, providers, route.Providers)
 	resolve, _ := ctx.Value(modelRouteResolverKey{}).(func(string) []string)
 	for _, target := range route.Fallbacks {
 		model := target.Model
@@ -85,9 +82,37 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 				return canonicalSchedulingProvider(provider) == "gemini-interactions"
 			})
 		}
-		plan.addModel(model, registered, target.Providers)
+		m.addModelToPlan(&plan, model, registered, target.Providers)
+	}
+	switchedOn := slices.DeleteFunc(slices.Clone(plan.steps), func(step modelRouteStep) bool {
+		return m.everyLoginOff(ctx, []modelRouteStep{step}, opts) != nil
+	})
+	if len(switchedOn) > 0 {
+		plan.steps = switchedOn
 	}
 	return plan, len(plan.steps) != 0
+}
+
+func (m *Manager) modelRoute(model string) (internalconfig.ModelRoute, bool) {
+	cfg := m.runtimeConfigSnapshot()
+	if cfg == nil || !cfg.ModelRouting.Enabled {
+		return internalconfig.ModelRoute{}, false
+	}
+	i := slices.IndexFunc(cfg.ModelRouting.Routes, func(route internalconfig.ModelRoute) bool {
+		return strings.EqualFold(route.Model, model)
+	})
+	if i < 0 {
+		return internalconfig.ModelRoute{}, false
+	}
+	return cfg.ModelRouting.Routes[i], true
+}
+
+func (m *Manager) addModelToPlan(plan *modelRoutePlan, model string, registered, allowlist []string) {
+	before := len(plan.steps)
+	plan.addModel(model, registered, allowlist)
+	if len(plan.steps) == before {
+		plan.addModel(model, m.switchedOffProviders(model, allowlist), allowlist)
+	}
 }
 
 func (m *Manager) modelRoutingExempt(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
