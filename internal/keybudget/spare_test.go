@@ -210,7 +210,7 @@ func TestASpellKeepsItsTimesAcrossRestarts(t *testing.T) {
 	if b.c.Spare("claude", noon.Add(time.Minute)) {
 		t.Error("served before the pot is known")
 	}
-	if status := b.status(noon.Add(time.Minute)); status != nil {
+	if status := b.status(noon.Add(time.Minute)); !status.Since.Equal(noon) || status.USDNow != nil {
 		t.Errorf("the status claims to know: %+v", status)
 	}
 	b.pot.state.Known = true

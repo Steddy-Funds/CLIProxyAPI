@@ -33,10 +33,9 @@ type spareSpell struct {
 	ClosedReason string    `json:"closed_reason"`
 	CountedSince time.Time `json:"counted_since"`
 
-	drainedBy               string
-	drainedAt               time.Time
-	unknownSince            time.Time
-	opensAtUSD, closesAtUSD float64
+	drainedBy    string
+	drainedAt    time.Time
+	unknownSince time.Time
 }
 
 type spareState struct {
@@ -224,7 +223,7 @@ func (s spareSpell) step(view potView, now time.Time) spareSpell {
 		}
 		return s.close(ClosedStale, now)
 	}
-	s.unknownSince, s.opensAtUSD, s.closesAtUSD = time.Time{}, view.opensAtUSD, view.closesAtUSD
+	s.unknownSince = time.Time{}
 	if s.CountedSince.IsZero() || s.CountedSince.After(now) {
 		s.CountedSince = *At(now)
 	}
@@ -254,7 +253,7 @@ func (s spareSpell) close(reason string, now time.Time) spareSpell {
 }
 
 func (s spareSpell) stored() spareSpell {
-	s.drainedBy, s.drainedAt, s.unknownSince, s.opensAtUSD, s.closesAtUSD = "", time.Time{}, time.Time{}, 0, 0
+	s.drainedBy, s.drainedAt, s.unknownSince = "", time.Time{}, time.Time{}
 	return s
 }
 
@@ -301,14 +300,11 @@ func (c *Control) spareStatus(provider string, now time.Time) *Spare {
 	c.spare.mu.Lock()
 	spell, loaded := c.spare.at[provider], c.spare.loaded
 	c.spare.mu.Unlock()
-	view := c.look(provider, now)
-	if !loaded || !view.known && (spell.Open || spell.Since.IsZero()) {
+	if !loaded {
 		return nil
 	}
-	status := &Spare{
-		Open: spell.Open, Since: At(spell.Since), LastClosedAt: At(spell.LastClosedAt),
-		OpensAtUSD: roundUSD(spell.opensAtUSD), ClosesAtUSD: roundUSD(spell.closesAtUSD),
-	}
+	view := c.look(provider, now)
+	status := &Spare{Open: spell.Open, Since: At(spell.Since), LastClosedAt: At(spell.LastClosedAt)}
 	if spell.ClosedReason != "" {
 		status.ClosedReason = &spell.ClosedReason
 	}
@@ -316,12 +312,17 @@ func (c *Control) spareStatus(provider string, now time.Time) *Spare {
 		return status
 	}
 	until := c.nextMorning(now)
-	status.OpensAtUSD, status.ClosesAtUSD = roundUSD(view.opensAtUSD), roundUSD(view.closesAtUSD)
-	status.USDNow = roundUSD(view.now(spell))
+	status.OpensAtUSD, status.ClosesAtUSD = shownUSD(view.opensAtUSD), shownUSD(view.closesAtUSD)
+	status.USDNow = shownUSD(view.now(spell))
 	expected, _ := view.expect(spell, until.Sub(now), now)
-	status.USDExpected, status.ExpectedUntil = roundUSD(expected), At(until)
+	status.USDExpected, status.ExpectedUntil = shownUSD(expected), At(until)
 	status.EarliestOpenAt = view.earliest(spell, now)
 	return status
+}
+
+func shownUSD(usd float64) *float64 {
+	rounded := roundUSD(usd)
+	return &rounded
 }
 
 func (c *Control) nextMorning(now time.Time) time.Time {

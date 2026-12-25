@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -291,5 +292,78 @@ func TestAClosingThatCantBeSavedStillEndsTheSpell(t *testing.T) {
 	}
 	if status := b.status(later); status.LastClosedAt == nil || !status.LastClosedAt.Equal(noon.Add(time.Minute)) {
 		t.Errorf("status: %+v", status)
+	}
+}
+
+func TestAClockSetBackForAMomentRenewsNothing(t *testing.T) {
+	for _, days := range []int{1, 2, 3, 40} {
+		b := newBench(t)
+		b.c.Overspent("swarm", "claude", 200, noon)
+		wrong := noon.AddDate(0, 0, -days)
+		b.c.Tick(wrong)
+		b.c.Overspent("swarm", "claude", 60, wrong)
+		b.c.Tick(wrong.Add(-48 * time.Hour))
+		b.store.batch()
+		b.restart(noon.Add(time.Minute))
+		b.refused(extra(101, 60), noon.Add(time.Minute), CodeOverDailyUSD)
+		if used := b.describe("manager", noon.Add(time.Minute)).AgentBounds.ExtraUSDUsed; used != 200 {
+			t.Errorf("%d days back and again right: $%v used", days, used)
+		}
+		b.c.Tick(noon.Add(24 * time.Hour))
+		b.must(extra(300, 60), noon.Add(24*time.Hour))
+	}
+}
+
+func TestWhatIsLeftCanBeGranted(t *testing.T) {
+	for _, used := range []float64{1.234, 1.236, 0.005, 299.994} {
+		b := newBench(t)
+		b.c.Overspent("swarm", "claude", used, noon)
+		left := roundUSD(300 - used)
+		refusal := b.refused(extra(left+0.01, 60), noon, CodeOverDailyUSD)
+		if !strings.HasPrefix(refusal.Message, dollars(left)+" of today's") {
+			t.Errorf("$%v used: %s", used, refusal.Message)
+		}
+		b.must(extra(left, 60), noon)
+	}
+	b := newBench(t)
+	b.c.Overspent("swarm", "claude", 299.999, noon)
+	b.refused(extra(0.004, 60), noon, CodeOverDailyUSD)
+}
+
+func TestAnAbsurdAmountIsRefusedWithAnAnswerThatCanBeSent(t *testing.T) {
+	b := newBench(t)
+	for _, usd := range []float64{1e10, 1e307, math.MaxFloat64} {
+		if _, errMarshal := json.Marshal(b.refused(extra(usd, 60), noon, CodeBadRequest)); errMarshal != nil {
+			t.Errorf("$%v: %v", usd, errMarshal)
+		}
+	}
+}
+
+func TestTheStatusOfSpareKeepsItsTimesAndNamesNoDollarsWhileThePotIsUnknown(t *testing.T) {
+	b := newSpareBench(t)
+	noDollars := func(when string, now time.Time, open bool, since time.Time) {
+		t.Helper()
+		status := b.status(now)
+		if status == nil || status.Open != open || !At(since).Equal(*status.Since) {
+			t.Fatalf("%s: %+v", when, status)
+		}
+		if status.USDNow != nil || status.USDExpected != nil || status.OpensAtUSD != nil || status.ClosesAtUSD != nil {
+			t.Errorf("%s: a number nobody has: %+v", when, status)
+		}
+	}
+	b.fill(open, noon)
+	b.pot.state.Known = false
+	b.tick(noon.Add(time.Minute))
+	noDollars("in an open spell", noon.Add(time.Minute), true, noon)
+	b.pot.state.Known = true
+	b.fill(0, noon.Add(2*time.Minute))
+	if status := b.status(noon.Add(2 * time.Minute)); *status.USDNow != 0 || *status.OpensAtUSD != open || *status.ClosesAtUSD != keep {
+		t.Errorf("closed, with a known pot: %+v", status)
+	}
+	b.enforcing = false
+	b.start(noon.Add(3 * time.Minute))
+	noDollars("closed, after a restart", noon.Add(3*time.Minute), false, noon)
+	if closed := b.status(noon.Add(3 * time.Minute)); !closed.LastClosedAt.Equal(noon.Add(2 * time.Minute)) {
+		t.Errorf("last closed at %v", closed.LastClosedAt)
 	}
 }

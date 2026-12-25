@@ -52,7 +52,7 @@ const (
 	maxThreadLength     = 300
 	maxReasonLength     = 500
 	minutesThatFitATime = 366 * 24 * 60
-	mostUSDPerCall      = math.MaxInt32
+	mostUSD             = math.MaxInt32
 )
 
 type ControlDeps struct {
@@ -86,10 +86,11 @@ type Control struct {
 var _ Controls = (*Control)(nil)
 
 type controlState struct {
-	V       int                `json:"v"`
-	Clock   time.Time          `json:"clock"`
-	Days    map[string]float64 `json:"days"`
-	Changes []changeRecord     `json:"changes"`
+	V         int                `json:"v"`
+	Clock     time.Time          `json:"clock"`
+	Days      map[string]float64 `json:"days"`
+	MovedFrom map[string]float64 `json:"moved_from"`
+	Changes   []changeRecord     `json:"changes"`
 }
 
 type changeRecord struct {
@@ -106,7 +107,7 @@ type changeRecord struct {
 func NewControl(neighbours Neighbours, deps ControlDeps) *Control {
 	c := &Control{
 		n: neighbours.OrNone(), deps: deps, zone: time.UTC,
-		state: controlState{V: recordsVersion, Days: map[string]float64{}},
+		state: controlState{V: recordsVersion, Days: map[string]float64{}, MovedFrom: map[string]float64{}},
 		wake:  make(chan struct{}, 1),
 	}
 	c.spare.at = map[string]spareSpell{}
@@ -245,6 +246,7 @@ func (c *Control) load(now time.Time) {
 	for day, usd := range kept.Days {
 		c.state.Days[day] += usd
 	}
+	maps.Copy(c.state.MovedFrom, kept.MovedFrom)
 	c.state.Changes, c.state.Clock, c.loaded = kept.Changes, kept.Clock, true
 	c.watchClock(now)
 	if len(c.state.Days) > 0 {
@@ -341,7 +343,7 @@ func (c *Control) Overspent(key, _ string, usd float64, now time.Time) {
 	if !(usd > 0) {
 		return
 	}
-	usd = min(usd, mostUSDPerCall)
+	usd = min(usd, mostUSD)
 	now = withoutMonotonic(now)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -380,8 +382,8 @@ func (c *Control) useExtras(usd float64, now time.Time) {
 func (c *Control) day(at time.Time) string { return at.In(c.zone).Format(time.DateOnly) }
 
 func (c *Control) usedFromTodayOn(now time.Time) float64 {
-	var usd float64
 	today := c.day(now)
+	usd := c.state.MovedFrom[today]
 	for day, spent := range c.state.Days {
 		if day >= today {
 			usd += spent
@@ -449,12 +451,17 @@ func (c *Control) settle(now time.Time) {
 	})
 	changed = changed || len(kept) != len(c.state.Changes)
 	c.state.Changes = kept
-	days := slices.Sorted(maps.Keys(c.state.Days))
-	for _, old := range days[:max(0, len(days)-daysKept)] {
-		delete(c.state.Days, old)
-	}
+	forgetOldDays(c.state.Days)
+	forgetOldDays(c.state.MovedFrom)
 	if changed {
 		c.save()
+	}
+}
+
+func forgetOldDays(usdByDay map[string]float64) {
+	days := slices.Sorted(maps.Keys(usdByDay))
+	for _, old := range days[:max(0, len(days)-daysKept)] {
+		delete(usdByDay, old)
 	}
 }
 
@@ -493,6 +500,7 @@ func (c *Control) watchClock(now time.Time) {
 		if day > tomorrow {
 			delete(c.state.Days, day)
 			c.state.Days[tomorrow] += usd
+			c.state.MovedFrom[day] += usd
 		}
 	}
 	c.state.Clock = now
@@ -513,7 +521,7 @@ func (c *Control) save() {
 func (c *Control) takeBackOnDisk() { c.save() }
 
 func (s controlState) copy() controlState {
-	s.Days, s.Changes = maps.Clone(s.Days), slices.Clone(s.Changes)
+	s.Days, s.MovedFrom, s.Changes = maps.Clone(s.Days), maps.Clone(s.MovedFrom), slices.Clone(s.Changes)
 	return s
 }
 
@@ -705,9 +713,10 @@ func (c *Control) checkDay(record *changeRecord, redeemed *int, now time.Time) *
 		return refuse(CodeOverDailyUSD, "Agents have added today's %s. Only the user can raise it. The day renews at %s.",
 			dollars(most), renews).past(most, roundUSD(used+record.ExtraLeftUSD))
 	}
-	if total := used + granted + record.ExtraLeftUSD; record.Request.Op == OpExtra && total > most {
+	left := roundUSD(max(0, most-used-granted))
+	if record.Request.Op == OpExtra && record.ExtraLeftUSD > left {
 		return refuse(CodeOverDailyUSD, "%s of today's %s is left to grant: %s is used and %s is granted already. The day renews at %s.",
-			dollars(max(0, most-used-granted)), dollars(most), dollars(used), dollars(granted), renews).past(most, roundUSD(total))
+			dollars(left), dollars(most), dollars(used), dollars(granted), renews).past(most, roundUSD(used+granted+record.ExtraLeftUSD))
 	}
 	return nil
 }
@@ -778,8 +787,8 @@ func checkShape(request ChangeRequest) *APIError {
 			return bad("limits takes state, and neither key, mode nor usd.")
 		}
 	case OpExtra:
-		if request.USD == nil || !(*request.USD > 0) || math.IsInf(*request.USD, 0) {
-			return bad("usd must be above 0.")
+		if request.USD == nil || !(*request.USD > 0) || *request.USD > mostUSD {
+			return bad("usd must be above 0, and at most %d.", mostUSD)
 		}
 		if request.Key != "" || request.Mode != "" || request.State != "" {
 			return bad("extra takes usd, and neither key, mode nor state.")
