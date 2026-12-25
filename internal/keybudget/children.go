@@ -97,6 +97,7 @@ type ChildKeys struct {
 	loaded       bool
 	usable       bool
 	unsavedIndex bool
+	unsynced     bool
 	writtenTo    kvstore.KVClient
 }
 
@@ -231,7 +232,7 @@ func (c *ChildKeys) hasParents() bool {
 func (c *ChildKeys) inUse() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.parents) > 0 || len(c.byID) > 0
+	return len(c.parents) > 0 || len(c.byID) > 0 || c.unsavedIndex || c.unsynced
 }
 
 func (c *ChildKeys) Spent(childID string) (usedUSD float64, capUSD *float64) {
@@ -360,7 +361,7 @@ func (c *ChildKeys) load(ctx context.Context, now time.Time) error {
 			known.lastChange = c.changes
 		}
 	}
-	c.loaded, c.usable = true, true
+	c.loaded, c.usable, c.writtenTo = true, true, client
 	c.unsavedIndex = c.unsavedIndex || len(c.byID) != len(ids)
 	return nil
 }
@@ -478,12 +479,29 @@ func (c *ChildKeys) save(ctx context.Context, now time.Time, wanted func(id stri
 			c.markUnsaved(false, []string{id})
 		}
 	}
-	if syncer, ok := client.(interface{ KVSync(context.Context) error }); ok && durably && failed == nil {
-		if failed = syncer.KVSync(ctx); failed != nil {
-			c.markUnsaved(ids != nil, slices.Collect(maps.Keys(records)))
-		}
+	if failed != nil || !durably && !c.syncIsDue() {
+		return failed
+	}
+	if syncer, ok := client.(interface{ KVSync(context.Context) error }); ok {
+		failed = syncer.KVSync(ctx)
+	}
+	c.synced(failed == nil)
+	if failed != nil {
+		c.markUnsaved(ids != nil, slices.Collect(maps.Keys(records)))
 	}
 	return failed
+}
+
+func (c *ChildKeys) syncIsDue() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.unsynced
+}
+
+func (c *ChildKeys) synced(done bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unsynced = !done
 }
 
 func (c *ChildKeys) forgetOld(now time.Time) {

@@ -455,17 +455,56 @@ func TestAPutIsKeptWhenItsCallerHangsUpAndTriedAgainWhenTheSyncFails(t *testing.
 	b := newChildBench(t)
 	hungUp, hangUp := context.WithCancel(context.Background())
 	hangUp()
-	if _, refusal := b.PutChildKey(hungUp, "k-agents", Child{ID: "a", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("1"))); refusal != nil || problemCodes(b.Budgets) != "" {
-		t.Errorf("%+v, problems %q", refusal, problemCodes(b.Budgets))
+	if _, refusal := b.PutChildKey(hungUp, "k-agents", Child{ID: "a", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("1"))); refusal != nil || problemCodes(b.Budgets) != "" || !b.client.bounded {
+		t.Errorf("%+v, problems %q, with a time limit: %v", refusal, problemCodes(b.Budgets), b.client.bounded)
 	}
 	b.client.syncErr = errors.New("disk trouble")
 	if _, refusal := b.PutChildKey(context.Background(), "k-agents", Child{ID: "b", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("2"))); refusal == nil || refusal.Code != CodeNotReady {
 		t.Errorf("%+v", refusal)
 	}
+	tried := b.client.synced
+	b.flush(context.Background())
+	if b.client.synced != tried+1 || problemCodes(b.Budgets) != ProblemChildKeysNotSaved {
+		t.Errorf("while the disk still fails: synced %d times more, problems %q", b.client.synced-tried, problemCodes(b.Budgets))
+	}
 	b.client.syncErr, b.client.sets = nil, nil
 	b.flush(context.Background())
-	if !slices.Contains(b.client.sets, storePrefix+childStoreKey("b")) || !slices.Contains(b.client.sets, storePrefix+childIndexKey) || problemCodes(b.Budgets) != "" {
+	wrote := slices.Clone(b.client.sets)
+	b.flush(context.Background())
+	if b.client.synced != tried+2 {
+		t.Errorf("synced %d times more, want 2", b.client.synced-tried)
+	}
+	if !slices.Contains(wrote, storePrefix+childStoreKey("b")) || !slices.Contains(wrote, storePrefix+childIndexKey) || problemCodes(b.Budgets) != "" {
+		t.Errorf("wrote %v, problems %q", wrote, problemCodes(b.Budgets))
+	}
+}
+
+func TestTheListWithoutTheLastChildIsTriedAgain(t *testing.T) {
+	b := newChildBench(t)
+	b.mustPut("a", "1", nil)
+	b.Apply(b.block())
+	b.now = b.now.Add(24*time.Hour + keepFor)
+	b.client.setErr = errors.New("disk full")
+	b.flush(context.Background())
+	if !strings.Contains(problemCodes(b.Budgets), ProblemChildKeysNotSaved) {
+		t.Errorf("problems %q", problemCodes(b.Budgets))
+	}
+	b.client.setErr, b.client.sets = nil, nil
+	b.flush(context.Background())
+	if !slices.Contains(b.client.sets, storePrefix+childIndexKey) || problemCodes(b.Budgets) != "" {
 		t.Errorf("wrote %v, problems %q", b.client.sets, problemCodes(b.Budgets))
+	}
+}
+
+func TestAStoreSwappedBeforeTheFirstWriteGetsEveryChild(t *testing.T) {
+	b := newChildBench(t)
+	b.mustPut("a", "1", nil)
+	b.boot()
+	b.client = openStore(t)
+	b.flush(context.Background())
+	b.boot()
+	if ids, _ := b.list(""); !slices.Equal(ids, []string{"a"}) {
+		t.Errorf("%v", ids)
 	}
 }
 
