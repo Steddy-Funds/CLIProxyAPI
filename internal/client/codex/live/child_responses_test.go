@@ -107,6 +107,9 @@ func openRealtimeOfAChild(t *testing.T, path string, budget *childWithRoomFor, p
 		t.Fatal(errDial)
 	}
 	t.Cleanup(func() { _ = client.Close() })
+	if errDeadline := client.SetReadDeadline(time.Now().Add(20 * time.Second)); errDeadline != nil {
+		t.Fatal(errDeadline)
+	}
 	r.client = client
 	return r
 }
@@ -306,8 +309,14 @@ func TestASidebandThatNeverOpensLeavesNoCallBehind(t *testing.T) {
 		router := gin.New()
 		router.Use(asAChild)
 		router.GET("/v1/live/:call_id", r.handler.HandleSideband)
-		plainRequest := httptest.NewRequest(http.MethodGet, "/v1/live/call-1", nil)
-		router.ServeHTTP(httptest.NewRecorder(), plainRequest)
+		withoutItsVersion := httptest.NewRequest(http.MethodGet, "/v1/live/call-1", nil)
+		withoutItsVersion.Header.Set("Connection", "Upgrade")
+		withoutItsVersion.Header.Set("Upgrade", "websocket")
+		answer := httptest.NewRecorder()
+		router.ServeHTTP(answer, withoutItsVersion)
+		if answer.Code != http.StatusBadRequest {
+			t.Fatalf("the upgrade: %d %s", answer.Code, answer.Body)
+		}
 		budget.want(t, "the upgrade failed", 1, 0)
 	})
 	budget.want(t, "connected again", 2, 1)
