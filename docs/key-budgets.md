@@ -194,3 +194,8 @@ never by its email. The pots and the day's refusals are kept there too. All of i
 every 10 seconds and at shutdown, after the last usage records are in. A crash loses up to
 10 seconds. When the store is off or can't be read, counting goes on in memory, `problems`
 says so, and calls aren't affected. In Home mode the ledger is off, and no call is refused.
+
+## Switching a login on or off
+
+Use the dashboard, or `PATCH /v0/management/auth-files/status`. Don't edit a login's file by
+hand while the gateway runs: it can save its own copy over your edit.
