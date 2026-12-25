@@ -298,7 +298,7 @@ func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string
 	auth, executor, err := m.pickNextLegacy(ctx, provider, model, opts, tried)
 	if err != nil {
 		err = m.budgetDenialOr(ctx, err, []string{provider}, model, opts)
-		err = m.loginsOffOr(ctx, err, provider, model, opts)
+		err = m.loginsOffOr(ctx, err, stepsOf([]string{provider}, model), opts)
 		view.finish(err)
 		return nil, nil, err
 	}

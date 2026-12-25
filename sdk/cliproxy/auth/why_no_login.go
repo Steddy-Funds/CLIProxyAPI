@@ -86,7 +86,13 @@ func providerSaysUsedUp(auth *Auth, model string, now time.Time) bool {
 
 func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
 	unavailable, ok := errors.AsType[*Error](err)
-	if !ok || unavailable.Code != "auth_unavailable" || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+	if !ok || (unavailable.Code != "auth_unavailable" && unavailable.Code != "auth_not_found") || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+		return err
+	}
+	if off := m.everyLoginOff(ctx, steps, opts); off != nil {
+		return off
+	}
+	if unavailable.Code != "auth_unavailable" {
 		return err
 	}
 	now := time.Now()

@@ -13,7 +13,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -89,59 +88,51 @@ func (o *LoginsOff) websocketFrame(time.Time) []byte {
 	return mustMarshal(frame)
 }
 
-func (m *Manager) LoginsOffForUnroutable(model string) *LoginsOff {
+func (m *Manager) LoginsOffForUnroutable(model string) (off *LoginsOff, routeGoesOn bool) {
 	if m == nil || m.HomeEnabled() {
+		return nil, false
+	}
+	route, _ := m.modelRoute(thinking.ParseSuffix(strings.TrimSpace(model)).ModelName)
+	off = loginsOffOf(m.switchedOffProviders(strings.TrimSpace(model), route.Providers))
+	return off, off != nil && len(route.Fallbacks) > 0
+}
+
+func (m *Manager) switchedOffProviders(model string, allowed []string) []string {
+	off, another := m.loginsOff(model, func(auth *Auth) bool {
+		return len(allowed) == 0 || slices.ContainsFunc(allowed, func(provider string) bool {
+			return canonicalSchedulingProvider(provider) == canonicalSchedulingProvider(auth.Provider)
+		})
+	})
+	if another {
 		return nil
 	}
-	targets := m.routeTargets(model)
-	var off []string
-	for i, target := range targets {
-		servedBy := func(provider string) bool {
-			return len(target.Providers) == 0 || slices.ContainsFunc(target.Providers, func(allowed string) bool {
-				return canonicalSchedulingProvider(allowed) == canonicalSchedulingProvider(provider)
-			})
-		}
-		if slices.ContainsFunc(util.GetProviderName(thinking.ParseSuffix(target.Model).ModelName), servedBy) {
-			return nil
-		}
-		switchedOff, another := m.loginsOff(target.Model, func(auth *Auth) bool { return servedBy(auth.Provider) })
-		if another || (i == 0 && len(switchedOff) == 0) {
-			return nil
-		}
-		off = append(off, switchedOff...)
-	}
-	return loginsOffOf(off)
+	return off
 }
 
-func (m *Manager) routeTargets(model string) []config.ModelRouteTarget {
-	asked := config.ModelRouteTarget{Model: strings.TrimSpace(model)}
-	cfg := m.runtimeConfigSnapshot()
-	if cfg == nil || !cfg.ModelRouting.Enabled {
-		return []config.ModelRouteTarget{asked}
-	}
-	name := thinking.ParseSuffix(asked.Model).ModelName
-	for _, route := range cfg.ModelRouting.Routes {
-		if strings.EqualFold(route.Model, name) {
-			asked.Providers = route.Providers
-			return append([]config.ModelRouteTarget{asked}, route.Fallbacks...)
-		}
-	}
-	return []config.ModelRouteTarget{asked}
-}
-
-func (m *Manager) loginsOffOr(ctx context.Context, err error, provider, model string, opts cliproxyexecutor.Options) error {
+func (m *Manager) loginsOffOr(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
 	if _, refused := errors.AsType[*BudgetDenied](err); refused || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	eligibility.budget = nil
-	off, another := m.loginsOff(model, func(auth *Auth) bool {
-		return canonicalSchedulingProvider(auth.Provider) == canonicalSchedulingProvider(provider) && eligibility.allows(auth, model)
-	})
-	if refusal := loginsOffOf(off); refusal != nil && !another {
-		return refusal
+	if off := m.everyLoginOff(ctx, steps, opts); off != nil {
+		return off
 	}
 	return err
+}
+
+func (m *Manager) everyLoginOff(ctx context.Context, steps []modelRouteStep, opts cliproxyexecutor.Options) *LoginsOff {
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility.budget = nil
+	var providers []string
+	for _, step := range steps {
+		off, another := m.loginsOff(step.model, func(auth *Auth) bool {
+			return canonicalSchedulingProvider(auth.Provider) == step.provider && eligibility.allows(auth, step.model)
+		})
+		if another || len(off) == 0 {
+			return nil
+		}
+		providers = append(providers, off...)
+	}
+	return loginsOffOf(providers)
 }
 
 func loginsOffOf(providers []string) *LoginsOff {
