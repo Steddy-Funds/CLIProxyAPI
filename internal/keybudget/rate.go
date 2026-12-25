@@ -67,11 +67,17 @@ const (
 
 var startUSDPerWeekPercent = map[string]float64{"claude": 28}
 
+type RateSettings struct {
+	Margin func() float64
+	Prices func() string
+	Since  func(provider string) time.Time
+	Now    func() time.Time
+}
+
 type RateBook struct {
-	store   Store
-	enabled func(authID string) bool
-	margin  func() float64
-	prices  func() string
+	store    Store
+	enabled  func(authID string) bool
+	settings RateSettings
 
 	mu        sync.Mutex
 	providers map[string]*providerRates
@@ -85,9 +91,16 @@ type RateBook struct {
 var _ Rates = (*RateBook)(nil)
 
 type rateView struct {
-	rates   map[rateKey]float64
+	rates   map[rateKey]shownRate
 	checks  map[string]providerRates
 	outside map[string]int
+	seenAt  map[string]time.Time
+}
+
+type shownRate struct {
+	provider string
+	usd      float64
+	known    bool
 }
 
 type rateKey struct{ index, window string }
@@ -101,9 +114,10 @@ type providerRates struct {
 }
 
 type judged struct {
-	Moved     float64 `json:"moved"`
-	Predicted float64 `json:"predicted"`
-	Outside   bool    `json:"outside,omitzero"`
+	From      time.Time `json:"from,omitzero"`
+	Moved     float64   `json:"moved"`
+	Predicted float64   `json:"predicted"`
+	Outside   bool      `json:"outside,omitzero"`
 }
 
 func (j judged) marginNeeded() float64 {
@@ -122,12 +136,14 @@ type windowRate struct {
 }
 
 type lesson struct {
+	From   time.Time `json:"from,omitzero"`
 	At     time.Time `json:"at"`
 	Points float64   `json:"points"`
 	USD    float64   `json:"usd"`
 }
 
 type block struct {
+	From     time.Time `json:"from,omitzero"`
 	Since    time.Time `json:"since"`
 	FromUsed float64   `json:"from_used"`
 	FromUSD  float64   `json:"from_usd"`
@@ -140,9 +156,9 @@ type block struct {
 	ThinnestJumpUSDPerPoint *float64 `json:"thinnest_jump,omitempty"`
 }
 
-func NewRateBook(deps Deps, neighbours Neighbours, margin func() float64, prices func() string) *RateBook {
+func NewRateBook(deps Deps, neighbours Neighbours, settings RateSettings) *RateBook {
 	b := &RateBook{
-		store: neighbours.OrNone().Store, enabled: deps.Enabled, margin: margin, prices: prices,
+		store: neighbours.OrNone().Store, enabled: deps.Enabled, settings: settings,
 		providers: map[string]*providerRates{}, off: map[string]bool{}, switched: map[string]time.Time{},
 	}
 	for _, provider := range []string{"claude", "codex"} {
@@ -191,7 +207,7 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 	defer b.mu.Unlock()
 	exactly := now
 	now = now.UTC().Truncate(time.Second)
-	prices := b.prices()
+	prices := b.settings.Prices()
 	changed := map[string]bool{}
 	for _, login := range levels {
 		if len(login.Levels) == 0 {
@@ -206,6 +222,7 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 			log.Warnf("key budgets: %s teaches nothing until its learned rates can be read: %v", login.Provider, errLoad)
 			continue
 		}
+		p.startOver(b.inForceSince(login.Provider, now))
 		windows := p.Windows[login.Index]
 		if windows == nil {
 			windows = map[string]*windowRate{}
@@ -285,12 +302,13 @@ func (b *RateBook) Interrupt(now time.Time) {
 func (w *windowRate) interrupt(now time.Time) { w.Open, w.After = nil, now.UTC() }
 
 type closedBlock struct {
+	from         time.Time
 	moved, spent float64
 	outside      bool
 }
 
 func (c closedBlock) judgedBy(rate float64) judged {
-	return judged{Moved: c.moved, Predicted: c.spent / rate, Outside: c.outside}
+	return judged{From: c.from, Moved: c.moved, Predicted: c.spent / rate, Outside: c.outside}
 }
 
 func (w *windowRate) read(login LoginLevels, level Level, prices string, ledger Ledger, now time.Time) (closed *closedBlock, read bool) {
@@ -320,11 +338,11 @@ func (w *windowRate) read(login LoginLevels, level Level, prices string, ledger 
 	if moved < blockPoints {
 		return nil, true
 	}
-	closed = &closedBlock{moved: moved, spent: spent, outside: w.usedOutside(open, moved, spent)}
+	closed = &closedBlock{from: open.From, moved: moved, spent: spent, outside: w.usedOutside(open, moved, spent)}
 	if closed.outside {
 		w.Outside = append(w.Outside, now)
 	} else {
-		w.Learned = append(w.Learned, lesson{At: now, Points: moved, USD: spent})
+		w.Learned = append(w.Learned, lesson{From: open.From, At: now, Points: moved, USD: spent})
 	}
 	w.open(login, level, prices, ledger, now)
 	return closed, true
@@ -345,7 +363,7 @@ func (w *windowRate) open(login LoginLevels, level Level, prices string, ledger 
 	usd := booked(ledger, login.Index, since, now)
 	w.SeenAt = now
 	w.Open = &block{
-		Since: since, FromUsed: level.Used, FromUSD: usd,
+		From: login.ReadAt, Since: since, FromUsed: level.Used, FromUSD: usd,
 		ReadAt: login.ReadAt, Used: level.Used, USD: usd, ResetsAt: level.ResetsAt, Prices: prices,
 	}
 }
@@ -398,12 +416,44 @@ func perPoint(lessons []lesson) (usd float64, known bool) {
 	return usd / points, true
 }
 
+func (p *providerRates) startOver(since time.Time) {
+	p.Blocks = slices.DeleteFunc(p.Blocks, func(b judged) bool { return b.From.Before(since) })
+	if p.FailingSince.Before(since) {
+		p.FailingSince = time.Time{}
+	}
+	for _, windows := range p.Windows {
+		for _, w := range windows {
+			w.Learned = slices.DeleteFunc(w.Learned, func(l lesson) bool { return l.From.Before(since) })
+			w.Outside = slices.DeleteFunc(w.Outside, func(at time.Time) bool { return at.Before(since) })
+			if w.Open != nil && w.Open.From.Before(since) {
+				w.Open = nil
+			}
+		}
+	}
+}
+
+func (b *RateBook) inForceSince(provider string, now time.Time) time.Time {
+	if since := b.changesAt(provider); !since.After(now) {
+		return since
+	}
+	return time.Time{}
+}
+
+func (b *RateBook) changesAt(provider string) time.Time {
+	if b.settings.Since == nil {
+		return time.Time{}
+	}
+	return b.settings.Since(provider)
+}
+
 func (p *providerRates) settle(margin float64, now time.Time) (changed bool) {
-	passes := good(p.Blocks, margin) >= checkNeeded && len(p.Blocks) == checkBlocks
+	passed := good(p.Blocks, margin)
+	passes := passed >= checkNeeded && len(p.Blocks) == checkBlocks
+	fails := len(p.Blocks)-passed > checkBlocks-checkNeeded
 	switch {
 	case passes && (!p.Ready || !p.FailingSince.IsZero()):
 		p.Ready, p.FailingSince = true, time.Time{}
-	case !passes && p.Ready && p.FailingSince.IsZero():
+	case fails && p.Ready && p.FailingSince.IsZero():
 		p.FailingSince = now
 	default:
 		return false
@@ -462,7 +512,7 @@ func (b *RateBook) save(name string, p *providerRates) {
 }
 
 func (b *RateBook) publish() {
-	view := &rateView{rates: map[rateKey]float64{}, checks: map[string]providerRates{}, outside: map[string]int{}}
+	view := &rateView{rates: map[rateKey]shownRate{}, checks: map[string]providerRates{}, outside: map[string]int{}, seenAt: map[string]time.Time{}}
 	for name, p := range b.providers {
 		view.checks[name] = providerRates{Ready: p.Ready, FailingSince: p.FailingSince, Blocks: slices.Clone(p.Blocks)}
 		for index, windows := range p.Windows {
@@ -470,9 +520,11 @@ func (b *RateBook) publish() {
 				if window == Window7d {
 					view.outside[index] = len(w.Outside)
 				}
-				if usd, known := p.rate(name, index, window); known {
-					view.rates[rateKey{index, window}] = usd
+				if w.SeenAt.After(view.seenAt[name]) {
+					view.seenAt[name] = w.SeenAt
 				}
+				usd, known := p.rate(name, index, window)
+				view.rates[rateKey{index, window}] = shownRate{provider: name, usd: usd, known: known}
 			}
 		}
 	}
@@ -480,8 +532,8 @@ func (b *RateBook) publish() {
 }
 
 func (b *RateBook) marginNow() float64 {
-	if b.margin != nil {
-		if margin := b.margin(); margin >= 1 {
+	if b.settings.Margin != nil {
+		if margin := b.settings.Margin(); margin >= 1 {
 			return margin
 		}
 	}
@@ -489,14 +541,23 @@ func (b *RateBook) marginNow() float64 {
 }
 
 func (b *RateBook) PerPercent(index, window string) (usd float64, known bool) {
-	usd, known = b.view.Load().rates[rateKey{index, window}]
-	return usd, known
+	view := b.view.Load()
+	shown := view.rates[rateKey{index, window}]
+	if changedAfterTheLastReading := b.inForceSince(shown.provider, b.settings.Now()).After(view.seenAt[shown.provider]); changedAfterTheLastReading {
+		start := startUSDPerWeekPercent[shown.provider]
+		return start, start > 0 && window == Window7d
+	}
+	return shown.usd, shown.known
 }
 
 func (b *RateBook) OutsideUse(index string) int { return b.view.Load().outside[index] }
 
-func (b *RateBook) ChangeAhead(string, time.Time) (at time.Time, usdPerPercentAfter float64, ahead bool) {
-	return time.Time{}, 0, false
+func (b *RateBook) ChangeAhead(provider string, now time.Time) (at time.Time, usdPerPercentAfter float64, ahead bool) {
+	at, usdPerPercentAfter = b.changesAt(provider), startUSDPerWeekPercent[provider]
+	if !at.After(now) || usdPerPercentAfter <= 0 {
+		return time.Time{}, 0, false
+	}
+	return at, usdPerPercentAfter, true
 }
 
 func (b *RateBook) Check(provider string) CheckState {

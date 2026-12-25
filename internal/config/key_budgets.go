@@ -47,6 +47,7 @@ type KeyBudgetsConfig struct {
 	Nitro           KeyBudgetNitro        `yaml:"nitro"`
 	AgentLimits     KeyBudgetAgentLimits  `yaml:"agent-limits"`
 	Prices          map[string]ModelPrice `yaml:"prices"`
+	RatesSince      map[string]string     `yaml:"rates-since"`
 	Keys            []KeyBudgetKey        `yaml:"keys"`
 
 	Problem string    `yaml:"-"`
@@ -186,7 +187,30 @@ func (c *KeyBudgetsConfig) Validate() error {
 			}
 		}
 	}
+	for provider, text := range c.RatesSince {
+		if _, ok := rateChangeTime(text); !ok || strings.TrimSpace(provider) == "" {
+			return errors.New("key-budgets.rates-since must give a provider a time with its zone, such as 2027-01-04T00:00Z")
+		}
+	}
 	return c.validateKeys()
+}
+
+func (c *KeyBudgetsConfig) RatesCountFrom(provider string) time.Time {
+	at, _ := rateChangeTime(c.RatesSince[provider])
+	return at
+}
+
+func rateChangeTime(text string) (at time.Time, ok bool) {
+	if text == "" {
+		return time.Time{}, true
+	}
+	const withoutSeconds = "2006-01-02T15:04Z07:00"
+	for _, layout := range []string{time.RFC3339, withoutSeconds} {
+		if parsed, err := time.Parse(layout, text); err == nil {
+			return parsed.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func (c *KeyBudgetsConfig) validateKeys() error {

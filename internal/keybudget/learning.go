@@ -25,7 +25,7 @@ func StartLearning(b *Budgets) *Learning {
 	if b == nil {
 		return nil
 	}
-	rates := NewRateBook(b.deps, b.Neighbours(), b.holdMargin, b.pricedBy)
+	rates := NewRateBook(b.deps, b.Neighbours(), RateSettings{Margin: b.holdMargin, Prices: b.pricedBy, Since: b.ratesSince, Now: b.now})
 	b.Join(Neighbours{Rates: rates})
 	return &Learning{budgets: b, rates: rates}
 }
@@ -111,6 +111,13 @@ func (b *Budgets) holdMargin() float64 {
 		return current.block.HoldMargin
 	}
 	return defaultMargin
+}
+
+func (b *Budgets) ratesSince(provider string) time.Time {
+	if current := b.state.Load(); current != nil {
+		return current.block.RatesCountFrom(provider)
+	}
+	return time.Time{}
 }
 
 func (b *Budgets) pricedBy() string {

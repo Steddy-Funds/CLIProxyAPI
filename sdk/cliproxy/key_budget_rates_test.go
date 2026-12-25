@@ -218,6 +218,36 @@ func TestTheRatesSurviveARestartOfTheService(t *testing.T) {
 	})
 }
 
+func TestATimeForTheRatesAppliesWithoutARestartAndSwitchesNothingOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := startMeteredGateway(t, t.TempDir(), &meteredUpstream{resetsAt: time.Now().Add(6 * 24 * time.Hour)})
+		g.untilRead()
+		g.points(100, 57)
+		g.want("after ten blocks", 10, 57)
+		if claude := g.claude(); !claude.Get("enforcing").Bool() || claude.Get("rates_since").Raw != "null" {
+			t.Fatalf("before the setting: %s", claude.Raw)
+		}
+
+		changed := *g.cfg
+		block := *g.cfg.KeyBudgets
+		at := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+		block.RatesSince = map[string]string{"claude": at.Format(time.RFC3339)}
+		changed.KeyBudgets = &block
+		g.applyKeyBudgetsConfig(&changed)
+		g.want("announced", 10, 57)
+		if claude := g.claude(); claude.Get("rates_since").String() != at.Format(time.RFC3339) {
+			t.Fatalf("the status doesn't say it: %s", claude.Raw)
+		}
+
+		time.Sleep(2*time.Hour + time.Second)
+		g.untilRead()
+		g.want("from its time on", 0, 28)
+		if claude := g.claude(); !claude.Get("enforcing").Bool() || claude.Get("error_check.failing_since").Raw != "null" {
+			t.Fatalf("the provider no longer enforces, or its check fails: %s", claude.Raw)
+		}
+	})
+}
+
 func TestBudgetsSwitchedOffAndOnBetweenTwoPollsCutTheOpenBlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := startMeteredGateway(t, t.TempDir(), &meteredUpstream{resetsAt: time.Now().Add(6 * 24 * time.Hour)})
