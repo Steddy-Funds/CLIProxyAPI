@@ -33,6 +33,7 @@ type fakeProviders struct {
 	noFreeReset           atomic.Bool
 	codexTellsZeroResets  atomic.Bool
 	claudeSays, codexSays atomic.Int32
+	accountOnHold         atomic.Bool
 	resets                fakeResets
 	instead               http.HandlerFunc
 	mainAsked             atomic.Value
@@ -119,8 +120,12 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/v1/oauth/token", "/oauth/token":
+		reason := "Refresh token not found or invalid"
+		if f.accountOnHold.Load() {
+			reason = "account_on_hold"
+		}
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}`)
+		_, _ = fmt.Fprintf(w, `{"error":"invalid_grant","error_description":%q}`, reason)
 	case "/api/oauth/usage":
 		f.usageReads.Add(1)
 		freeResets := 1

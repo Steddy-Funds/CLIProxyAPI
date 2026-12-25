@@ -75,7 +75,7 @@ func whyLoginIsBlocked(ctx context.Context, auth *Auth, model string, now time.T
 	if auth.AuthKind() == AuthKindAPIKey || !isLoginProvider(canonicalSchedulingProvider(auth.Provider)) {
 		return loginBlock{}
 	}
-	if hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn && !auth.HasValidAccessToken(now) {
+	if whyGivenUp(auth, now) == signInNeeded {
 		return loginBlock{why: signInRefused}
 	}
 	const evenWithAnExpiredToken = true
@@ -148,7 +148,7 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 		for _, auth := range m.auths {
 			if isAuthDisabled(auth) || canonicalSchedulingProvider(executorKeyFromAuth(auth)) != step.provider ||
 				(excludeZeroWeight && authWeight(auth) <= 0) ||
-				!eligibility.allows(auth, step.model) || !m.isAboutToListModel(cfg, models, auth, step.model) && !m.authSupportsRouteModel(models, auth, step.model) {
+				!eligibility.allows(auth, step.model) || !m.listsOrIsAboutToListModel(cfg, models, auth, step.model) {
 				continue
 			}
 			block := whyLoginIsBlocked(ctx, auth, m.selectionModelForAuth(auth, step.model), now, opts)
