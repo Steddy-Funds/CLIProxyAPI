@@ -352,7 +352,7 @@ func (g *Gate) Admit(key, askedModel string, providers []string, now time.Time) 
 		if who.mode == config.KeyBudgetModeSpare {
 			return g.deny(who, askedModel, []*auth.BudgetDenied{refusalOf(who, names[0], auth.BudgetReasonSpare, now.Add(time.Hour), now)}, now)
 		}
-		return auth.View{}, nil
+		return auth.View{}.ReportingFailures(report), nil
 	}
 
 	g.bookBeyond(now)
@@ -598,6 +598,14 @@ func (g *Gate) report(who standing, askedModel string, names []string, err error
 	if no, ok := errors.AsType[*auth.BudgetDenied](err); ok {
 		g.refuse(who, askedModel, no, now)
 		return
+	}
+	if noLogin, ok := errors.AsType[interface {
+		error
+		UsedUp() (provider string, opens time.Time, usedUp bool)
+	}](err); ok {
+		if provider, opens, usedUp := noLogin.UsedUp(); usedUp {
+			g.lastRefused.add(who.name, askedModel, refusalOf(who, provider, auth.BudgetReasonEmpty, opens, now), now)
+		}
 	}
 	status, ok := errors.AsType[interface {
 		error

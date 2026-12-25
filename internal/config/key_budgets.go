@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"reflect"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type KeyBudgetsConfig struct {
 	Enforce         string                `yaml:"enforce"`
 	Timezone        string                `yaml:"timezone"`
 	NamesFile       string                `yaml:"names-file"`
+	DashboardURL    string                `yaml:"dashboard-url"`
 	HoldMargin      float64               `yaml:"hold-margin"`
 	CushionPercent  float64               `yaml:"cushion-percent"`
 	CacheReadWeight float64               `yaml:"cache-read-weight"`
@@ -160,6 +162,9 @@ func (c *KeyBudgetsConfig) Validate() error {
 	if strings.TrimSpace(c.NamesFile) == "" {
 		return errors.New("key-budgets.names-file is empty")
 	}
+	if c.DashboardURL != "" && !isPlainHTTPSAddress(c.DashboardURL) {
+		return errors.New("key-budgets.dashboard-url must be an https address without a user, a password or a query")
+	}
 	for _, number := range []struct {
 		name     string
 		value    float64
@@ -258,6 +263,11 @@ func (c *KeyBudgetsConfig) validateKeys() error {
 		}
 	}
 	return nil
+}
+
+func isPlainHTTPSAddress(address string) bool {
+	parsed, err := url.Parse(address)
+	return err == nil && parsed.Scheme == "https" && parsed.Hostname() != "" && parsed.User == nil && parsed.RawQuery == "" && !parsed.ForceQuery
 }
 
 func validUSD(value float64) bool {

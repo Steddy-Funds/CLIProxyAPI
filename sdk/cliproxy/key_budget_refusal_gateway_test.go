@@ -205,7 +205,7 @@ func TestEveryPathGetsItsOwnRefusal(t *testing.T) {
 				t.Errorf("the key's own view: %s", own.Raw)
 			}
 			g.mustCall("/v1/messages", "client-product", claudeCall, nil)
-			if other := g.status("client-product").Get("keys"); other.Get("#").Int() != 1 || other.Get("0.last_refused").Raw != "null" {
+			if other := g.status("client-product").Get("keys"); other.Get("#").Int() != 1 || other.Get("0.last_refused").Raw != "[]" {
 				t.Errorf("another key's view: %s", other.Raw)
 			}
 			for _, secret := range []string{"client-agent", "upstream-good"} {

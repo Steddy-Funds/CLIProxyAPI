@@ -51,6 +51,7 @@ func (b *Budgets) Report(caller string) any {
 
 	names := []string{caller}
 	if manager {
+		status.DashboardURL = nullIfNotSet(current.block.DashboardURL)
 		names = b.allKeys(current, lastWeek)
 	}
 	for _, name := range names {
@@ -148,6 +149,10 @@ func (b *Budgets) providerReports(current *state, readings []LoginLevels, used m
 		}
 	}
 	for _, reading := range readings {
+		if !manager {
+			logins[reading.Provider] = nil
+			continue
+		}
 		logins[reading.Provider] = append(logins[reading.Provider], b.loginReport(reading, rates))
 	}
 	names := make([]string, 0, len(logins))
@@ -188,7 +193,25 @@ func (b *Budgets) loginReport(reading LoginLevels, rates Rates) LoginStatus {
 		outside := rates.OutsideUse(reading.Index)
 		report.USDPerPercent, report.OutsideUse = &usd, &outside
 	}
+	if b.deps.SignInNeededSince != nil {
+		if since, needed := b.deps.SignInNeededSince(reading.AuthID); needed {
+			report.SignInNeededSince = At(since)
+		}
+	}
+	if b.deps.HeldByProvider != nil {
+		if reason, since, held := b.deps.HeldByProvider(reading.AuthID); held {
+			report.ProviderHold = &ProviderHold{Reason: reason, Since: At(since)}
+		}
+	}
 	return report
+}
+
+func nullIfNotSet(text string) **string {
+	shown := &text
+	if text == "" {
+		shown = nil
+	}
+	return &shown
 }
 
 func errorCheck(rates Rates, provider string) *ErrorCheck {
