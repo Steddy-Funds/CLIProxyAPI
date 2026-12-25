@@ -282,6 +282,11 @@ func (r *realClis) readBlock(t *testing.T, enforce string, prices map[string]any
 		t.Fatal(err)
 	}
 	block["enforce"], block["names-file"] = enforce, r.files.names
+	for _, key := range block["keys"].([]any) {
+		if named := key.(map[string]any); named["mode"] == "free" {
+			named["may-have-children"] = true
+		}
+	}
 	if prices != nil {
 		block["prices"] = prices
 	}
@@ -548,17 +553,22 @@ var (
 
 func (r *realClis) run(t *testing.T, cli, key, what string) (said string, requests []string, served bool) {
 	t.Helper()
+	return r.runWith(t, cli, "client-"+key, what)
+}
+
+func (r *realClis) runWith(t *testing.T, cli, key, what string) (said string, requests []string, served bool) {
+	t.Helper()
 	atOnce <- struct{}{}
 	defer func() { <-atOnce }()
 	f, home := r.front(t), t.TempDir()
 	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "LANG=C.UTF-8", "TERM=dumb"}
 	args := []string{"claude", "-p", prompts[what], "--model", "claude-opus-5-5", "--allowedTools", "Bash,Agent,Task"}
 	if cli == "claude" {
-		env = append(env, "CLAUDE_CONFIG_DIR="+home, "ANTHROPIC_BASE_URL="+f.url, "ANTHROPIC_AUTH_TOKEN=client-"+key, "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1", "DISABLE_ERROR_REPORTING=1")
+		env = append(env, "CLAUDE_CONFIG_DIR="+home, "ANTHROPIC_BASE_URL="+f.url, "ANTHROPIC_AUTH_TOKEN="+key, "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1", "DISABLE_ERROR_REPORTING=1")
 	} else {
 		env = append(env, "CODEX_HOME="+home)
 		mustWrite(t, filepath.Join(home, "config.toml"), fmt.Sprintf("model = \"gpt-6.2-sol\"\nmodel_provider = \"gw\"\n[model_providers.gw]\nname = \"gw\"\nbase_url = \"%s/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nsupports_websockets = %t\n[analytics]\nenabled = false\n", f.url, cli == "codex-ws"))
-		mustWrite(t, filepath.Join(home, "auth.json"), `{"OPENAI_API_KEY":"client-`+key+`"}`)
+		mustWrite(t, filepath.Join(home, "auth.json"), `{"OPENAI_API_KEY":"`+key+`"}`)
 		args = []string{"codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", prompts[what]}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -689,5 +699,38 @@ func TestRealClaudeCodeWhoseHelperIsOnAnotherKey(t *testing.T) {
 			t.Logf("booked: %s +%.0f, %s +%.0f", main.Name, r.usd(main.Name)-mainBefore, main.SubagentsAs, r.usd(main.SubagentsAs)-helperBefore)
 			t.Logf("the client says:\n%s", said)
 		})
+	}
+}
+
+func TestRealClisStopAtASpentChildKey(t *testing.T) {
+	t.Parallel()
+	for _, codexWebsockets := range []bool{false, true} {
+		r := startForRealClis(t, "off", "", aCallCosts24Dollars, aLoginServes, codexWebsockets)
+		parent := r.firstOf("free").Name
+		for _, cli := range clis {
+			t.Run(fmt.Sprintf("provider websockets %t/%s", codexWebsockets, cli), func(t *testing.T) {
+				t.Parallel()
+				id := cli + "-1"
+				key := r.putChild(parent, id, "24")
+				if said, _, served := r.runWith(t, cli, key, "hello"); !served {
+					t.Fatalf("a child with room isn't served:\n%s", said)
+				}
+				before := r.childOf(parent, id)
+				said, requests, served := r.runWith(t, cli, key, "hello")
+				t.Logf("the client says:\n%s", said)
+				asked := slices.DeleteFunc(slices.Clone(requests), func(request string) bool {
+					return !strings.HasPrefix(request, "POST ") && request != "WS > response.create"
+				})
+				if refused := r.childOf(parent, id).Get("refused").Int() - before.Get("refused").Int(); served || len(asked) != 1 || refused != 1 {
+					t.Errorf("served %t, %d refusals, requests: %s", served, refused, strings.Join(requests, " | "))
+				}
+				if !strings.Contains(said, "Thread budget: this thread has used $") || !strings.Contains(said, " of its $24.00") {
+					t.Error("the client doesn't show why")
+				}
+				if noticed := r.budgets().Get(`keys.#(key=="` + parent + `").last_refused`).Raw; noticed != "[]" {
+					t.Errorf("the parent's last_refused: %s", noticed)
+				}
+			})
+		}
 	}
 }
