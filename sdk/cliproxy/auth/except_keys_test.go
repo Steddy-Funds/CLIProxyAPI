@@ -112,12 +112,15 @@ func TestATurnOfAnExceptKeyLeavesTheFallbackItsConnectionRunsOn(t *testing.T) {
 	for name, first := range map[string]struct {
 		fallbacks []internalconfig.ModelRouteTarget
 		fails     error
+		pinned    string
 		served    string
 		refused   error
 	}{
-		"another model":       {toCodex, modelRouteQuotaError(), "two", errBoundToAFallback},
-		"another provider":    {toAnotherProvider, modelRouteQuotaError(), "elsewhere", errBoundToAFallback},
-		"the route's own one": {toCodex, nil, "one", nil},
+		"another model":                {toCodex, modelRouteQuotaError(), "", "two", errBoundToAFallback},
+		"another provider":             {toAnotherProvider, modelRouteQuotaError(), "", "elsewhere", errBoundToAFallback},
+		"another provider, kept on it": {toAnotherProvider, nil, "elsewhere", "elsewhere", errBoundToAFallback},
+		"the route's own one":          {toCodex, nil, "", "one", nil},
+		"the route's own, kept on it":  {toCodex, nil, "one", "one", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newModelRouteTest(t, budgetModel)
@@ -132,7 +135,7 @@ func TestATurnOfAnExceptKeyLeavesTheFallbackItsConnectionRunsOn(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ctx, turn := WithBudgetTurn(WithBudgetKey(ctx, "app"))
-			result, err := r.manager.ExecuteStream(ctx, []string{"claude", "antigravity"}, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
+			result, err := r.manager.ExecuteStream(ctx, []string{"claude", "antigravity"}, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: first.pinned}})
 			if err != nil {
 				t.Fatal(err)
 			}

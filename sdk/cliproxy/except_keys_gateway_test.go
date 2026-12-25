@@ -1,6 +1,7 @@
 package cliproxy
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +12,9 @@ import (
 )
 
 const (
-	notForLongOrSwarm = "except-keys: [long, swarm], "
-	spawnedTurn       = `{"type":"response.create","model":"gpt-6.2-sol","client_metadata":{"x-codex-turn-metadata":"{\"subagent_kind\":\"thread_spawn\"}"},"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
+	notForLongOrSwarm  = "except-keys: [long, swarm], "
+	codexIsTheFallback = "model-routing: {enabled: true, routes: [{model: gpt-6.2-sol, providers: [claude], " + notForLongOrSwarm + "fallbacks: [{model: gpt-6.2-sol, providers: [codex]}]}]}\n" + noRoutes
+	spawnedTurn        = `{"type":"response.create","model":"gpt-6.2-sol","client_metadata":{"x-codex-turn-metadata":"{\"subagent_kind\":\"thread_spawn\"}"},"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
 )
 
 func routesExceptForSome() string {
@@ -106,6 +108,20 @@ func codexOverWebsocket(t *testing.T) (url string, turns *atomic.Int64) {
 	return server.URL, turns
 }
 
+func askingForAuto(turn string) string {
+	return strings.Replace(turn, "gpt-6.2-sol", "auto", 1)
+}
+
+func closesInsteadOf(t *testing.T, conn *websocket.Conn, request string) {
+	t.Helper()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	if _, frame, err := conn.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseAbnormalClosure) {
+		t.Errorf("%v %s", err, frame)
+	}
+}
+
 func TestATurnOfAnExceptKeyLeavesTheLoginOfAFallback(t *testing.T) {
 	t.Parallel()
 	upstream, _ := fakeUpstream(t)
@@ -113,7 +129,7 @@ func TestATurnOfAnExceptKeyLeavesTheLoginOfAFallback(t *testing.T) {
 	files := gatewayIn(t, upstream, "")
 	files.write(t, upstream, files.block())
 	files.edit(t, strings.Replace(codexKeysPart, "UPSTREAM", upstream, 1), strings.NewReplacer("UPSTREAM", overWebsocket, "upstream-codex", "upstream-codex, websockets: true").Replace(codexKeysPart))
-	files.edit(t, noRoutes, "model-routing: {enabled: true, routes: [{model: gpt-6.2-sol, providers: [claude], "+notForLongOrSwarm+"fallbacks: [{model: gpt-6.2-sol, providers: [codex]}]}]}\n"+noRoutes)
+	files.edit(t, noRoutes, codexIsTheFallback)
 	g := files.startServing(t, "house-model", "gpt-6.2-sol")
 	for _, path := range []string{"/v1/responses", "/backend-api/codex/responses"} {
 		conn := g.websocket(path, "client-agent")
@@ -123,17 +139,63 @@ func TestATurnOfAnExceptKeyLeavesTheLoginOfAFallback(t *testing.T) {
 				t.Fatalf("%s: %s", path, last.Raw)
 			}
 		}
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(spawnedTurn)); err != nil {
-			t.Fatal(err)
-		}
-		if _, frame, err := conn.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseAbnormalClosure) {
-			t.Errorf("%s: %v %s", path, err, frame)
-		}
+		closesInsteadOf(t, conn, spawnedTurn)
 		if status, body := g.call(http.MethodPost, path, "client-long", spawnedTurn, nil); status != http.StatusServiceUnavailable {
 			t.Errorf("%s: %d %s", path, status, body)
 		}
 		if served := turns.Load() - before; served != 2 {
 			t.Errorf("%s: %d turns over the upstream's websocket", path, served)
 		}
+	}
+}
+
+func TestAnExceptKeyAskingForAutoLeavesTheLoginOfAFallback(t *testing.T) {
+	t.Parallel()
+	upstream, _ := fakeUpstream(t)
+	overWebsocket, turns := codexOverWebsocket(t)
+	files := gatewayIn(t, upstream, "")
+	files.write(t, upstream, files.block())
+	onlyListedModel := "models: [{name: gpt-6.2-sol, alias: gpt-6.2-sol}]\n      keys: [{api-key: upstream-codex, websockets: true}]"
+	files.edit(t, strings.Replace(codexKeysPart, "UPSTREAM", upstream, 1), strings.NewReplacer("UPSTREAM", overWebsocket, "keys: [{api-key: upstream-codex}]", onlyListedModel).Replace(codexKeysPart))
+	files.edit(t, "      models: [{name: house-model, alias: house-model}]\n      keys: [{api-key: upstream-house}]\n", "      disabled: true\n      keys: [{api-key: upstream-house}]\n")
+	files.edit(t, noRoutes, codexIsTheFallback)
+	g := files.startServing(t, "gpt-6.2-sol")
+	if last := turn(t, g.websocket("/v1/responses", "client-agent"), askingForAuto(websocketTurn)); last.Get("type").String() != "response.completed" || turns.Load() != 1 {
+		t.Fatalf("auto isn't the routed model here: %d turns, %s", turns.Load(), last.Raw)
+	}
+	conn := g.websocket("/v1/responses", "client-agent")
+	if last := turn(t, conn, websocketTurn); last.Get("type").String() != "response.completed" {
+		t.Fatal(last.Raw)
+	}
+	closesInsteadOf(t, conn, askingForAuto(spawnedTurn))
+	if served := turns.Load(); served != 2 {
+		t.Errorf("%d turns over the upstream's websocket", served)
+	}
+}
+
+func TestAnExceptKeyLeavesTheFallbackLoginThatCompacted(t *testing.T) {
+	t.Parallel()
+	upstream, _ := fakeUpstream(t)
+	calls := &atomic.Int64{}
+	compacting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.ReplaceAll(codexStream, `"output":[{`, `"output":[{"id":"cmp_1","type":"compaction","encrypted_content":"made-up"},{`))
+	}))
+	t.Cleanup(compacting.Close)
+	files := gatewayIn(t, upstream, "")
+	files.write(t, upstream, files.block())
+	files.edit(t, strings.Replace(codexKeysPart, "UPSTREAM", upstream, 1), strings.Replace(codexKeysPart, "UPSTREAM", compacting.URL, 1))
+	files.edit(t, noRoutes, codexIsTheFallback)
+	g := files.startServing(t, "house-model", "gpt-6.2-sol")
+	conn := g.websocket("/v1/responses", "client-agent")
+	for range 2 {
+		if last := turn(t, conn, websocketTurn); last.Get("type").String() != "response.completed" {
+			t.Fatal(last.Raw)
+		}
+	}
+	closesInsteadOf(t, conn, spawnedTurn)
+	if served := calls.Load(); served != 2 {
+		t.Errorf("%d calls to the fallback", served)
 	}
 }

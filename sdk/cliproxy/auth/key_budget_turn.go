@@ -21,8 +21,7 @@ type BudgetTurn struct {
 	view    View
 	closed  bool
 
-	asked  string
-	served modelRouteStep
+	askedModel, servedModel string
 }
 
 type budgetTurnContextKey struct{}
@@ -39,19 +38,20 @@ func (t *BudgetTurn) RunsOn(loginID string) {
 	t.loginID = loginID
 }
 
-func noteStepOfTurn(ctx context.Context, asked string, served modelRouteStep) {
+func noteModelsOfTurn(ctx context.Context, asked, served string) {
 	if turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn); ok {
 		turn.mu.Lock()
 		defer turn.mu.Unlock()
-		turn.asked, turn.served = asked, served
+		turn.askedModel, turn.servedModel = asked, served
 	}
 }
 
 func (m *Manager) runsOnAFallbackNotForItsKey(ctx context.Context, turn *BudgetTurn) bool {
 	turn.mu.Lock()
-	asked, served := turn.asked, turn.served
+	asked, served := turn.askedModel, turn.servedModel
 	turn.mu.Unlock()
-	return m.isFallbackNotForItsKey(ctx, asked, served)
+	_, provider := m.loginOf(turn)
+	return provider != "" && m.isFallbackNotForItsKey(ctx, asked, modelRouteStep{served, provider})
 }
 
 func (m *Manager) LoginIsAFallbackNotForItsKey(ctx context.Context, model, loginID string) bool {

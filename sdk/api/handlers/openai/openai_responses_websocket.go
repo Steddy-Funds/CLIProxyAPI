@@ -981,7 +981,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				}
 			}
 		}
-		if h.AuthManager.LoginIsAFallbackNotForItsKey(executionParent, requestModelName, pinnedAuthID) {
+		if h.AuthManager.LoginIsAFallbackNotForItsKey(executionParent, h.responsesWebsocketResolvedModelName(requestModelName), pinnedAuthID) {
 			pinnedAuthID = ""
 		}
 		useUpstreamWebsocketPassthrough := h.responsesWebsocketUsesUpstreamWebsocketPassthrough(requestModelName)
@@ -1048,7 +1048,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 								observedCompactionSupported = true
 								observedCompactionReplayAuthID = observedCompaction.authID
 							}
-						} else if compactionAuth, homeRuntime, ok := sessionAuthByIDWithSource(observedCompaction.authID); ok && compactionAuth != nil {
+						} else if compactionAuth, homeRuntime, ok := sessionAuthByIDWithSource(observedCompaction.authID); ok && compactionAuth != nil && !h.AuthManager.LoginIsAFallbackNotForItsKey(executionParent, h.responsesWebsocketResolvedModelName(requestModelName), observedCompaction.authID) {
 							if homeRuntime {
 								if compactionAuth.Status == coreauth.StatusActive {
 									observedCompactionSupported = true
