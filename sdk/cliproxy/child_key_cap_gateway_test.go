@@ -1,7 +1,6 @@
 package cliproxy
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,7 +16,6 @@ import (
 )
 
 const (
-	noCap             = "null"
 	mayHaveChildren   = ", may-have-children: true"
 	aCallCostsADollar = `  prices:
     claude-opus-5-5: {input: 1000, output: 0, cache-read: 0}
@@ -26,28 +24,10 @@ const (
 `
 )
 
-func childKey(id string) string {
-	return fmt.Sprintf("sk-t3c-%.32x", sha256.Sum256([]byte("made up "+id)))
-}
-
-func (g *gateway) tryToPutChild(parent, id, capUSD string, ended bool, expires time.Time) (int, string) {
+func (g *gateway) keyOfChild(id, capUSD string) string {
 	g.t.Helper()
-	body := fmt.Sprintf(`{"key_sha256":"%x","label":"a made-up thread","cap_usd":%s,"expires_at":%q,"ended":%t}`,
-		sha256.Sum256([]byte(childKey(id))), capUSD, expires.UTC().Format(time.RFC3339), ended)
-	return g.call(http.MethodPut, "/v1/budgets/keys/"+id, "client-"+parent, body, nil)
-}
-
-func (g *gateway) putChild(parent, id, capUSD string) (key string) {
-	g.t.Helper()
-	if status, body := g.tryToPutChild(parent, id, capUSD, false, time.Now().Add(time.Hour)); status != http.StatusOK {
-		g.t.Fatalf("the child key %s: %d %s", id, status, body)
-	}
-	return childKey(id)
-}
-
-func (g *gateway) childOf(parent, id string) ojson.Result {
-	_, body := g.call(http.MethodGet, "/v1/budgets/keys", "client-"+parent, "", nil)
-	return ojson.Parse(body).Get(`keys.#(id=="` + id + `")`)
+	g.putChild(id, childTerms{cap: capUSD})
+	return childKeyOf(id)
 }
 
 func (g *gateway) allEvents() string {
@@ -78,8 +58,7 @@ func dollarGateway(t *testing.T, edits ...string) (g *gateway, files gatewayFile
 	t.Helper()
 	upstream, tried := fakeUpstream(t)
 	files = gatewayIn(t, upstream, "")
-	block := strings.Replace(files.block(), "{name: agent, mode: free, ", "{name: agent, mode: free"+mayHaveChildren+", ", 1)
-	files.write(t, upstream, block+aCallCostsADollar)
+	files.write(t, upstream, files.blockWithChildren()+aCallCostsADollar)
 	for i := 0; i < len(edits); i += 2 {
 		files.edit(t, edits[i], strings.ReplaceAll(edits[i+1], "UPSTREAM", upstream))
 	}
@@ -88,8 +67,8 @@ func dollarGateway(t *testing.T, edits ...string) (g *gateway, files gatewayFile
 
 func TestASpentChildIsRefusedOnEveryPathAndItsParentNeverNotices(t *testing.T) {
 	t.Parallel()
-	g, _, _, attempts := dollarGateway(t, "  openai-compatibility:\n", "  meta: [{name: muse-made-up, base-url: UPSTREAM, keys: [{api-key: upstream-muse}]}]\n  openai-compatibility:\n")
-	key := g.putChild("agent", "child-1", "1")
+	g, _, _, attempts := dollarGateway(t, "  openai-compatibility:\n", "  meta: [{name: muse-made-up, base-url: UPSTREAM, keys: [{api-key: upstream-muse}]}]\n  xai: [{name: xai-made-up, base-url: UPSTREAM, keys: [{api-key: upstream-xai}]}]\n  openai-compatibility:\n")
+	key := g.keyOfChild("child-1", "1")
 	g.mustCall("/v1/messages", key, claudeCall, nil)
 	g.childIsSpent(key)
 	before, tried, events := g.used("agent"), attempts(), g.allEvents()
@@ -121,6 +100,25 @@ func TestASpentChildIsRefusedOnEveryPathAndItsParentNeverNotices(t *testing.T) {
 		t.Errorf("a subagent's call: %d %s", status, body)
 	}
 	refusedCalls++
+	for _, call := range []struct{ method, path, body string }{
+		{http.MethodPost, "/v1/images/generations", `{"model":"gpt-image-1.5","prompt":"hi"}`},
+		{http.MethodPost, "/v1/images/edits", `{"prompt":"hi","images":[{"image_url":"data:image/png;base64,AA=="}]}`},
+		{http.MethodPost, "/openai/v1/videos", `{"model":"sora-2","prompt":"hi"}`},
+		{http.MethodPost, "/v1/videos/generations", `{"model":"xai/grok-imagine-video","prompt":"hi"}`},
+		{http.MethodPost, "/v1/audio/speech", `{"model":"tts-1","input":"hi"}`},
+		{http.MethodPost, "/v1/tts", `{"input":"hi"}`},
+		{http.MethodPost, "/v1/realtime/calls", `{"sdp":"v=0","session":{"type":"realtime","model":"gpt-realtime"}}`},
+		{http.MethodGet, "/v1/videos/made-up", ""},
+	} {
+		if status, body := g.call(call.method, call.path, key, call.body, nil); status != http.StatusTooManyRequests || !strings.Contains(body, "child_key_spent") {
+			t.Errorf("%s: %d %s", call.path, status, body)
+		}
+		refusedCalls++
+	}
+	if _, response, err := websocket.DefaultDialer.Dial("ws://"+g.address+"/v1/realtime?model=gpt-realtime", http.Header{"Authorization": {"Bearer " + key}}); err == nil || response == nil || response.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("a realtime connection: %v %+v", err, response)
+	}
+	refusedCalls++
 
 	if now := attempts(); now != tried {
 		t.Errorf("%d refused calls went upstream", now-tried)
@@ -134,7 +132,7 @@ func TestASpentChildIsRefusedOnEveryPathAndItsParentNeverNotices(t *testing.T) {
 	if now := g.allEvents(); now != events {
 		t.Errorf("events:\n%s\n%s", events, now)
 	}
-	if child := g.childOf("agent", "child-1"); child.Get("refused").Int() != refusedCalls || child.Get("used_usd").Float() != 1 {
+	if child := g.child("child-1"); child.Get("refused").Int() != refusedCalls || child.Get("used_usd").Float() != 1 {
 		t.Errorf("want %d refusals: %s", refusedCalls, child.Raw)
 	}
 	if own, parents := g.status(key).Get("keys.#.key").Raw, g.status("client-agent").Get("keys.#.key").Raw; own != parents || own == "" {
@@ -149,21 +147,21 @@ func TestASpentChildIsRefusedOnEveryPathAndItsParentNeverNotices(t *testing.T) {
 func TestAChildsCapIsMovedAtAnyTime(t *testing.T) {
 	t.Parallel()
 	g, _, _, attempts := dollarGateway(t)
-	key := g.putChild("agent", "child-1", "0")
+	key := g.keyOfChild("child-1", "0")
 	g.childIsSpent(key)
-	g.putChild("agent", "child-1", "0.5")
+	g.putChild("child-1", childTerms{cap: "0.5"})
 	g.mustCall("/v1/messages", key, claudeCall, nil)
 	g.childIsSpent(key)
-	g.putChild("agent", "child-1", "1.5")
+	g.putChild("child-1", childTerms{cap: "1.5"})
 	g.mustCall("/v1/responses", key, codexCall, nil)
 	g.childIsSpent(key)
-	g.putChild("agent", "child-1", noCap)
+	g.putChild("child-1", childTerms{})
 	g.mustCall("/v1/chat/completions", key, houseCall, nil)
-	g.putChild("agent", "child-1", "1")
+	g.putChild("child-1", childTerms{cap: "1"})
 	g.childIsSpent(key)
 	eventually(t, "both are charged", func() bool {
-		return g.childOf("agent", "child-1").Get("used_usd").Float() == 3 && g.used("agent").Get("today.usd").Float() == 3
-	}, func() string { return g.childOf("agent", "child-1").Raw + g.used("agent").Raw })
+		return g.child("child-1").Get("used_usd").Float() == 3 && g.used("agent").Get("today.usd").Float() == 3
+	}, func() string { return g.child("child-1").Raw + g.used("agent").Raw })
 	if tried := attempts(); tried != 4 {
 		t.Errorf("%d attempts upstream, want the three calls and the first one's try on the limited key", tried)
 	}
@@ -174,7 +172,7 @@ func TestTheCallRightAfterTheOnePastTheCapIsRefused(t *testing.T) {
 	g, _, _, _ := dollarGateway(t)
 	for child := range 25 {
 		id := fmt.Sprint("child-", child)
-		key := g.putChild("agent", id, "0.5")
+		key := g.keyOfChild(id, "0.5")
 		call := []pathCall{messagesCalls[0], messagesCalls[1], codexCalls[0], codexCalls[1]}[child%4]
 		g.mustCall(call.path, key, call.body, nil)
 		if status, body := g.call(http.MethodPost, "/v1/messages", key, claudeCall, nil); status != http.StatusTooManyRequests {
@@ -192,7 +190,7 @@ func TestOfTenCallsAtOnceOnlyAsManyRunAsTheCapHasRoomFor(t *testing.T) {
 	eventually(t, "what a call costs is known", func() bool { return g.used("agent").Get("today.usd").Float() == 3 })
 	for _, room := range []int{1, 3} {
 		id := fmt.Sprint("child-", room)
-		key := g.putChild("agent", id, fmt.Sprint(room))
+		key := g.keyOfChild(id, fmt.Sprint(room))
 		var calls sync.WaitGroup
 		var mu sync.Mutex
 		var running []io.Closer
@@ -228,10 +226,10 @@ func TestOfTenCallsAtOnceOnlyAsManyRunAsTheCapHasRoomFor(t *testing.T) {
 			_ = call.Close()
 		}
 		eventually(t, "the calls that ended make room or are charged", func() bool {
-			used := g.childOf("agent", id).Get("used_usd").Float()
+			used := g.child(id).Get("used_usd").Float()
 			status, _ := g.call(http.MethodPost, "/v1/messages", key, claudeCall, nil)
 			return used >= float64(room) && status == http.StatusTooManyRequests || used < float64(room) && status == http.StatusOK
-		}, func() string { return g.childOf("agent", id).Raw })
+		}, func() string { return g.child(id).Raw })
 	}
 }
 
@@ -240,7 +238,7 @@ func TestAnOpenWebsocketsNextTurnPastTheCapIsRefused(t *testing.T) {
 	g, _, _, attempts := dollarGateway(t)
 	for i, path := range []string{"/v1/responses", "/backend-api/codex/responses"} {
 		id := fmt.Sprint("child-", i)
-		key, before := g.putChild("agent", id, "1"), attempts()
+		key, before := g.keyOfChild(id, "1"), attempts()
 		conn := g.websocket(path, key)
 		if served := turn(t, conn, websocketTurn); served.Get("type").String() != "response.completed" {
 			t.Fatalf("%s: %s", path, served.Raw)
@@ -254,14 +252,12 @@ func TestAnOpenWebsocketsNextTurnPastTheCapIsRefused(t *testing.T) {
 			t.Errorf("%s: %d turns went upstream", path, tried)
 		}
 
-		g.putChild("agent", id, "9")
+		g.putChild(id, childTerms{cap: "9"})
 		conn = g.websocket(path, key)
 		if served := turn(t, conn, websocketTurn); served.Get("type").String() != "response.completed" {
 			t.Errorf("%s, with a raised cap: %s", path, served.Raw)
 		}
-		if status, body := g.tryToPutChild("agent", id, "9", true, time.Now().Add(time.Hour)); status != http.StatusOK {
-			t.Fatalf("%d %s", status, body)
-		}
+		g.putChild(id, childTerms{cap: "9", ended: true})
 		if refused := turn(t, conn, websocketTurn); refused.Get("status").Int() != http.StatusUnauthorized || refused.Get("error.code").String() != "child_key_ended" {
 			t.Errorf("%s, a turn of an ended key: %s", path, refused.Raw)
 		}
@@ -274,23 +270,16 @@ func TestAnOpenWebsocketsNextTurnPastTheCapIsRefused(t *testing.T) {
 func TestAnEndedAndAnUnknownChildKeyAreToldApart(t *testing.T) {
 	t.Parallel()
 	g, _, _, attempts := dollarGateway(t)
-	inAnHour := time.Now().Add(time.Hour)
-	for id, child := range map[string]struct {
-		ended   bool
-		expires time.Time
-	}{"ended": {true, inAnHour}, "expired": {false, time.Now().Add(-time.Minute)}} {
-		if status, body := g.tryToPutChild("agent", id, noCap, child.ended, child.expires); status != http.StatusOK {
-			t.Fatalf("%s: %d %s", id, status, body)
-		}
-	}
+	g.putChild("ended", childTerms{ended: true})
+	g.putChild("expired", childTerms{expires: -time.Minute})
 	for id, code := range map[string]string{"ended": "child_key_ended", "expired": "child_key_ended", "never put": "child_key_unknown"} {
 		for _, call := range slices.Concat(messagesCalls, codexCalls, otherCalls) {
-			status, _, body := g.answer(call.path, childKey(id), call.body)
+			status, _, body := g.answer(call.path, childKeyOf(id), call.body)
 			if status != http.StatusUnauthorized || body.Get("error.code").String() != code || body.Get("error.message").String() == "" || body.Get("error.type").String() == "" {
 				t.Errorf("%s, %s: %d %s", id, call.path, status, body.Raw)
 			}
 		}
-		_, response, err := websocket.DefaultDialer.Dial("ws://"+g.address+"/v1/responses", http.Header{"Authorization": {"Bearer " + childKey(id)}})
+		_, response, err := websocket.DefaultDialer.Dial("ws://"+g.address+"/v1/responses", http.Header{"Authorization": {"Bearer " + childKeyOf(id)}})
 		if err == nil || response == nil || response.StatusCode != http.StatusUnauthorized {
 			t.Errorf("%s, a websocket: %v %+v", id, err, response)
 		}
@@ -298,10 +287,8 @@ func TestAnEndedAndAnUnknownChildKeyAreToldApart(t *testing.T) {
 	if tried := attempts(); tried != 0 {
 		t.Errorf("%d refused calls went upstream", tried)
 	}
-	if status, body := g.tryToPutChild("agent", "ended", noCap, false, inAnHour); status != http.StatusOK {
-		t.Fatalf("%d %s", status, body)
-	}
-	g.mustCall("/v1/messages", childKey("ended"), claudeCall, nil)
+	g.putChild("ended", childTerms{})
+	g.mustCall("/v1/messages", childKeyOf("ended"), claudeCall, nil)
 }
 
 func TestASpentChildGetsNoOtherModelOfARoute(t *testing.T) {
@@ -311,14 +298,14 @@ func TestASpentChildGetsNoOtherModelOfARoute(t *testing.T) {
 	fake.codexSays.Store(aLoginIsUsedUp)
 	files := gatewayIn(t, upstream, "")
 	files.env = []string{"SSL_CERT_FILE=" + fake.certFile}
-	files.write(t, upstream, strings.Replace(files.block(), "{name: agent, mode: free, ", "{name: agent, mode: free"+mayHaveChildren+", ", 1)+aCallCostsADollar)
+	files.write(t, upstream, files.blockWithChildren()+aCallCostsADollar)
 	files.edit(t, noRoutes, claudeAndCodexRoutes)
 	files.edit(t, strings.Replace(codexKeysPart, "UPSTREAM", upstream, 1), "")
 	files.addLogin(t, "codex", "bert@example.com", fake.proxyURL, false)
 	g := files.startServing(t, "house-model", "claude-opus-5-5", "gpt-6.2-sol")
-	key := g.putChild("agent", "child-1", "1")
+	key := g.keyOfChild("child-1", "1")
 	g.mustCall("/v1/responses", key, codexCall, nil)
-	if child := g.childOf("agent", "child-1"); child.Get("used_usd").Float() != 1 || child.Get("refused").Int() != 0 {
+	if child := g.child("child-1"); child.Get("used_usd").Float() != 1 || child.Get("refused").Int() != 0 {
 		t.Errorf("a call served by the fallback: %s", child.Raw)
 	}
 	before := attempts.Load()
@@ -341,7 +328,7 @@ func TestASpentChildGetsNoOtherModelOfARoute(t *testing.T) {
 func TestASpentChildIsRefusedWhateverItsParentMayDo(t *testing.T) {
 	t.Parallel()
 	e := startEnforcedGateway(t, "on", "limited"+mayHaveChildren, percentUsedWithAFullPot)
-	key := e.putChild("agent", "child-1", fmt.Sprint(enforcedUSDPerCall))
+	key := e.keyOfChild("child-1", fmt.Sprint(enforcedUSDPerCall))
 	e.mustCall("/v1/messages", key, claudeCall, nil)
 	eventually(t, "the parent is charged", func() bool { return e.used("agent").Get("today.usd").Float() == enforcedUSDPerCall })
 	neverNotices := func(when string) {
@@ -361,17 +348,23 @@ func TestASpentChildIsRefusedWhateverItsParentMayDo(t *testing.T) {
 		}
 	}
 	neverNotices("limited, with a full pot")
-	e.mustChange(`"id":"off-1","op":"limits","state":"off","minutes":60`)
+	changed := func(fields string) {
+		t.Helper()
+		before := e.allEvents()
+		e.mustChange(fields)
+		eventually(t, "the change is told", func() bool { return e.allEvents() != before })
+	}
+	changed(`"id":"off-1","op":"limits","state":"off","minutes":60`)
 	neverNotices("while limits are switched off")
-	e.mustChange(`"id":"on-1","op":"limits","state":"on"`)
+	changed(`"id":"on-1","op":"limits","state":"on"`)
 	e.emptyThePot()
 	neverNotices("limited, with an empty pot")
-	unspent := e.putChild("agent", "child-2", noCap)
+	unspent := e.keyOfChild("child-2", "null")
 	status, _, body := e.answer("/v1/messages", unspent, claudeCall)
 	if status != http.StatusTooManyRequests || body.Get("error.code").String() != "gateway_key_budget" || body.Get("error.key").String() != "agent" {
 		t.Errorf("a child with room on its parent's empty pot: %d %s", status, body.Raw)
 	}
-	if child := e.childOf("agent", "child-2"); child.Get("refused").Int() != 0 {
+	if child := e.child("child-2"); child.Get("refused").Int() != 0 {
 		t.Errorf("its parent's refusal is counted as the child's: %s", child.Raw)
 	}
 	for _, mode := range []string{"free", "spare"} {
@@ -387,13 +380,13 @@ func TestASpentChildOfANitroKeyRedeemsNothing(t *testing.T) {
 	n := startNitroGateway(t, "on", 95)
 	n.files.edit(t, "{name: agent, mode: limited}", "{name: agent, mode: limited"+mayHaveChildren+"}")
 	eventually(t, "the key may have children", func() bool {
-		status, _ := n.tryToPutChild("agent", "child-1", "0", false, time.Now().Add(time.Hour))
+		status, _ := n.putChildAs("client-agent", "child-1", childKeyOf("child-1"), childTerms{cap: "0"})
 		return status == http.StatusOK
 	}, n.log.String)
 	n.mustChange(nitroForAnHour)
 	const refusals, enoughForALookAndItsRequest = 30, 100 * time.Millisecond
 	for range refusals {
-		n.childIsSpent(childKey("child-1"))
+		n.childIsSpent(childKeyOf("child-1"))
 		time.Sleep(enoughForALookAndItsRequest)
 	}
 	n.hasRedeemed("while only a spent child is refused", 0)

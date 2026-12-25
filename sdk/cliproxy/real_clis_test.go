@@ -710,21 +710,32 @@ func TestRealClisStopAtASpentChildKey(t *testing.T) {
 		for _, cli := range clis {
 			t.Run(fmt.Sprintf("provider websockets %t/%s", codexWebsockets, cli), func(t *testing.T) {
 				t.Parallel()
-				id := cli + "-1"
-				key := r.putChild(parent, id, "24")
+				id, prewarmsUpstream := cli+"-1", 0
+				if codexWebsockets && cli == "codex-ws" {
+					prewarmsUpstream = 1
+				}
+				callsOfOneRun := 1 + prewarmsUpstream
+				key := childKeyOf(id)
+				if status, answer := r.putChildAs("client-"+parent, id, key, childTerms{cap: fmt.Sprint(24 * callsOfOneRun)}); status != http.StatusOK {
+					t.Fatalf("%d %s", status, answer.Raw)
+				}
+				child := func() ojson.Result {
+					_, listed := r.call(http.MethodGet, "/v1/budgets/keys", "client-"+parent, "", nil)
+					return ojson.Get(listed, `keys.#(id=="`+id+`")`)
+				}
 				if said, _, served := r.runWith(t, cli, key, "hello"); !served {
 					t.Fatalf("a child with room isn't served:\n%s", said)
 				}
-				before := r.childOf(parent, id)
+				before := child()
 				said, requests, served := r.runWith(t, cli, key, "hello")
 				t.Logf("the client says:\n%s", said)
 				asked := slices.DeleteFunc(slices.Clone(requests), func(request string) bool {
 					return !strings.HasPrefix(request, "POST ") && request != "WS > response.create"
 				})
-				if refused := r.childOf(parent, id).Get("refused").Int() - before.Get("refused").Int(); served || len(asked) != 1 || refused != 1 {
+				if refused := child().Get("refused").Int() - before.Get("refused").Int(); served || len(asked) != 1 || refused != int64(callsOfOneRun) {
 					t.Errorf("served %t, %d refusals, requests: %s", served, refused, strings.Join(requests, " | "))
 				}
-				if !strings.Contains(said, "Thread budget: this thread has used $") || !strings.Contains(said, " of its $24.00") {
+				if !strings.Contains(said, "Thread budget: this thread has used $") || !strings.Contains(said, fmt.Sprintf(" of its $%d.00", 24*callsOfOneRun)) {
 					t.Error("the client doesn't show why")
 				}
 				if noticed := r.budgets().Get(`keys.#(key=="` + parent + `").last_refused`).Raw; noticed != "[]" {
