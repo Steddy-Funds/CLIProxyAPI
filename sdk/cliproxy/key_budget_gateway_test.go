@@ -135,6 +135,7 @@ func fakeUpstream(t *testing.T) (url string, attempts *atomic.Int64) {
 type gatewayFiles struct {
 	dir, config, names string
 	port               int
+	env                []string
 }
 
 func gatewayIn(t *testing.T, upstream, block string) gatewayFiles {
@@ -253,6 +254,7 @@ func (f gatewayFiles) start(t *testing.T) *gateway {
 	t.Helper()
 	process := exec.Command(os.Args[0], "-test.run=^$")
 	process.Env = []string{gatewayConfigEnv + "=" + f.config, "HOME=" + f.dir, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=" + nowhere, "HTTPS_PROXY=" + nowhere, "NO_PROXY=127.0.0.1"}
+	process.Env = append(process.Env, f.env...)
 	process.Dir = f.dir
 	g := &gateway{t: t, address: fmt.Sprintf("127.0.0.1:%d", f.port), process: process, exited: make(chan struct{}), log: &lockedBuffer{}}
 	process.Stdout, process.Stderr = g.log, g.log
