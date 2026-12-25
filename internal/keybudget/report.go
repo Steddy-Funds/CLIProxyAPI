@@ -230,5 +230,8 @@ func errorCheck(rates Rates, provider string) *ErrorCheck {
 	if check.MarginThatPasses > 0 {
 		report.MarginThatPasses = &check.MarginThatPasses
 	}
+	if check.Jump != (RateJump{}) {
+		report.RateJump = &check.Jump
+	}
 	return report
 }

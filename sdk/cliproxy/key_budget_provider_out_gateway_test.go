@@ -230,6 +230,7 @@ observability:
 		return g.login("codex", bert).Get("sign_in_needed_since").String() != ""
 	}, shown)
 
+	eventually(t, "both files say since when", func() bool { return since("claude-anna") != "" && since("codex-bert") != "" }, shown)
 	onHold := map[string]string{"enabled": "false", "sign_in_needed_since": "null", "provider_hold.reason": `"account_on_hold"`, "provider_hold.since": since("claude-anna")}
 	signedOut := map[string]string{"enabled": "true", "sign_in_needed_since": since("codex-bert"), "provider_hold": "null"}
 	check := func(g *gateway) {

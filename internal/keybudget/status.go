@@ -30,6 +30,7 @@ const (
 	EventChange            = "change"
 	EventChangeEnded       = "change_ended"
 	EventChangeRefused     = "change_refused"
+	EventRateJump          = "rate_jump"
 )
 
 type Disabled struct {
@@ -99,6 +100,7 @@ type ErrorCheck struct {
 	Margin           float64    `json:"margin"`
 	MarginThatPasses *float64   `json:"margin_that_passes"`
 	FailingSince     *time.Time `json:"failing_since"`
+	RateJump         *RateJump  `json:"rate_jump"`
 	OutsideUse       int        `json:"outside_use"`
 }
 

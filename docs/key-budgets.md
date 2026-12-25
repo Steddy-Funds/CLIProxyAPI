@@ -95,6 +95,14 @@ or is moved to an earlier moment: only a later one counts again.
 `providers[].rates_since` shows it. A gateway from before this setting refuses the whole
 block, so take it out before you go back to one.
 
+A change nobody named shows by itself with the second bad block after it, as
+`error_check.rate_jump` and as an event of kind `rate_jump`. Nothing else changes: the logins
+learn the new worth block by block. To drop what they learned before, set `rates-since` to its
+`since`. Steady use of the logins outside the gateway looks the same. A worth that falls to
+under a third shows only as `outside_use`. When the logins are on different plans, read
+`from_usd` and `to_usd` as a ratio: they are a mean of the two. A second change that comes
+before the logins have learned the first isn't told.
+
 ### The names file
 
 ```json
@@ -269,7 +277,14 @@ key and every login, with the login's email masked. Without the block the answer
   has one, Claude goes by $28 and Codex is `null`.
 - `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
   dollars predicted within `hold-margin`. 9 of them have to pass. `failing_since` is set once
-  that can't happen any more, so with the second bad one.
+  that can't happen any more, so with the second bad one. `rate_jump` is set when a check that
+  had passed fails, and its last two bad blocks are off in the same direction by about the same
+  factor: a percent's worth went from `from_usd` to `to_usd`, both the average of the two. The
+  change lies before `since`, when the second of them closed. Each block is held against what
+  its own login has learned since the last change that was told, and counts here only when it is
+  off from that too. So a login that meets a told change late can make the check fail while
+  `rate_jump` is `null`. A block that shows use elsewhere is no such sign. It stays until the
+  check no longer fails.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
   login was used elsewhere. They teach no rate, and count in the check. A login's first block
   is measured against its own average, so steady use elsewhere shows only in the check.
@@ -290,9 +305,9 @@ attempt counts as a call, with the tokens it reported.
 Dollars are what the tokens would cost at API list price. They are not a bill.
 
 `GET /v1/budgets/events?after=<cursor>&limit=<1 to 500>` is the feed of the last 35 days,
-oldest first: changes made, ended and refused, and calls of a key with a guarantee that were
-refused. `next` is the cursor for the next call. A `control` key sees every event, another
-key its own.
+oldest first: changes made, ended and refused, calls of a key with a guarantee that were
+refused, free resets redeemed, and a percent whose worth jumped (`rate_jump`). `next` is the
+cursor for the next call. A `control` key sees every event, another key its own.
 
 `GET /v1/budgets/forecast?hours=<1 to 168>` says per provider what `spare` keys can use now
 and in the next hours, when spare capacity opens, what the `limited` keys may use, and which
