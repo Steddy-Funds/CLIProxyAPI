@@ -481,9 +481,11 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	}
 	defer func() { budget.finish(err) }()
 	if routed {
-		return m.executeRouted(ctx, plan, req, opts)
+		resp, err = m.executeRouted(ctx, plan, req, opts)
+		return resp, m.whyNoLogin(ctx, err, plan.steps, opts)
 	}
-	return m.executeDirect(ctx, providers, req, opts)
+	resp, err = m.executeDirect(ctx, providers, req, opts)
+	return resp, m.whyNoLogin(ctx, err, stepsOf(providers, req.Model), opts)
 }
 
 func (m *Manager) executeDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -800,9 +802,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}
 	defer func() { result = budget.finishWithStream(ctx, result, err) }()
 	if routed {
-		return m.executeRoutedStream(ctx, plan, req, opts)
+		result, err = m.executeRoutedStream(ctx, plan, req, opts)
+		return result, m.whyNoLogin(ctx, err, plan.steps, opts)
 	}
-	return m.executeStreamDirect(ctx, providers, req, opts)
+	result, err = m.executeStreamDirect(ctx, providers, req, opts)
+	return result, m.whyNoLogin(ctx, err, stepsOf(providers, req.Model), opts)
 }
 
 func (m *Manager) executeStreamDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
