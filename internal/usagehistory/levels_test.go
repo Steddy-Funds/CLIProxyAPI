@@ -109,6 +109,23 @@ func TestZeroFreeResetsAreKnownAndLeaveRoutingAlone(t *testing.T) {
 	}
 }
 
+func TestAnAnswerThatDoesNotTellFreeResetsTakesAZeroBack(t *testing.T) {
+	for provider, answers := range map[string][2]reply{
+		"claude": {claudeResets(grants(redeemedGrant)), claudeResets("")},
+		"codex":  {codexResets(`{"available_count":0}`), codexResets("")},
+	} {
+		w := newWorld(login(provider, "a"))
+		p := w.open(t, t.TempDir())
+		for i, want := range []string{"0", "unknown"} {
+			w.replies["a"] = answers[i]
+			w.tick(p, 5*time.Minute)
+			if got := freeResetsOf(levelOf(t, p, "a")); got != want {
+				t.Errorf("%s: free resets %s after answer %d, want %s", provider, got, i+1, want)
+			}
+		}
+	}
+}
+
 func TestLevelsListEverySubscriptionLogin(t *testing.T) {
 	off, keyed := login("claude", "b-off"), login("claude", "keyed")
 	off.Disabled = true
@@ -194,11 +211,14 @@ func TestADisabledLoginKeepsItsLastReading(t *testing.T) {
 
 func TestLevelsAreOfTheAccountThatWasRead(t *testing.T) {
 	w := newWorld(login("claude", "a"))
-	w.replies["a"] = claudeAnswer("80", t0.Add(72*time.Hour))
+	w.replies["a"] = claudeResets(grants(redeemedGrant))
 	p := w.open(t, t.TempDir())
 	w.tick(p, 0)
+	if got := freeResetsOf(levelOf(t, p, "a")); got != "0" {
+		t.Fatalf("the first account's free resets = %s", got)
+	}
 	w.auths[0].Metadata["email"] = "other@example.com"
-	if got := levelOf(t, p, "a"); len(got.Levels) != 0 || !got.ReadAt.IsZero() || got.Masked != "o…@example.com" {
+	if got := levelOf(t, p, "a"); len(got.Levels) != 0 || !got.ReadAt.IsZero() || got.FreeResetsKnown || got.Masked != "o…@example.com" {
 		t.Fatalf("another account's level: %+v", got)
 	}
 	w.replies["a"] = claudeAnswer("10", t0.Add(90*time.Hour))
