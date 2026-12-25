@@ -15,11 +15,15 @@ import (
 type NoLogin struct {
 	err        error
 	usedUp     bool
+	toldWhen   bool
 	providers  []string
 	opens, now time.Time
 }
 
 func (e *NoLogin) Error() string {
+	if isAlreadyToldUntilWhen(e.err) {
+		return e.err.Error()
+	}
 	const code = "auth_unavailable: "
 	text := strings.TrimPrefix(e.err.Error(), code)
 	if !e.usedUp {
@@ -27,6 +31,11 @@ func (e *NoLogin) Error() string {
 	}
 	return fmt.Sprintf("%sGateway: every %s login has used up its limit: %s. Opens %s. (reset after %s)",
 		code, providerNames(e.providers), text, e.opens.UTC().Format("2006-01-02 15:04Z"), e.opens.Sub(e.now).Round(time.Second))
+}
+
+func isAlreadyToldUntilWhen(err error) bool {
+	_, coolingDown := errors.AsType[*modelCooldownError](err)
+	return coolingDown
 }
 
 func (e *NoLogin) Unwrap() error { return e.err }
@@ -89,15 +98,24 @@ func providerSaysUsedUp(auth *Auth, model string, now time.Time) bool {
 	return auth.LastError != nil && errorBodyHasPositiveQuotaClassification(auth.LastError)
 }
 
+func providerToldWhen(auth *Auth, model string, opens, now time.Time) bool {
+	backoffLevel := auth.Quota.BackoffLevel
+	if state := existingModelState(auth, model); state != nil {
+		backoffLevel = max(backoffLevel, state.Quota.BackoffLevel)
+	}
+	return backoffLevel == 0 || opens.After(now.Add(quotaBackoffMax))
+}
+
 func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	coolingDown := isAlreadyToldUntilWhen(err)
 	unavailable, ok := errors.AsType[*Error](err)
-	if !ok || m.HomeEnabled() || (unavailable.Code != "auth_unavailable" && unavailable.Code != "auth_not_found") || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+	if (!ok || unavailable.Code != "auth_unavailable" && unavailable.Code != "auth_not_found") && !coolingDown || m.HomeEnabled() || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
 		return err
 	}
 	if off := m.everyLoginOff(ctx, steps, opts); off != nil {
 		return off
 	}
-	if unavailable.Code != "auth_unavailable" {
+	if !coolingDown && unavailable.Code != "auth_unavailable" {
 		return err
 	}
 	now := time.Now()
@@ -108,6 +126,7 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 
 	var usedUp, refused []string
 	var opens time.Time
+	var toldWhen bool
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, step := range steps {
@@ -117,11 +136,14 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 				!eligibility.allows(auth, step.model) || !m.authSupportsRouteModel(models, auth, step.model) {
 				continue
 			}
-			why, at := whyLoginIsBlocked(ctx, auth, m.selectionModelForAuth(auth, step.model), now, opts)
+			model := m.selectionModelForAuth(auth, step.model)
+			why, at := whyLoginIsBlocked(ctx, auth, model, now, opts)
 			switch why {
 			case limitUsedUp:
 				usedUp = append(usedUp, step.provider)
-				opens = earlierOf(opens, at)
+				if opens = earlierOf(opens, at); opens.Equal(at) {
+					toldWhen = providerToldWhen(auth, model, at, now)
+				}
 			case signInRefused:
 				refused = append(refused, step.provider)
 			default:
@@ -131,8 +153,8 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 	}
 	switch {
 	case len(usedUp) > 0:
-		return &NoLogin{err: err, usedUp: true, providers: usedUp, opens: opens, now: now}
-	case len(refused) > 0:
+		return &NoLogin{err: err, usedUp: true, toldWhen: toldWhen, providers: usedUp, opens: opens, now: now}
+	case len(refused) > 0 && !coolingDown:
 		return &NoLogin{err: err, providers: refused}
 	}
 	return err
