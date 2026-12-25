@@ -1,0 +1,386 @@
+package keybudget
+
+import (
+	"context"
+	"maps"
+	"math"
+	"slices"
+	"sync"
+	"time"
+
+	log "github.com/sirupsen/logrus"
+)
+
+const (
+	ClosedUsed      = "used"
+	ClosedSwarmBack = "swarm_back"
+	ClosedStale     = "stale"
+)
+
+const (
+	spareKey               = "spare"
+	levelsStaleAfter       = time.Hour
+	closesWhenUnknownFor   = 10 * time.Minute
+	levelsAheadAtMost      = 5 * time.Minute
+	hoursThatFitATime      = 10 * 365 * 24
+	statusExpectsUntilHour = 8
+)
+
+type spareSpell struct {
+	Open         bool      `json:"open"`
+	Since        time.Time `json:"since"`
+	LastClosedAt time.Time `json:"last_closed_at"`
+	ClosedReason string    `json:"closed_reason"`
+	CountedSince time.Time `json:"counted_since"`
+
+	drainedBy               string
+	unknownSince            time.Time
+	opensAtUSD, closesAtUSD float64
+}
+
+type spareState struct {
+	V         int                   `json:"v"`
+	Providers map[string]spareSpell `json:"providers"`
+}
+
+type spareSpells struct {
+	ticking sync.Mutex
+
+	mu      sync.Mutex
+	loaded  bool
+	unsaved bool
+	at      map[string]spareSpell
+}
+
+type potView struct {
+	enforcing   bool
+	known       bool
+	pot         PotState
+	opensAtUSD  float64
+	closesAtUSD float64
+	openHours   float64
+}
+
+func (c *Control) Spare(provider string, now time.Time) bool {
+	c.spare.mu.Lock()
+	spell := c.spare.at[provider]
+	open := c.spare.loaded && spell.Open && spell.drainedBy == ""
+	c.spare.mu.Unlock()
+	if !open {
+		return false
+	}
+	view := c.look(provider, now)
+	if !view.known {
+		return false
+	}
+	if view.pot.USD > view.closesAtUSD {
+		return true
+	}
+	c.spare.mu.Lock()
+	if spell = c.spare.at[provider]; spell.Open && spell.drainedBy == "" {
+		spell.drainedBy = view.whoDrainedIt()
+		c.spare.at[provider] = spell
+	}
+	c.spare.mu.Unlock()
+	c.wakeUp()
+	return false
+}
+
+func (c *Control) look(provider string, now time.Time) (view potView) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Errorf("key budgets: spare of %s can't be judged: %v", provider, recovered)
+			view = potView{enforcing: view.enforcing}
+		}
+	}()
+	c.mu.RLock()
+	cfg := c.cfg
+	c.mu.RUnlock()
+	if cfg == nil || c.deps.Enforcing == nil || !c.deps.Enforcing(provider, now) {
+		return view
+	}
+	view.enforcing = true
+	if !c.freshLevels(provider, now) {
+		return view
+	}
+	pot := c.n.Pots.Pot(provider, now)
+	for _, number := range []float64{pot.USD, pot.PaceUSDPerHour, pot.LimitedUSDLastHour} {
+		if math.IsNaN(number) || math.IsInf(number, 0) {
+			return view
+		}
+	}
+	if !pot.Known || pot.PaceUSDPerHour <= 0 {
+		return view
+	}
+	view.known, view.pot = true, pot
+	view.openHours = min(cfg.Spare.OpenHours, hoursThatFitATime)
+	view.opensAtUSD, view.closesAtUSD = view.openHours*pot.PaceUSDPerHour, min(cfg.Spare.KeepHours, hoursThatFitATime)*pot.PaceUSDPerHour
+	return view
+}
+
+func (c *Control) enabled(login LoginLevels) bool {
+	return c.deps.Enabled == nil || c.deps.Enabled(login.AuthID)
+}
+
+func (c *Control) levels() []LoginLevels {
+	if c.deps.Levels == nil {
+		return nil
+	}
+	return c.deps.Levels()
+}
+
+func (c *Control) freshLevels(provider string, now time.Time) bool {
+	return slices.ContainsFunc(c.levels(), func(login LoginLevels) bool {
+		age := now.Sub(login.ReadAt)
+		return login.Provider == provider && c.enabled(login) && age < levelsStaleAfter && age > -levelsAheadAtMost
+	})
+}
+
+func (v potView) whoDrainedIt() string {
+	limitedKeysDrainIt := v.pot.LimitedUSDLastHour > v.pot.PaceUSDPerHour
+	if limitedKeysDrainIt {
+		return ClosedSwarmBack
+	}
+	return ClosedUsed
+}
+
+func (v potView) waits(spell spareSpell, now time.Time) time.Duration {
+	needed := hoursLong(v.openHours)
+	if spell.CountedSince.IsZero() {
+		return needed
+	}
+	return max(0, needed-now.Sub(spell.CountedSince))
+}
+
+func hoursLong(hours float64) time.Duration {
+	return time.Duration(min(max(hours, 0), hoursThatFitATime) * float64(time.Hour))
+}
+
+func (c *Control) tickSpare(now time.Time) {
+	s := &c.spare
+	s.ticking.Lock()
+	defer s.ticking.Unlock()
+	if !c.loadSpare() {
+		return
+	}
+	for _, provider := range c.spareProviders() {
+		view := c.look(provider, now)
+		s.mu.Lock()
+		before := s.at[provider]
+		after := before.step(view, now)
+		opening := after.Open && !before.Open
+		if !opening {
+			s.at[provider] = after
+		}
+		s.unsaved = s.unsaved || after.stored() != before.stored()
+		s.mu.Unlock()
+		if !opening {
+			continue
+		}
+		next := s.copy()
+		next.Providers[provider] = after
+		if errSave := c.n.Store.SaveNow(context.Background(), spareKey, next, 0); errSave != nil {
+			log.Warnf("key budgets: spare of %s stays closed, since its opening can't be saved: %v", provider, errSave)
+			continue
+		}
+		s.mu.Lock()
+		s.at[provider], s.unsaved = after, false
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	unsaved := s.unsaved
+	s.unsaved = false
+	s.mu.Unlock()
+	if !unsaved {
+		return
+	}
+	if errSave := c.n.Store.SaveNow(context.Background(), spareKey, s.copy(), 0); errSave != nil {
+		s.mu.Lock()
+		s.unsaved = true
+		s.mu.Unlock()
+	}
+}
+
+func (s spareSpell) step(view potView, now time.Time) spareSpell {
+	if !view.enforcing {
+		s.CountedSince = time.Time{}
+		return s.close(ClosedStale, now)
+	}
+	if !view.known {
+		if s.unknownSince.IsZero() || s.unknownSince.After(now) {
+			s.unknownSince = now
+		}
+		if now.Sub(s.unknownSince) >= closesWhenUnknownFor {
+			return s.close(ClosedStale, now)
+		}
+		return s
+	}
+	s.unknownSince, s.opensAtUSD, s.closesAtUSD = time.Time{}, view.opensAtUSD, view.closesAtUSD
+	if s.CountedSince.IsZero() || s.CountedSince.After(now) {
+		s.CountedSince = *At(now)
+	}
+	switch {
+	case s.Open && s.drainedBy != "":
+		return s.close(s.drainedBy, now)
+	case s.Open && view.pot.USD <= view.closesAtUSD:
+		return s.close(view.whoDrainedIt(), now)
+	case !s.Open && view.pot.USD >= view.opensAtUSD && view.pot.USD > view.closesAtUSD && view.waits(s, now) == 0:
+		opened := *At(now)
+		if sharesATime := !opened.After(s.Since); sharesATime {
+			opened = s.Since.Add(time.Second)
+		}
+		s.Open, s.Since, s.drainedBy, s.ClosedReason = true, opened, "", ""
+	}
+	return s
+}
+
+func (s spareSpell) close(reason string, now time.Time) spareSpell {
+	if s.Open {
+		s.Open, s.drainedBy, s.ClosedReason, s.LastClosedAt = false, "", reason, *At(now)
+	}
+	return s
+}
+
+func (s spareSpell) stored() spareSpell {
+	s.drainedBy, s.unknownSince, s.opensAtUSD, s.closesAtUSD = "", time.Time{}, 0, 0
+	return s
+}
+
+func (s *spareSpells) copy() spareState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return spareState{V: recordsVersion, Providers: maps.Clone(s.at)}
+}
+
+func (c *Control) loadSpare() bool {
+	s := &c.spare
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loaded {
+		return true
+	}
+	var kept spareState
+	found, errLoad := c.n.Store.Load(spareKey, &kept)
+	if errLoad != nil || found && kept.V != recordsVersion {
+		return false
+	}
+	maps.Copy(s.at, kept.Providers)
+	s.loaded = true
+	return true
+}
+
+func (c *Control) spareProviders() []string {
+	seen := map[string]bool{}
+	for _, login := range c.levels() {
+		seen[login.Provider] = true
+	}
+	c.spare.mu.Lock()
+	for provider := range c.spare.at {
+		seen[provider] = true
+	}
+	c.spare.mu.Unlock()
+	return slices.Sorted(maps.Keys(seen))
+}
+
+func (c *Control) spareStatus(provider string, now time.Time) *Spare {
+	c.spare.mu.Lock()
+	spell, loaded := c.spare.at[provider], c.spare.loaded
+	c.spare.mu.Unlock()
+	view := c.look(provider, now)
+	if !loaded || !view.known && (spell.Open || spell.Since.IsZero()) {
+		return nil
+	}
+	status := &Spare{
+		Open: spell.Open, Since: At(spell.Since), LastClosedAt: At(spell.LastClosedAt),
+		OpensAtUSD: roundUSD(spell.opensAtUSD), ClosesAtUSD: roundUSD(spell.closesAtUSD),
+	}
+	if spell.ClosedReason != "" {
+		status.ClosedReason = &spell.ClosedReason
+	}
+	if !view.known {
+		return status
+	}
+	until := c.nextMorning(now)
+	status.OpensAtUSD, status.ClosesAtUSD = roundUSD(view.opensAtUSD), roundUSD(view.closesAtUSD)
+	status.USDNow = roundUSD(view.now(spell))
+	expected, _ := view.expect(spell, until.Sub(now), now)
+	status.USDExpected, status.ExpectedUntil = roundUSD(expected), At(until)
+	status.EarliestOpenAt = view.earliest(spell, now)
+	return status
+}
+
+func (c *Control) nextMorning(now time.Time) time.Time {
+	c.mu.RLock()
+	local := now.In(c.zone)
+	c.mu.RUnlock()
+	year, month, day := local.Date()
+	morning := time.Date(year, month, day, statusExpectsUntilHour, 0, 0, 0, local.Location())
+	if !morning.After(now) {
+		morning = time.Date(year, month, day+1, statusExpectsUntilHour, 0, 0, 0, local.Location())
+	}
+	return morning
+}
+
+func (v potView) now(spell spareSpell) float64 {
+	if !spell.Open || spell.drainedBy != "" {
+		return 0
+	}
+	return max(0, v.pot.USD-v.closesAtUSD)
+}
+
+func (v potView) expect(spell spareSpell, ahead time.Duration, now time.Time) (usd float64, opens time.Time) {
+	fills := v.pot.PaceUSDPerHour - v.pot.LimitedUSDLastHour
+	if !spell.Open {
+		wait := v.waits(spell, now)
+		if missing := v.opensAtUSD - v.pot.USD; missing > 0 {
+			if fills <= 0 {
+				return 0, time.Time{}
+			}
+			wait = max(wait, hoursLong(missing/fills))
+		}
+		if wait > ahead {
+			return 0, time.Time{}
+		}
+		opens = now.Add(wait)
+	}
+	return max(0, v.pot.USD+fills*ahead.Hours()-v.closesAtUSD), opens
+}
+
+func (v potView) earliest(spell spareSpell, now time.Time) *time.Time {
+	if spell.Open || v.pot.CapUSD > 0 && v.pot.CapUSD < v.opensAtUSD {
+		return nil
+	}
+	missing := max(0, v.opensAtUSD-v.pot.USD) / v.pot.PaceUSDPerHour
+	return At(now.Add(max(v.waits(spell, now), hoursLong(missing))))
+}
+
+func (c *Control) Forecast(hours int, now time.Time) Forecast {
+	ahead := time.Duration(hours) * time.Hour
+	forecast := Forecast{Version: StatusVersion, Now: *At(now), Hours: hours, Providers: []ProviderForecast{}}
+	levels := c.levels()
+	for _, provider := range c.spareProviders() {
+		item := ProviderForecast{Provider: provider, ResetsExpiring: []ResetExpiring{}}
+		for _, login := range levels {
+			if login.Provider != provider || login.FreeResets <= 0 || !c.enabled(login) ||
+				!login.FreeUntil.After(now) || login.FreeUntil.After(now.Add(ahead)) {
+				continue
+			}
+			item.ResetsExpiring = append(item.ResetsExpiring, ResetExpiring{Login: login.Masked, Index: login.Index, At: *At(login.FreeUntil)})
+		}
+		slices.SortStableFunc(item.ResetsExpiring, func(a, b ResetExpiring) int { return a.At.Compare(b.At) })
+
+		c.spare.mu.Lock()
+		spell, loaded := c.spare.at[provider], c.spare.loaded
+		c.spare.mu.Unlock()
+		if view := c.look(provider, now); loaded && view.known {
+			spareNow := roundUSD(view.now(spell))
+			expected, opens := view.expect(spell, ahead, now)
+			expected = roundUSD(expected)
+			limited := roundUSD(max(0, view.pot.USD+view.pot.PaceUSDPerHour*ahead.Hours()))
+			item.SpareNowUSD, item.SpareExpectedUSD, item.LimitedExpectedUSD = &spareNow, &expected, &limited
+			item.SpareOpensAt = At(opens)
+		}
+		forecast.Providers = append(forecast.Providers, item)
+	}
+	return forecast
+}
