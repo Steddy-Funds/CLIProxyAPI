@@ -137,14 +137,22 @@ func TestEveryPathSaysThatEveryLoginIsSwitchedOff(t *testing.T) {
 	}
 }
 
+func (g *gateway) switchInTheDashboard(password, login string, off bool) {
+	g.t.Helper()
+	if status, body := g.call(http.MethodPatch, "/v0/management/auth-files/status", password, fmt.Sprintf(`{"name":%q,"disabled":%t}`, login, off), nil); status != http.StatusOK {
+		g.t.Fatalf("the dashboard's switch: %d %s", status, body)
+	}
+}
+
 func TestSwitchingTheLastLoginOffAndOnAgain(t *testing.T) {
+	const password = "made-up-password"
 	upstream, _ := fakeUpstream(t)
 	files := gatewayIn(t, upstream, "")
+	files.env = []string{"MANAGEMENT_PASSWORD=" + password}
 	files.withLoginsForKeys(t, upstream)
 	files.login(t, "claude", "one", true)
 	files.login(t, "claude", "two", false)
 	g := files.startServing(t, "house-model", "claude-opus-5-5")
-	eventually(t, "the file watcher runs", func() bool { return strings.Contains(g.log.String(), "file watcher started") })
 	says := func() bool {
 		_, body := g.call(http.MethodPost, "/v1/messages", "client-agent", claudeCall, nil)
 		return strings.Contains(body, everyClaudeLoginIsOff)
@@ -155,9 +163,9 @@ func TestSwitchingTheLastLoginOffAndOnAgain(t *testing.T) {
 	if !strings.Contains(g.log.String(), "proxyconnect") || strings.Contains(g.log.String(), "nvalid bearer") {
 		t.Fatalf("a made-up login must not leave this machine:\n%s", g.log)
 	}
-	files.login(t, "claude", "two", true)
+	g.switchInTheDashboard(password, "claude-two.json", true)
 	eventually(t, "the last login goes off", says, g.log.String)
-	files.login(t, "claude", "one", false)
+	g.switchInTheDashboard(password, "claude-one.json", false)
 	eventually(t, "a login comes back", func() bool { return !says() }, g.log.String)
 }
 
