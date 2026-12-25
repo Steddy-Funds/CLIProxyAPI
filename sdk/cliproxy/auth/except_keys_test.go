@@ -48,7 +48,12 @@ func TestARouteHasNoFallbacksForItsExceptKeys(t *testing.T) {
 			r.loginAs("one", "claude", nil)
 			r.fail["one"] = modelRouteQuotaError()
 		}, []string{"one@" + request.Model}, func(err error) bool { return statusCodeFromError(err) == 429 }},
-		"needs a sign-in": {func(r *modelRouteTest) { r.loginAs("one", "claude", refuseSignIn) }, nil, saysWhyOfClaude},
+		"needs a sign-in": {func(r *modelRouteTest) {
+			r.loginAs("one", "claude", func(auth *Auth) {
+				auth.Metadata = map[string]any{"email": "one@example.com"}
+				refuseSignIn(auth)
+			})
+		}, nil, saysWhyOfClaude},
 		"is switched off": {func(r *modelRouteTest) { r.switchedOff("one", "claude", nil) }, nil, func(err error) bool {
 			off, ok := errors.AsType[*LoginsOff](err)
 			return ok && slices.Equal(off.Providers, []string{"claude"})
