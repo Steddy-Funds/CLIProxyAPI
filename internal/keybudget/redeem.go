@@ -30,6 +30,7 @@ const (
 	attemptsKeptFor    = 35 * 24 * time.Hour
 	attemptsReadBefore = 7
 	attemptsReadAfter  = 35
+	loadingTimeout     = 2 * time.Second
 	savingTimeout      = 5 * time.Second
 	resetReadTimeout   = 15 * time.Second
 	redeemTimeout      = 25 * time.Second
@@ -70,6 +71,8 @@ type Redeemer struct {
 
 	mu       sync.Mutex
 	loaded   bool
+	loading  chan loadedRedemptions
+	patience time.Duration
 	attempts []redemption
 
 	following     sync.Mutex
@@ -102,7 +105,7 @@ type savedRedemptions struct {
 func NewRedeemer(budgets *Budgets, deps RedeemDeps) *Redeemer {
 	ctx, stop := context.WithCancel(context.Background())
 	return &Redeemer{
-		budgets: budgets, deps: deps, claude: newClaudeResets(deps.BaseURL),
+		budgets: budgets, deps: deps, claude: newClaudeResets(deps.BaseURL), patience: loadingTimeout,
 		cleared: map[string]time.Time{}, clearedByLook: map[string]time.Time{}, ctx: ctx, stop: stop,
 	}
 }
@@ -613,22 +616,62 @@ func (r *Redeemer) zone() *time.Location {
 	return time.UTC
 }
 
+type loadedRedemptions struct {
+	attempts []redemption
+	err      error
+}
+
+var (
+	errStoreSilent = errors.New("the store doesn't answer")
+	errStoreBroke  = errors.New("the store broke down")
+)
+
 func (r *Redeemer) loadLocked(now time.Time) error {
 	if r.loaded {
 		return nil
 	}
+	var read loadedRedemptions
+	if r.loading == nil {
+		r.loading = make(chan loadedRedemptions, 1)
+		go loadRedemptions(r.budgets.Neighbours().Store, dayOf(now, r.zone()), r.loading)
+		limit := time.NewTimer(r.patience)
+		defer limit.Stop()
+		select {
+		case read = <-r.loading:
+		case <-limit.C:
+			return errStoreSilent
+		}
+	} else {
+		select {
+		case read = <-r.loading:
+		default:
+			return errStoreSilent
+		}
+	}
+	r.loading = nil
+	if read.err != nil {
+		return read.err
+	}
+	r.attempts, r.loaded = read.attempts, true
+	return nil
+}
+
+func loadRedemptions(store Store, today time.Time, answer chan<- loadedRedemptions) {
+	read := loadedRedemptions{err: errStoreBroke}
+	defer func() {
+		_ = recover()
+		answer <- read
+	}()
 	var attempts []redemption
-	store := r.budgets.Neighbours().Store
-	today := dayOf(now, r.zone())
 	for days := -attemptsReadBefore; days <= attemptsReadAfter; days++ {
 		var saved savedRedemptions
 		if _, err := store.Load(redeemKey(today.AddDate(0, 0, days).Format(time.DateOnly)), &saved); err != nil {
-			return err
+			read.err = err
+			return
 		}
 		attempts = append(attempts, saved.Attempts...)
 	}
-	r.attempts, r.loaded = attempts, true
-	return nil
+	read = loadedRedemptions{attempts: attempts}
 }
 
 func redeemKey(day string) string { return "redeem:" + day }
