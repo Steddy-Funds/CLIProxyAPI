@@ -880,7 +880,7 @@ func TestAPollGoesByOneMargin(t *testing.T) {
 	r.blocks(1, 28.5, a)
 	r.points(a, 9, 28.5)
 	r.use(a, 28.5, 1)
-	r.next = []float64{1.5, 100}
+	r.next = []float64{1.5, 100, 100, 100}
 	r.poll()
 	r.next = nil
 	if check := r.book.Check("claude"); check.FailingSince.IsZero() || check.Jump == (RateJump{}) {
