@@ -175,6 +175,21 @@ func TestASteerIsUnderWayUntilTheResponseItLeadsToEnds(t *testing.T) {
 	child.wantUnderWay(t, "after that response", 0)
 }
 
+func TestASteerThatFailsIsNoLongerUnderWay(t *testing.T) {
+	child := &turnCap{}
+	g := gatewayOfAChild(t, true, child, &childAccess{}, "steered-child-fails")
+	g.refuse = map[int]string{2: `{"type":"response.steer.failed","steer":{"id":"s1","previous_response_id":"r1","input":[]},"error":{"code":"response_not_found","message":"made up"}}`}
+	conn := g.connect()
+	g.send(conn, "main")
+	g.wantNext(conn, "response.created")
+	g.sendRaw(conn, `{"type":"response.steer","previous_response_id":"r1","input":[]}`)
+	child.wantAsked(t, 2)
+	g.finish <- struct{}{}
+	g.wantNext(conn, "response.completed")
+	g.wantNext(conn, "response.steer.failed")
+	child.wantUnderWay(t, "after the steer failed", 0)
+}
+
 func TestATurnTheProviderRefusesIsNoLongerUnderWay(t *testing.T) {
 	child := &turnCap{}
 	g := gatewayOfAChild(t, true, child, &childAccess{}, "steered-child-refused")
