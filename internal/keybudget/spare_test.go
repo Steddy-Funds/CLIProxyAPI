@@ -172,6 +172,46 @@ func TestALoginLessPotIsUsedUpAndExpectsNothing(t *testing.T) {
 	}
 }
 
+func TestDollarsWithoutAPaceAreNotSpare(t *testing.T) {
+	b := newSpareBench(t)
+	b.pot.state = PotState{Known: true, Servable: true, USD: open}
+	b.tick(noon)
+	if status := b.status(noon); status.Open || status.EarliestOpenAt != nil || *status.USDExpected != 0 {
+		t.Errorf("opened: %+v", status)
+	}
+
+	b = newSpareBench(t)
+	b.fill(open, noon)
+	b.pot.state.PaceUSDPerHour = 0
+	if b.c.Spare("claude", noon) {
+		t.Error("a call is served")
+	}
+	b = newSpareBench(t)
+	b.fill(open, noon)
+	b.pot.state.PaceUSDPerHour = 0
+	b.tick(noon.Add(time.Second))
+	if status := b.status(noon.Add(time.Second)); status.Open {
+		t.Errorf("stays open with no caller: %+v", status)
+	}
+}
+
+func TestSpareThatNeverOpensExpectsNothing(t *testing.T) {
+	for name, pot := range map[string]PotState{
+		"no login ever serves":               {Known: true, USD: open, CapUSD: 12 * pace, PaceUSDPerHour: pace},
+		"the pot never holds enough to open": {Known: true, Servable: true, USD: keep, CapUSD: open - 1, PaceUSDPerHour: pace},
+	} {
+		b := newSpareBench(t)
+		b.pot.state = pot
+		b.tick(noon)
+		if status := b.status(noon); status.Open || *status.USDExpected != 0 || status.EarliestOpenAt != nil {
+			t.Errorf("%s: %+v", name, status)
+		}
+		if item := b.c.Forecast(48, noon).Providers[0]; *item.SpareNowUSD != 0 || *item.SpareExpectedUSD != 0 || item.SpareOpensAt != nil {
+			t.Errorf("%s: expects $%v at %v", name, *item.SpareExpectedUSD, item.SpareOpensAt)
+		}
+	}
+}
+
 func TestSpareIsClosedWithoutAStoreOrNeighbours(t *testing.T) {
 	b := newSpareBench(t)
 	b.fill(open, noon)

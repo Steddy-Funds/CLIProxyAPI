@@ -74,7 +74,7 @@ func (c *Control) Spare(provider string, now time.Time) bool {
 	if !view.known {
 		return false
 	}
-	if view.anyPace() && view.pot.USD > view.closesAtUSD {
+	if view.isAboveTheKeep() {
 		return true
 	}
 	c.spare.mu.Lock()
@@ -141,6 +141,8 @@ func (c *Control) freshLevels(provider string, now time.Time) bool {
 }
 
 func (v potView) anyPace() bool { return v.pot.PaceUSDPerHour > 0 }
+
+func (v potView) isAboveTheKeep() bool { return v.anyPace() && v.pot.USD > v.closesAtUSD }
 
 func (v potView) whoDrainedIt() string {
 	limitedKeysDrainIt := v.anyPace() && v.pot.LimitedUSDLastHour > v.pot.PaceUSDPerHour
@@ -236,11 +238,11 @@ func (s spareSpell) step(view potView, now time.Time) spareSpell {
 		s.unservedSince = now
 	}
 	switch {
-	case s.Open && view.pot.USD <= view.closesAtUSD:
+	case s.Open && !view.isAboveTheKeep():
 		return s.close(view.whoDrainedIt(), now)
 	case s.Open && !view.pot.Servable && now.Sub(s.unservedSince) >= closesWhenUnservedFor:
 		return s.close(ClosedUsed, now)
-	case !s.Open && view.pot.Servable && view.anyPace() && view.pot.USD >= view.opensAtUSD && view.pot.USD > view.closesAtUSD && view.waits(s, now) == 0:
+	case !s.Open && view.pot.Servable && view.isAboveTheKeep() && view.pot.USD >= view.opensAtUSD && view.waits(s, now) == 0:
 		opened := *At(now)
 		if sharesATime := !opened.After(s.Since); sharesATime {
 			opened = s.Since.Add(time.Second)
