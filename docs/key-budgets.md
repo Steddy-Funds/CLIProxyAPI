@@ -151,8 +151,9 @@ They hold with `enforce: off` too, and count nowhere as a refusal of the parent'
 stored child keys can't be read, their calls get a `503` and `problems` says
 `child_keys_not_loaded`.
 
-An expired key stays known as ended for 35 days. When the store is lost, send the same
-`PUT` again: the key works as before, and its use starts at 0 with a new `counting_since`.
+An expired key stays known as ended for 35 days, counted from its last `PUT` when that is
+later. When the store is lost, send the same `PUT` again: the key works as before, and its
+use starts at 0 with a new `counting_since`.
 
 A gateway from before this setting refuses the whole block, so set `may-have-children` after the
 update, and take it out before you go back to one.

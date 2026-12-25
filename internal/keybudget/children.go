@@ -106,6 +106,7 @@ type childRecord struct {
 	unpriced      []string
 	refused       int64
 	countingSince time.Time
+	lastPut       time.Time
 
 	lastChange uint64
 	unsaved    bool
@@ -119,6 +120,7 @@ type storedChild struct {
 	ExpiresAt     time.Time `json:"expires_at"`
 	Ended         bool      `json:"ended"`
 	CountingSince time.Time `json:"counting_since"`
+	LastPut       time.Time `json:"last_put"`
 
 	USD          float64  `json:"usd"`
 	Calls        int64    `json:"calls"`
@@ -168,7 +170,7 @@ func (c *ChildKeys) Put(child Child, keySHA256 [sha256.Size]byte, now time.Time)
 		c.byID[child.ID], c.idOf[keySHA256] = known, child.ID
 		c.unsavedIndex = true
 	}
-	known.child = child.copy()
+	known.child, known.lastPut = child.copy(), now
 	c.changed(known)
 	return known.usd, nil
 }
@@ -202,6 +204,12 @@ func (c *ChildKeys) canTell() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.usable || len(c.parents) == 0
+}
+
+func (c *ChildKeys) hasParents() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.parents) > 0
 }
 
 func (c *ChildKeys) inUse() bool {
@@ -375,7 +383,7 @@ func readChild(ctx context.Context, client kvstore.KVClient, id string) (*childR
 			ID: id, Parent: stored.Parent, Label: stored.Label,
 			CapUSD: stored.CapUSD, ExpiresAt: stored.ExpiresAt, Ended: stored.Ended,
 		},
-		keySHA256: hash, countingSince: stored.CountingSince,
+		keySHA256: hash, countingSince: stored.CountingSince, lastPut: stored.LastPut,
 		usd: stored.USD, unpriced: stored.Unpriced, refused: stored.Refused,
 		tokens: Tokens{
 			Calls: stored.Calls, Failed: stored.Failed, Uncached: stored.Uncached, CacheRead: stored.CacheRead,
@@ -390,7 +398,7 @@ func (r *childRecord) stored() storedChild {
 	return storedChild{
 		Parent: child.Parent, Label: child.Label, KeySHA256: hex.EncodeToString(r.keySHA256[:]),
 		CapUSD: child.CapUSD, ExpiresAt: child.ExpiresAt, Ended: child.Ended,
-		CountingSince: r.countingSince, USD: r.usd, Unpriced: slices.Clone(r.unpriced), Refused: r.refused,
+		CountingSince: r.countingSince, LastPut: r.lastPut, USD: r.usd, Unpriced: slices.Clone(r.unpriced), Refused: r.refused,
 		Calls: tokens.Calls, Failed: tokens.Failed, Uncached: tokens.Uncached, CacheRead: tokens.CacheRead,
 		CacheWrite5m: tokens.CacheWrite5m, CacheWrite1h: tokens.CacheWrite1h, Output: tokens.Output,
 		Unclassified: tokens.Unclassified, WebSearches: tokens.WebSearches,
@@ -398,7 +406,11 @@ func (r *childRecord) stored() storedChild {
 }
 
 func (r *childRecord) keptFor(now time.Time) time.Duration {
-	return min(r.child.ExpiresAt.Sub(now), longestChildTTL) + keepFor
+	from := r.child.ExpiresAt
+	if r.lastPut.After(from) {
+		from = r.lastPut
+	}
+	return min(from.Sub(now), longestChildTTL) + keepFor
 }
 
 func (r *childRecord) forgottenAt(now time.Time) bool { return r.keptFor(now) <= 0 }
@@ -425,6 +437,7 @@ func (c *ChildKeys) save(ctx context.Context, now time.Time, wanted func(id stri
 	if err := c.load(ctx, now); err != nil {
 		return err
 	}
+	c.forgetOld(now)
 	if c.store == nil {
 		return nil
 	}
@@ -450,9 +463,23 @@ func (c *ChildKeys) save(ctx context.Context, now time.Time, wanted func(id stri
 		}
 	}
 	if syncer, ok := client.(interface{ KVSync(context.Context) error }); ok && durably && failed == nil {
-		return syncer.KVSync(ctx)
+		if failed = syncer.KVSync(ctx); failed != nil {
+			c.markUnsaved(ids != nil, slices.Collect(maps.Keys(records)))
+		}
 	}
 	return failed
+}
+
+func (c *ChildKeys) forgetOld(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, known := range c.byID {
+		if known.forgottenAt(now) {
+			delete(c.byID, id)
+			delete(c.idOf, known.keySHA256)
+			c.unsavedIndex = true
+		}
+	}
 }
 
 func setChildValue(ctx context.Context, client kvstore.KVClient, key string, value any, ttl time.Duration) error {
@@ -478,12 +505,6 @@ func (c *ChildKeys) takeUnsaved(client kvstore.KVClient, now time.Time, wanted f
 	c.unsavedIndex = c.unsavedIndex || anotherStore
 	records, ttls = map[string]storedChild{}, map[string]time.Duration{}
 	for id, known := range c.byID {
-		if known.forgottenAt(now) {
-			delete(c.byID, id)
-			delete(c.idOf, known.keySHA256)
-			c.unsavedIndex = true
-			continue
-		}
 		known.unsaved = known.unsaved || anotherStore
 		if known.unsaved && wanted(id) {
 			records[id], ttls[id] = known.stored(), known.keptFor(now)

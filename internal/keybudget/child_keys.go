@@ -111,7 +111,7 @@ func (b *Budgets) findChild(keySHA256 [sha256.Size]byte) (child Child, parentKey
 		return Child{}, "", ChildUnknown, nil
 	}
 	names := b.names.Load()
-	if names == nil || !b.children.canTell() {
+	if b.children.hasParents() && names == nil || !b.children.canTell() {
 		return Child{}, "", ChildUnknown, ErrChildKeysNotLoaded
 	}
 	child, state = b.children.Find(keySHA256, b.now())
@@ -128,20 +128,24 @@ func (b *Budgets) findChild(keySHA256 [sha256.Size]byte) (child Child, parentKey
 	return Child{}, "", ChildUnknown, nil
 }
 
-func (b *Budgets) parentOf(principal string) (name string, refusal *APIError) {
+func (b *Budgets) parentOf(principal string) (name string, current *state, refusal *APIError) {
 	if b != nil {
-		if current := b.state.Load(); current != nil {
-			name = b.names.Load().Of(principal)
+		if current = b.state.Load(); current != nil {
+			names := b.names.Load()
+			if names == nil && b.children.hasParents() {
+				return "", nil, refuse(CodeNotReady, "The names of the keys can't be read yet.")
+			}
+			name = names.Of(principal)
 			if current.keys[name].MayHaveChildren {
-				return name, nil
+				return name, current, nil
 			}
 		}
 	}
-	return "", refuse(CodeNoChildKeys, "This key may not have child keys.")
+	return "", nil, refuse(CodeNoChildKeys, "This key may not have child keys.")
 }
 
 func (b *Budgets) PutChildKey(ctx context.Context, principal string, child Child, keySHA256 [sha256.Size]byte) (ChildKeyAnswer, *APIError) {
-	parent, refusal := b.parentOf(principal)
+	parent, _, refusal := b.parentOf(principal)
 	if refusal != nil {
 		return ChildKeyAnswer{}, refusal
 	}
@@ -149,7 +153,8 @@ func (b *Budgets) PutChildKey(ctx context.Context, principal string, child Child
 	child.Parent, child.Label = parent, hideKeys(child.Label, b.clientKeys.Load())
 	used, err := b.children.Put(child, keySHA256, now)
 	if err == nil {
-		err = b.children.SaveNow(ctx, child.ID, now)
+		evenIfTheCallerHangsUp := context.WithoutCancel(ctx)
+		err = b.children.SaveNow(evenIfTheCallerHangsUp, child.ID, now)
 	}
 	switch {
 	case errors.Is(err, ErrChildOfAnotherKey):
@@ -171,7 +176,7 @@ func hideKeys(text string, clientKeys *[]string) string {
 }
 
 func (b *Budgets) ChildKeys(ctx context.Context, principal, cursor string) (ChildKeysAnswer, *APIError) {
-	parent, refusal := b.parentOf(principal)
+	parent, current, refusal := b.parentOf(principal)
 	if refusal != nil {
 		return ChildKeysAnswer{}, refusal
 	}
@@ -181,7 +186,7 @@ func (b *Budgets) ChildKeys(ctx context.Context, principal, cursor string) (Chil
 		return ChildKeysAnswer{}, refuse(CodeNotReady, "The child keys can't be read yet.")
 	}
 	b.waitForTheWholeDay(ctx, now)
-	today := usageOf(b.ledger.ByKey(b.state.Load().midnight(now), now)[parent])
+	today := usageOf(b.ledger.ByKey(current.midnight(now), now)[parent])
 	return ChildKeysAnswer{Now: now.UTC(), Next: next, Parent: ChildKeysParent{UsedUSDToday: today.USD}, Keys: keys}, nil
 }
 
