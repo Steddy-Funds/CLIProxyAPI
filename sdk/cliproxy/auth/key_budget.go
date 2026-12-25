@@ -235,6 +235,9 @@ func budgetViewFromContext(ctx context.Context) *View {
 }
 
 func (m *Manager) admitToBudget(ctx context.Context, providers []string) (context.Context, View, error) {
+	if err := m.admitChild(ctx, providers); err != nil {
+		return ctx, View{}, err
+	}
 	budget := m.activeKeyBudget()
 	if budget == nil {
 		return ctx, View{}, nil
@@ -242,12 +245,7 @@ func (m *Manager) admitToBudget(ctx context.Context, providers []string) (contex
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	canonical := make([]string, 0, len(providers))
-	for _, provider := range providers {
-		if provider = canonicalSchedulingProvider(provider); provider != "" && !slices.Contains(canonical, provider) {
-			canonical = append(canonical, provider)
-		}
-	}
+	canonical := canonicalProviders(providers)
 	var view View
 	var denied *BudgetDenied
 	if request, ok := ctx.Value(budgetRequestContextKey{}).(*budgetRequest); ok {
@@ -299,23 +297,28 @@ func (m *Manager) AdmitPluginExecutor(ctx context.Context, executorID string) er
 
 func (m *Manager) admitRequestToBudget(ctx context.Context, steps []modelRouteStep, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (context.Context, View, error) {
 	if m.activeKeyBudget() == nil {
-		return ctx, View{}, nil
+		return ctx, View{}, m.admitChild(ctx, providersOf(steps))
 	}
 	return m.admitStepsToBudget(WithBudgetModel(ctx, requestedModelAliasFromOptions(opts, req.Model)), steps, opts)
 }
 
 func (m *Manager) admitStepsToBudget(ctx context.Context, steps []modelRouteStep, opts cliproxyexecutor.Options) (context.Context, View, error) {
-	if m.activeKeyBudget() == nil {
-		return ctx, View{}, nil
+	providers := providersOf(steps)
+	if err := m.admitChild(ctx, providers); err != nil || m.activeKeyBudget() == nil {
+		return ctx, View{}, err
 	}
 	if off := m.everyLoginOff(ctx, steps, opts); off != nil {
 		return ctx, View{}, off
 	}
+	return m.admitToBudget(ctx, providers)
+}
+
+func providersOf(steps []modelRouteStep) []string {
 	providers := make([]string, len(steps))
 	for i, step := range steps {
 		providers[i] = step.provider
 	}
-	return m.admitToBudget(ctx, providers)
+	return providers
 }
 
 func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
