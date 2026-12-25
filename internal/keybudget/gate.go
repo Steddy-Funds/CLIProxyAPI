@@ -417,11 +417,14 @@ func (r request) refusedWhole(policy *policy, p *provider, b *book, name string,
 	case !p.pot.Closed && left > 0, r.extraUSD > 0:
 		return nil
 	}
-	opens := p.pot.opensAt(left, b.pace, now)
-	if b.pace.usdPerHour <= 0 {
-		opens = b.nextReset(now)
+	if b.pace.usdPerHour > 0 {
+		return refusalOf(r.standing, name, auth.BudgetReasonPace, p.pot.opensAt(left, b.pace, now), now)
 	}
-	return refusalOf(r.standing, name, auth.BudgetReasonPace, opens, now)
+	reason := auth.BudgetReasonPace
+	if slices.ContainsFunc(b.logins, loginBook.owesAGuarantee) {
+		reason = auth.BudgetReasonHold
+	}
+	return refusalOf(r.standing, name, reason, b.freesUpAt(now, policy.zone), now)
 }
 
 func (r request) withhold(policy *policy, b *book, name string, now time.Time, withheld map[string]*auth.BudgetDenied) {
@@ -431,11 +434,7 @@ func (r request) withhold(policy *policy, b *book, name string, now time.Time, w
 	place := b.place(r.name)
 	for _, login := range b.logins {
 		if w, yes := login.withholds(place); yes {
-			opens := dayAfter(now, policy.zone)
-			if w.resetsAt.Before(opens) {
-				opens = w.resetsAt
-			}
-			withheld[login.authID] = refusalOf(r.standing, name, auth.BudgetReasonHold, opens, now)
+			withheld[login.authID] = refusalOf(r.standing, name, auth.BudgetReasonHold, w.freesUpAt(now, policy.zone), now)
 		}
 	}
 }
@@ -457,11 +456,11 @@ func (b *book) place(key string) int {
 	return slices.IndexFunc(b.guarantees, func(o owed) bool { return o.key == key })
 }
 
-func (b *book) nextReset(now time.Time) time.Time {
+func (b *book) freesUpAt(now time.Time, zone *time.Location) time.Time {
 	next := now.Add(week)
 	for _, login := range b.logins {
-		if login.week.known && login.week.resetsAt.Before(next) {
-			next = login.week.resetsAt
+		if opens := login.week.freesUpAt(now, zone); login.week.known && opens.Before(next) {
+			next = opens
 		}
 	}
 	return next

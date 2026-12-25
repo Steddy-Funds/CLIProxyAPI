@@ -36,7 +36,7 @@ func (o owed) needUntil(reset, now time.Time, zone *time.Location) float64 {
 	midnight := dayAfter(now, zone)
 	need := max(0, o.day-o.today)
 	if reset.Before(midnight) {
-		need *= float64(reset.Sub(now)) / float64(midnight.Sub(now))
+		need = min(need, o.day*float64(reset.Sub(now))/float64(midnight.Sub(dayOf(now, zone))))
 	}
 	for midnight.Before(reset) {
 		next := dayAfter(midnight, zone)
@@ -185,6 +185,17 @@ func placeHolds(logins []loginBook, guarantees []owed, margin, cushion float64, 
 		}
 	}
 	return short
+}
+
+func (l loginBook) owesAGuarantee() bool {
+	return l.week.heldAll() > 0 || l.week.emptyWhileOwedAbove(len(l.week.unmet))
+}
+
+func (w window) freesUpAt(now time.Time, zone *time.Location) time.Time {
+	if nextDay := dayAfter(now, zone); w.left > 0 && nextDay.Before(w.resetsAt) {
+		return nextDay
+	}
+	return w.resetsAt
 }
 
 func (l loginBook) withholds(place int) (window, bool) {

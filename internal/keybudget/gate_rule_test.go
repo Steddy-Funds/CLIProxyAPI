@@ -58,13 +58,43 @@ func (r *plainRule) usedToday(key int) (usd float64) {
 	return usd
 }
 
+func (r *plainRule) lengthOfToday() (hours float64) {
+	for hour := -30; hour < 30; hour++ {
+		if r.now.Add(time.Duration(hour)*time.Hour).In(r.place).YearDay() == r.now.In(r.place).YearDay() {
+			hours++
+		}
+	}
+	return hours
+}
+
+func (r *plainRule) nothingIsFree() (nothing, owed bool) {
+	for _, login := range r.logins {
+		keptOnIt := 0.0
+		for i, kept := range login.kept {
+			keptOnIt += kept
+			owed = owed || kept > 0 || login.owedBy[i]
+		}
+		if keptOnIt > 0 {
+			keptOnIt += 2 * min(1, float64(login.hoursToReset)/24)
+		}
+		if login.free || login.left-keptOnIt > 0 {
+			return false, false
+		}
+	}
+	return true, owed
+}
+
 func (r *plainRule) walkTheHours(dayOfHour []int, hoursInDay map[int]int, key, hours int) float64 {
 	daily, weekly := r.promised(key)
 	today := dayOfHour[0]
 	needed := 0.0
+	leftOfToday := max(0, daily-r.usedToday(key))
+	if hours < hoursInDay[today] {
+		leftOfToday = min(leftOfToday, daily*float64(hours)/r.lengthOfToday())
+	}
 	for hour := range hours {
 		if day := dayOfHour[hour]; day == today {
-			needed += max(0, daily-r.usedToday(key)) / float64(hoursInDay[day])
+			needed += leftOfToday / float64(min(hours, hoursInDay[day]))
 		} else {
 			needed += daily / float64(hoursInDay[day])
 		}
@@ -159,6 +189,9 @@ func (r *plainRule) refusedOutright(key int) string {
 		return ""
 	case r.potIsOpen && r.potUSD > 0 || r.extra > 0:
 		return ""
+	}
+	if nothing, owed := r.nothingIsFree(); nothing && owed {
+		return "hold"
 	}
 	return "pace"
 }
@@ -275,7 +308,7 @@ func TestEveryDecisionMatchesThePlainRule(t *testing.T) {
 			}
 		}
 	}
-	for _, outcome := range []string{"refused ", "refused pace", "refused spare", "held"} {
+	for _, outcome := range []string{"refused ", "refused pace", "refused spare", "refused hold", "held"} {
 		if outcomes[outcome] < ruleCases(t)/50 {
 			t.Errorf("the cases barely reach %q: %v", outcome, outcomes)
 		}

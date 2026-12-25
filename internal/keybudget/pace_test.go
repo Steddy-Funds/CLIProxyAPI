@@ -181,12 +181,11 @@ func TestTheEvenPaceEndsAtZeroAtTheReset(t *testing.T) {
 	for name, week := range map[string]struct {
 		logins        []gateLogin
 		prodUSDPerDay float64
-		mayBeLeft     float64
-	}{
-		"one login":   {oneLogin, 10, 0.01},
-		"four logins": {fourLogins, 10, 0.01},
-		"one login, its guarantee kept to the end":     {oneLogin, 0, 0.5},
-		"four logins, their guarantee kept to the end": {fourLogins, 0, 0.5},
+			}{
+		"one login":   {oneLogin, 10},
+		"four logins": {fourLogins, 10},
+		"one login, its guarantee unused":     {oneLogin, 0},
+		"four logins, their guarantee unused": {fourLogins, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ends := burnToTheResets(t, beforeTheClocksGoBack, slices.Clone(week.logins), week.prodUSDPerDay)
@@ -195,7 +194,7 @@ func TestTheEvenPaceEndsAtZeroAtTheReset(t *testing.T) {
 			}
 			for _, end := range ends {
 				t.Logf("%s: %.4f%% is left", end.reset.Format(time.RFC3339), end.left)
-				if end.left > week.mayBeLeft {
+				if end.left > 0.01 {
 					t.Errorf("%s: %.4f%% is left at the reset", end.reset.Format(time.RFC3339), end.left)
 				}
 			}

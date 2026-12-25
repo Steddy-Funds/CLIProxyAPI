@@ -1,0 +1,397 @@
+package keybudget
+
+import (
+	"bytes"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
+)
+
+const fiftyCallers = 50
+
+var gateNoon = time.Date(2026, 12, 25, 17, 0, 0, 0, time.UTC)
+
+func halfUsed(id, provider string) gateLogin {
+	return gateLogin{id: id, provider: provider, used: 50, resets: gateNoon.Add(4 * 24 * time.Hour), rate: 10}
+}
+
+func servedTogether(bench *gateBench, key string, provider func(caller int) string) []auth.View {
+	var mu sync.Mutex
+	var served []auth.View
+	var all sync.WaitGroup
+	start := make(chan struct{})
+	for caller := range fiftyCallers {
+		all.Go(func() {
+			<-start
+			if view, denied := bench.gate.Admit(key, []string{provider(caller)}, gateNoon); denied == nil {
+				mu.Lock()
+				served = append(served, view)
+				mu.Unlock()
+			}
+		})
+	}
+	close(start)
+	all.Wait()
+	return served
+}
+
+func onlyClaude(int) string { return "claude" }
+
+func TestSpareCallsAtOnceStopAtTheKeepLine(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 10.0, 0.0), gateKey("swarm", "limited"), gateKey("long", "spare"))
+	const keepUSD, callUSD = 40, 2
+	bench.ledger.recent["long"] = callUSD
+	bench.controls.spare = func(provider string, now time.Time) bool {
+		return bench.gate.Pot(provider, now).USD > keepUSD
+	}
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.setPot("claude", keepUSD+5*callUSD, gateNoon)
+	served := servedTogether(bench, "long", onlyClaude)
+	if len(served) != 5 {
+		t.Errorf("%d of %d calls were served, and 5 fit above the keep line", len(served), fiftyCallers)
+	}
+	for _, view := range served {
+		view.End()
+	}
+	if usd := bench.gate.Pot("claude", gateNoon).USD; !near2(usd, keepUSD+5*callUSD, 1e-6) {
+		t.Errorf("the pot has %v after every call ended", usd)
+	}
+}
+
+func TestCallsAtOnceShareTheLastDollars(t *testing.T) {
+	for name, test := range map[string]struct {
+		potUSD, extraUSD float64
+		provider         func(int) string
+		most             int
+	}{
+		"of the pot":                  {potUSD: 6, provider: onlyClaude, most: 3},
+		"of the extras":               {extraUSD: 6, provider: onlyClaude, most: 3},
+		"of the extras of two logins": {extraUSD: 6, provider: func(i int) string { return []string{"claude", "codex"}[i%2] }, most: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+			bench.ledger.recent["swarm"] = 2
+			bench.controls.extra = test.extraUSD
+			bench.read(gateNoon, halfUsed("a", "claude"), halfUsed("b", "codex"))
+			bench.setPot("claude", test.potUSD, gateNoon)
+			bench.setPot("codex", 0, gateNoon)
+			if served := servedTogether(bench, "swarm", test.provider); len(served) != test.most {
+				t.Errorf("%d calls were served on dollars for %d", len(served), test.most)
+			}
+		})
+	}
+}
+
+func TestThePotCountsMeteredDollarsAndAGuaranteeListedOnes(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 30.0, 0.0), gateKey("swarm", "limited"), gateKey("team", "limited", "claude", 10.0, 0.0))
+	bench.ledger.cacheReadsCountHalf = true
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.setPot("claude", 50, gateNoon)
+	spent := func(key string, usd float64) float64 {
+		before := bench.gate.Pot("claude", gateNoon)
+		bench.ledger.spend(key, "claude", usd, gateNoon)
+		bench.gate.write("claude", gateNoon)
+		return before.USD - bench.gate.Pot("claude", gateNoon).USD
+	}
+	if paid := spent("swarm", 8); !near2(paid, 4, 1e-6) {
+		t.Errorf("8 listed dollars, half of them metered, cost the pot %v", paid)
+	}
+	if last := bench.gate.Pot("claude", gateNoon).LimitedUSDLastHour; !near2(last, 4, 1e-6) {
+		t.Errorf("the last hour shows %v", last)
+	}
+	if paid := spent("team", 10); paid != 0 {
+		t.Errorf("a key inside its guarantee cost the pot %v", paid)
+	}
+	if paid := spent("team", 6); !near2(paid, 3, 1e-6) {
+		t.Errorf("6 listed dollars past the guarantee cost the pot %v", paid)
+	}
+	spent("prod", 12)
+	guarantees := bench.gate.read("claude", gateNoon).guarantees
+	if left := guarantees[0].leftToday(); left != 18 {
+		t.Errorf("12 listed dollars leave %v of a guarantee of 30", left)
+	}
+}
+
+func TestALoginThatIsSwitchedOffLeavesTheHoldAtTheNextRequest(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 30.0, 0.0), gateKey("me", "free", "claude", 20.0, 0.0), gateKey("swarm", "limited"), gateKey("visitor", "free"))
+	far, near, refillable := halfUsed("far", "claude"), halfUsed("near", "claude"), halfUsed("refillable", "claude")
+	near.resets, refillable.free = far.resets.Add(-24*time.Hour), 1
+	logins := []gateLogin{far, near, refillable}
+	bench.read(gateNoon, logins...)
+	holds := func() (ids []string) {
+		for _, login := range bench.gate.read("claude", gateNoon).logins {
+			if login.week.heldAll() > 0 {
+				ids = append(ids, login.authID)
+			}
+		}
+		return ids
+	}
+	firstKeyIsServed := func() {
+		t.Helper()
+		if view, reason := bench.serves("prod", "claude", gateNoon); reason != "" || len(view.Withheld)+len(view.RefusedProviders) > 0 {
+			t.Errorf("the first key meets a rule: %q %+v", reason, view)
+		}
+	}
+	paceOfAll := bench.gate.Pot("claude", gateNoon).PaceUSDPerHour
+	for _, step := range []struct {
+		id    string
+		off   bool
+		holds string
+	}{
+		{"far", true, "near"}, {"refillable", true, "near"}, {"near", true, ""},
+		{"near", false, "near"}, {"refillable", false, "near"}, {"far", false, "far"},
+	} {
+		bench.disable(step.id, step.off)
+		firstKeyIsServed()
+		if got := strings.Join(holds(), " "); got != step.holds {
+			t.Errorf("%s switched off: %v. The hold is on %q, want %q", step.id, step.off, got, step.holds)
+		}
+	}
+	if pace := bench.gate.Pot("claude", gateNoon).PaceUSDPerHour; pace != paceOfAll {
+		t.Errorf("with every login back the pace is %v, not %v", pace, paceOfAll)
+	}
+
+	bench.disable("far", true)
+	bench.disable("near", true)
+	bench.disable("refillable", true)
+	if _, reason := bench.serves("swarm", "claude", gateNoon); reason != "" {
+		t.Errorf("with every login off the budget refuses with %q in place of today's error", reason)
+	}
+}
+
+func TestGuaranteesAboveThePoolAreFilledInOrderAndShown(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 100.0, 0.0), gateKey("me", "free", "claude", 100.0, 0.0), gateKey("swarm", "limited"))
+	full := func(id string) gateLogin {
+		return gateLogin{id: id, provider: "claude", resets: gateNoon.Add(7 * 24 * time.Hour), rate: 10}
+	}
+	bench.read(gateNoon, full("a"), full("b"))
+	problem := func() bool {
+		var status Status
+		bench.gate.Describe(&status, gateNoon)
+		for _, p := range status.Problems {
+			if p.Code == "guarantees_over_pool" {
+				return true
+			}
+		}
+		return false
+	}
+	bench.gate.Refresh(gateNoon)
+	if problem() {
+		t.Error("a pool that covers every guarantee is shown as a problem")
+	}
+	bench.disable("b", true)
+	b := bench.gate.read("claude", gateNoon)
+	if !problem() {
+		t.Error("a pool too small for the guarantees isn't shown")
+	}
+	if b.short[0] >= b.short[1] {
+		t.Errorf("short by %v: the first key goes first", b.short)
+	}
+	if _, reason := bench.serves("swarm", "claude", gateNoon); reason != auth.BudgetReasonHold {
+		t.Errorf("the limits are gone: %q", reason)
+	}
+	bench.disable("b", false)
+	bench.gate.Refresh(gateNoon)
+	if problem() {
+		t.Error("the problem stays after the login is back")
+	}
+}
+
+func TestAnEmptyLoginThatIsStillOwedRefusesWithAHoldUntilItsReset(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 10.0, 0.0), gateKey("swarm", "limited"), gateKey("visitor", "free"))
+	empty := halfUsed("a", "claude")
+	empty.used = 100
+	bench.read(gateNoon, empty)
+	if _, denied := bench.gate.Admit("swarm", []string{"claude"}, gateNoon); denied == nil || denied.Reason != auth.BudgetReasonHold || !denied.RetryAt.Equal(empty.resets) {
+		t.Errorf("a limited key: %+v", denied)
+	}
+	view, _ := bench.gate.Admit("visitor", []string{"claude"}, gateNoon)
+	if held := view.Withheld["a"]; held == nil || held.Reason != auth.BudgetReasonHold || !held.RetryAt.Equal(empty.resets) {
+		t.Errorf("a key without a guarantee: %+v", held)
+	}
+}
+
+func TestALoginsEmailNeverLeavesTheGate(t *testing.T) {
+	const email = "someone.private@example.com"
+	var logged bytes.Buffer
+	logger := log.StandardLogger()
+	output, level := logger.Out, logger.Level
+	log.SetOutput(&logged)
+	log.SetLevel(log.TraceLevel)
+	defer func() { log.SetOutput(output); log.SetLevel(level) }()
+
+	bench := newGateBench(gateKey("prod", "free", "claude", 900.0, 0.0), gateKey("me", "free", "claude", 900.0, 0.0), gateKey("swarm", "limited"), gateKey("visitor", "free"), gateKey("long", "spare"))
+	login := halfUsed("claude-"+email+".json", "claude")
+	bench.read(gateNoon, login)
+	bench.gate.mu.Lock()
+	bench.gate.levels[0].Index = "7"
+	bench.gate.mu.Unlock()
+	bench.rates.perWeek["7"] = 10
+
+	var shown bytes.Buffer
+	for _, key := range []string{"me", "swarm", "visitor", "long"} {
+		view, denied := bench.gate.Admit(key, []string{"claude"}, gateNoon)
+		for _, held := range view.Withheld {
+			denied = held
+		}
+		if denied == nil {
+			t.Fatalf("%s isn't refused", key)
+		}
+		answer := httptest.NewRecorder()
+		auth.WriteBudgetDenied(answer, httptest.NewRequest(http.MethodPost, "/v1/messages", nil), denied)
+		frame, _ := auth.BudgetDeniedWebsocketFrame(denied)
+		shown.WriteString(denied.Error())
+		shown.Write(answer.Body.Bytes())
+		shown.Write(frame)
+		log.WithError(denied).Warn("refused")
+	}
+	bench.rates.panics = true
+	bench.gate.SetLevels(bench.gate.levels)
+	bench.gate.Refresh(gateNoon)
+	bench.rates.panics = false
+	bench.gate.Refresh(gateNoon)
+	bench.gate.SaveBeforeShutdown(gateNoon)
+	status := Status{Keys: []KeyStatus{{Key: "me"}, {Key: "swarm"}}, Providers: []ProviderStatus{{Provider: "claude", Logins: []LoginStatus{{Index: "7", Login: "s…@example.com"}}}}}
+	bench.gate.Describe(&status, gateNoon)
+	for _, value := range []any{status, bench.feed.events} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shown.Write(raw)
+	}
+	for key, raw := range bench.store.kept {
+		shown.WriteString(key)
+		shown.Write(raw)
+	}
+	for where, text := range map[string]string{"what is shown or stored": shown.String(), "the log": logged.String()} {
+		if text == "" || strings.Contains(text, "private") {
+			t.Errorf("%s: %s", where, text)
+		}
+	}
+}
+
+func TestBrokenPartsServeEveryKeyButSpare(t *testing.T) {
+	stale := gateNoon.Add(-61 * time.Minute)
+	for name, breakIt := range map[string]func(*gateBench){
+		"the levels are stale":         func(b *gateBench) { b.read(stale, halfUsed("a", "claude")) },
+		"there are no levels":          func(b *gateBench) { b.read(gateNoon) },
+		"the rate is unknown":          func(b *gateBench) { b.rates.perWeek = map[string]float64{} },
+		"the ledger panics":            func(b *gateBench) { b.ledger.panics = true },
+		"the rates panic":              func(b *gateBench) { b.rates.panics = true },
+		"the provider isn't ready yet": func(b *gateBench) { b.block.Enforce = config.KeyBudgetEnforceWhenReady },
+		"enforce is off":               func(b *gateBench) { b.block.Enforce = config.KeyBudgetEnforceOff },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bench := newGateBench(gateKey("prod", "free", "claude", 900.0, 0.0), gateKey("me", "free", "claude", 900.0, 0.0), gateKey("swarm", "limited"), gateKey("long", "spare"))
+			bench.controls.spare = func(provider string, now time.Time) bool { return bench.gate.Pot(provider, now).Known }
+			bench.read(gateNoon, halfUsed("a", "claude"))
+			if _, reason := bench.serves("swarm", "claude", gateNoon); reason == "" {
+				t.Fatal("before the fault nothing is refused, so this proves nothing")
+			}
+			breakIt(bench)
+			bench.gate.SetConfig(&bench.block)
+			for _, key := range []string{"prod", "me", "swarm", "someone else", ""} {
+				if view, reason := bench.serves(key, "claude", gateNoon); reason != "" || len(view.Withheld)+len(view.RefusedProviders) > 0 {
+					t.Errorf("key %q: %q %v", key, reason, view.Withheld)
+				}
+			}
+			if _, reason := bench.serves("long", "claude", gateNoon); reason != auth.BudgetReasonSpare {
+				t.Errorf("a spare key: %q", reason)
+			}
+			if bench.gate.HoldsInForce("claude", gateNoon) {
+				t.Error("the flat reserve isn't back")
+			}
+		})
+	}
+}
+
+func TestChangesThatPanicServeTheLimitedKeyAndLeaveTheHolds(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 900.0, 0.0), gateKey("swarm", "limited"), gateKey("visitor", "free"), gateKey("long", "spare"))
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.controls.panics = true
+	if view, reason := bench.serves("swarm", "claude", gateNoon); reason != "" || len(view.Withheld) > 0 {
+		t.Errorf("the limited key: %q %v", reason, view.Withheld)
+	}
+	if _, reason := bench.serves("long", "claude", gateNoon); reason != auth.BudgetReasonSpare {
+		t.Errorf("the spare key: %q", reason)
+	}
+	if held := bench.withheld("visitor", "claude", gateNoon); len(held) != 1 {
+		t.Errorf("what is held for the first key isn't any more: %v", held)
+	}
+}
+
+func TestALostLedgerHoldsTheFullGuaranteeAndStartsAFullPot(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 30.0, 0.0), gateKey("swarm", "limited"))
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.ledger.spend("prod", "claude", 30, gateNoon)
+	bench.setPot("claude", 0, gateNoon)
+	held := bench.heldOn("a", gateNoon)
+	bench.ledger.uses, bench.store.kept, bench.store.broken = nil, nil, errors.New("unreadable")
+	bench.restart().read(gateNoon, halfUsed("a", "claude"))
+	if pot := bench.gate.Pot("claude", gateNoon); !pot.Known || pot.USD != pot.CapUSD {
+		t.Errorf("the pot: %+v", pot)
+	}
+	if after := bench.heldOn("a", gateNoon); after <= held {
+		t.Errorf("held %v%% with the ledger and %v%% without", held, after)
+	}
+}
+
+func TestARestartKeepsThePotAndTheRefusals(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.setPot("claude", 0, gateNoon)
+	if _, reason := bench.serves("swarm", "claude", gateNoon); reason != auth.BudgetReasonPace {
+		t.Fatalf("an empty pot: %q", reason)
+	}
+	before := bench.gate.Pot("claude", gateNoon)
+	bench.gate.SaveBeforeShutdown(gateNoon)
+	bench.restart().read(gateNoon, halfUsed("a", "claude"))
+	if after := bench.gate.Pot("claude", gateNoon); after != before {
+		t.Errorf("before %+v, after %+v", before, after)
+	}
+	bench.gate.Refresh(gateNoon)
+	status := Status{Keys: []KeyStatus{{Key: "swarm"}}}
+	bench.gate.Describe(&status, gateNoon)
+	if status.Keys[0].Refused.Pace != 1 {
+		t.Errorf("refused: %+v", status.Keys[0].Refused)
+	}
+}
+
+type lateLedger struct {
+	*gateLedger
+	loaded bool
+}
+
+func (l *lateLedger) Loaded() (bool, int) { return l.loaded, 0 }
+
+func TestALedgerThatIsReadLateDoesntEmptyThePot(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+	late := &lateLedger{gateLedger: bench.ledger}
+	bench.gate = NewGate(&bench.block, Deps{}, Neighbours{Ledger: late, Rates: bench.rates, Store: bench.store})
+	bench.gate.SetControls(bench.controls)
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.gate.Refresh(gateNoon)
+	full := bench.gate.Pot("claude", gateNoon).USD
+
+	bench.ledger.spend("swarm", "claude", 25, gateNoon.Add(-time.Hour))
+	late.loaded = true
+	bench.gate.Refresh(gateNoon)
+	if usd := bench.gate.Pot("claude", gateNoon).USD; usd != full {
+		t.Errorf("use from before the start took the pot from %v to %v", full, usd)
+	}
+	bench.ledger.spend("swarm", "claude", 5, gateNoon)
+	bench.gate.Refresh(gateNoon)
+	if usd := bench.gate.Pot("claude", gateNoon).USD; !near2(usd, full-5, 1e-6) {
+		t.Errorf("5 new dollars took the pot from %v to %v", full, usd)
+	}
+}
