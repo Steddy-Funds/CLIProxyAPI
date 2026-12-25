@@ -2914,6 +2914,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		if !isDisabled {
 			clearTOSViolationMetadata(auth)
 			clearClaudeAccountOnHoldMetadata(auth)
+			forgetRefusedSignIn(auth, now)
 		}
 		if isDisabled {
 			// A disabled credential (operator action or terminal TOS) stays

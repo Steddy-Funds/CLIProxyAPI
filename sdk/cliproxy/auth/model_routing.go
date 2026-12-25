@@ -85,7 +85,7 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 		m.addModelToPlan(&plan, model, registered, target.Providers)
 	}
 	switchedOn := slices.DeleteFunc(slices.Clone(plan.steps), func(step modelRouteStep) bool {
-		return m.everyLoginOff(ctx, []modelRouteStep{step}, opts) != nil
+		return len(m.disabledLoginsOf(ctx, step, opts).providers) > 0
 	})
 	if len(switchedOn) > 0 {
 		plan.steps = switchedOn
@@ -111,7 +111,7 @@ func (m *Manager) addModelToPlan(plan *modelRoutePlan, model string, registered,
 	before := len(plan.steps)
 	plan.addModel(model, registered, allowlist)
 	if len(plan.steps) == before {
-		plan.addModel(model, m.switchedOffProviders(model, allowlist), allowlist)
+		plan.addModel(model, m.disabledLogins(model, func(auth *Auth) bool { return allowsProvider(allowlist, auth) }).providers, allowlist)
 	}
 }
 
