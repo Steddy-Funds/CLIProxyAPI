@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -64,46 +65,60 @@ const (
 	signInRefused
 )
 
-func whyLoginIsBlocked(ctx context.Context, auth *Auth, model string, now time.Time, opts cliproxyexecutor.Options) (whyBlocked, time.Time) {
+type loginBlock struct {
+	why      whyBlocked
+	opens    time.Time
+	toldWhen bool
+}
+
+func whyLoginIsBlocked(ctx context.Context, auth *Auth, model string, now time.Time, opts cliproxyexecutor.Options) loginBlock {
 	if auth.AuthKind() == AuthKindAPIKey || !isLoginProvider(canonicalSchedulingProvider(auth.Provider)) {
-		return notNamed, time.Time{}
+		return loginBlock{}
 	}
 	if hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn && !auth.HasValidAccessToken(now) {
-		return signInRefused, time.Time{}
+		return loginBlock{why: signInRefused}
 	}
 	const evenWithAnExpiredToken = true
 	_, reason, opens := isAuthBlockedForModelWithOptions(ctx, auth, model, now, evenWithAnExpiredToken, opts.Headers)
-	if reason == blockReasonCooldown && opens.After(now) && providerSaysUsedUp(auth, model, now) {
-		return limitUsedUp, opens
-	}
-	return notNamed, time.Time{}
-}
-
-func providerSaysUsedUp(auth *Auth, model string, now time.Time) bool {
-	if !isQuotaCooldownBlock(auth, model, now) {
-		return false
+	if reason != blockReasonCooldown || !opens.After(now) || !isQuotaCooldownBlock(auth, model, now) {
+		return loginBlock{}
 	}
 	if rejected, _ := claudeUnifiedCooldownForAuth(auth, model, now); rejected {
-		return true
+		return loginBlock{limitUsedUp, opens, true}
 	}
+	if refusal := usedUpRefusal(auth, model); refusal != nil {
+		return loginBlock{limitUsedUp, opens, namesItsReset(refusal) || !isOwnBackoff(auth, model, opens, now)}
+	}
+	return loginBlock{}
+}
+
+func usedUpRefusal(auth *Auth, model string) *Error {
 	if state := existingModelState(auth, model); state != nil && state.LastError != nil {
 		if errorBodyHasPositiveQuotaClassification(state.LastError) {
-			return true
+			return state.LastError
 		}
 		oneLimitForAllModels := state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota"
 		if !oneLimitForAllModels {
-			return false
+			return nil
 		}
 	}
-	return auth.LastError != nil && errorBodyHasPositiveQuotaClassification(auth.LastError)
+	if auth.LastError != nil && errorBodyHasPositiveQuotaClassification(auth.LastError) {
+		return auth.LastError
+	}
+	return nil
 }
 
-func providerToldWhen(auth *Auth, model string, opens, now time.Time) bool {
+func namesItsReset(refusal *Error) bool {
+	said := ojson.Get(refusal.Message, "error")
+	return said.Get("resets_at").Int() > 0 || said.Get("resets_in_seconds").Int() > 0
+}
+
+func isOwnBackoff(auth *Auth, model string, opens, now time.Time) bool {
 	backoffLevel := auth.Quota.BackoffLevel
 	if state := existingModelState(auth, model); state != nil {
 		backoffLevel = max(backoffLevel, state.Quota.BackoffLevel)
 	}
-	return backoffLevel == 0 || opens.After(now.Add(quotaBackoffMax))
+	return backoffLevel > 0 && !opens.After(now.Add(quotaBackoffMax))
 }
 
 func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
@@ -122,7 +137,7 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	eligibility.budget = nil
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
-	models := registry.GetGlobalRegistry()
+	cfg, models := m.runtimeConfigSnapshot(), registry.GetGlobalRegistry()
 
 	var usedUp, refused []string
 	var opens time.Time
@@ -133,16 +148,15 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 		for _, auth := range m.auths {
 			if isAuthDisabled(auth) || canonicalSchedulingProvider(executorKeyFromAuth(auth)) != step.provider ||
 				(excludeZeroWeight && authWeight(auth) <= 0) ||
-				!eligibility.allows(auth, step.model) || !m.authSupportsRouteModel(models, auth, step.model) {
+				!eligibility.allows(auth, step.model) || !m.isAboutToListModel(cfg, models, auth, step.model) && !m.authSupportsRouteModel(models, auth, step.model) {
 				continue
 			}
-			model := m.selectionModelForAuth(auth, step.model)
-			why, at := whyLoginIsBlocked(ctx, auth, model, now, opts)
-			switch why {
+			block := whyLoginIsBlocked(ctx, auth, m.selectionModelForAuth(auth, step.model), now, opts)
+			switch block.why {
 			case limitUsedUp:
 				usedUp = append(usedUp, step.provider)
-				if opens = earlierOf(opens, at); opens.Equal(at) {
-					toldWhen = providerToldWhen(auth, model, at, now)
+				if opens.IsZero() || block.opens.Before(opens) {
+					opens, toldWhen = block.opens, block.toldWhen
 				}
 			case signInRefused:
 				refused = append(refused, step.provider)
@@ -167,11 +181,4 @@ func stepsOf(providers []string, model string) (steps []modelRouteStep) {
 		}
 	}
 	return steps
-}
-
-func earlierOf(a, b time.Time) time.Time {
-	if a.IsZero() || b.Before(a) {
-		return b
-	}
-	return a
 }
