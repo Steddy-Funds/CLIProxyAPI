@@ -21,7 +21,7 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 	if s.coreManager == nil {
 		return nil
 	}
-	return keybudget.New(keybudget.Deps{
+	deps := keybudget.Deps{
 		Enabled: func(authID string) bool {
 			login, ok := s.coreManager.GetByID(authID)
 			return ok && !login.Disabled && login.Status != coreauth.StatusDisabled
@@ -32,7 +32,30 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 			}
 			return ""
 		},
+	}
+	budgets := keybudget.New(deps)
+	s.keyBudgetGate = keybudget.NewGate(nil, deps, budgets.Neighbours())
+	budgets.Join(keybudget.Neighbours{Pots: s.keyBudgetGate})
+	budgets.DescribeWith(s.keyBudgetGate)
+	s.stopKeyBudgetGate = func() {}
+	s.flushBeforeKeyBudgetLedger("the limited keys' pot", func(context.Context) error {
+		s.stopKeyBudgetGate()
+		s.keyBudgetGate.SaveBeforeShutdown(time.Now())
+		return nil
 	})
+	return budgets
+}
+
+func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
+	s.keyBudgets.SetLevels(levels)
+	s.keyBudgetGate.SetLevels(levels)
+}
+
+func (s *Service) startKeyBudgetGate() {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.stopKeyBudgetGate = cancel
+	s.coreManager.SetKeyBudget(s.keyBudgetGate)
+	go s.keyBudgetGate.Run(ctx)
 }
 
 func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
@@ -44,8 +67,10 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 		block = nil
 	}
 	s.keyBudgets.Apply(block)
+	s.keyBudgetGate.SetConfig(s.keyBudgets.Block())
 	if block != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
 		s.usageMgr().RegisterNamed(keyBudgetsUsagePlugin, s.keyBudgets)
+		s.startKeyBudgetGate()
 	}
 }
 

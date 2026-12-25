@@ -46,6 +46,8 @@ type Budgets struct {
 	others   atomic.Pointer[Neighbours]
 	problems problems
 
+	describers []Describer
+
 	mu   sync.Mutex
 	stop context.CancelFunc
 	done chan struct{}
@@ -104,6 +106,38 @@ func (b *Budgets) Join(n Neighbours) {
 		parts.Feed = n.Feed
 	}
 	b.others.Store(&parts)
+}
+
+type Describer interface {
+	Describe(status *Status, now time.Time)
+}
+
+func (b *Budgets) DescribeWith(part Describer) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.describers = append(slices.Clip(b.describers), part)
+}
+
+func (b *Budgets) describe(status *Status, now time.Time) {
+	b.mu.Lock()
+	parts := b.describers
+	b.mu.Unlock()
+	for _, part := range parts {
+		func() {
+			defer b.recovered("part of the status is missing")
+			part.Describe(status, now)
+		}()
+	}
+}
+
+func (b *Budgets) Block() *config.KeyBudgetsConfig {
+	if b == nil {
+		return nil
+	}
+	if current := b.state.Load(); current != nil {
+		return current.block
+	}
+	return nil
 }
 
 func (b *Budgets) SetLevels(levels []LoginLevels) {

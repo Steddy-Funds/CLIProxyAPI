@@ -1,12 +1,11 @@
 package keybudget
 
-import (
-	"time"
-)
+import "time"
 
 const (
 	potLowHours, potFineHours = 2, 6
 	potOpensHours             = 1
+	potOpensShareOfTimeLeft   = 1.0 / 12
 	minPaceTime               = time.Minute
 )
 
@@ -24,10 +23,11 @@ func evenPaceOf(logins []loginBook, burstHours float64, now time.Time) evenPace 
 			continue
 		}
 		free := (max(0, w.left-w.heldAll()-login.cushion) + 100*float64(login.freeResets)) * w.rate
-		perHour := free / hours(max(minPaceTime, w.resetsAt.Sub(now)))
+		untilReset := hours(max(minPaceTime, w.resetsAt.Sub(now)))
+		perHour := free / untilReset
 		total.usdPerHour += perHour
 		total.capUSD += min(perHour*burstHours, free)
-		total.opensUSD += min(perHour*potOpensHours, free)
+		total.opensUSD += perHour * min(potOpensHours, untilReset*potOpensShareOfTimeLeft)
 	}
 	total.opensUSD = min(total.opensUSD, total.capUSD)
 	return total

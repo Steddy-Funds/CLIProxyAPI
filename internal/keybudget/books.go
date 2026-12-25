@@ -58,10 +58,17 @@ func (g *Gate) fresh(name string, now time.Time) *book {
 }
 
 type potUse struct {
-	who       standing
-	sinceBase float64
-	sinceNext float64
-	overDay   float64
+	who           standing
+	sinceBase     float64
+	sinceNext     float64
+	pastGuarantee float64
+}
+
+func meterPerListed(spend Spend) float64 {
+	if spend.USD <= 0 {
+		return 1
+	}
+	return spend.MeterUSD / spend.USD
 }
 
 func (g *Gate) writeLocked(name string, now time.Time) *book {
@@ -89,7 +96,7 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	b := g.compute(policy, levels, name, now)
 	b.version = version
 	b.enforcing = policy.Enforce == config.KeyBudgetEnforceOn || ready
-	next := now.Truncate(time.Hour).Add(-seenFor)
+	next, earlierUseRead := now.Truncate(time.Hour).Add(-seenFor), g.earlierUseRead.Load()
 	if base.IsZero() || base.After(now) {
 		base = next
 	}
@@ -104,6 +111,10 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	if b.enforcing && b.known {
 		if p.pot == nil {
 			p.pot = newPot(b.pace, uses, next, now)
+		}
+		if !earlierUseRead || p.countedTooEarly {
+			p.pot.countFrom(uses, next)
+			p.countedTooEarly = !earlierUseRead
 		}
 		g.settlePot(p, b, uses, name, next, now)
 	}
@@ -186,22 +197,21 @@ func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time
 		if !who.sharesPot() {
 			continue
 		}
-		used := func(since, until time.Time) float64 {
-			return g.ledger.Sum(Filter{Key: who.name, Provider: name, Since: since, Until: until}, now).USD
+		used := func(since, until time.Time) Spend {
+			return g.ledger.Sum(Filter{Key: who.name, Provider: name, Since: since, Until: until}, now)
 		}
-		use := potUse{who: who, sinceBase: used(base, time.Time{})}
-		use.sinceNext = use.sinceBase
+		sinceBase := used(base, time.Time{})
+		use := potUse{who: who, sinceBase: sinceBase.MeterUSD, sinceNext: sinceBase.MeterUSD}
 		if !base.Equal(next) {
-			use.sinceNext = used(next, time.Time{})
+			use.sinceNext = used(next, time.Time{}).MeterUSD
 		}
 		if place := b.place(who.name); place >= 0 {
 			owed := b.guarantees[place]
-			use.overDay = owed.today - owed.day
+			listed := owed.today - owed.day
 			if owed.week > 0 {
-				use.overDay = max(use.overDay, owed.lastWeek-owed.week)
+				listed = max(listed, owed.lastWeek-owed.week)
 			}
-		} else {
-			use.overDay = use.sinceBase
+			use.pastGuarantee = max(0, listed) * meterPerListed(sinceBase)
 		}
 		uses = append(uses, use)
 
@@ -210,18 +220,38 @@ func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time
 		}
 		if who.mode == config.KeyBudgetModeLimited {
 			gone := float64(now.Sub(thisHour)) / float64(time.Hour)
-			b.lastHour += used(thisHour, time.Time{}) + (1-gone)*used(thisHour.Add(-time.Hour), thisHour)
+			b.lastHour += used(thisHour, time.Time{}).MeterUSD + (1-gone)*used(thisHour.Add(-time.Hour), thisHour).MeterUSD
 		}
 	}
 	return uses
 }
 
-func newPot(pace evenPace, uses []potUse, base, now time.Time) *pot {
-	p := &pot{V: potVersion, USD: pace.capUSD, At: now, Base: base, Seen: map[string]float64{}}
-	for _, use := range uses {
-		p.Seen[use.who.name] = use.sinceNext
+type ledgerThatLoads interface {
+	Loaded() (loaded bool, lost int)
+}
+
+func (g *Gate) noteEarlierUse() {
+	if g.earlierUseRead.Load() {
+		return
 	}
+	if book, reads := g.ledger.(ledgerThatLoads); reads {
+		loaded, _ := book.Loaded()
+		g.earlierUseRead.Store(loaded)
+	}
+}
+
+func newPot(pace evenPace, uses []potUse, base, now time.Time) *pot {
+	p := &pot{V: potVersion, USD: pace.capUSD, At: now}
+	p.countFrom(uses, base)
 	return p
+}
+
+func (p *pot) countFrom(uses []potUse, base time.Time) {
+	p.Base, p.Seen = base, make(map[string]float64, len(uses))
+	for i := range uses {
+		uses[i].sinceBase = uses[i].sinceNext
+		p.Seen[uses[i].who.name] = uses[i].sinceNext
+	}
 }
 
 func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next, now time.Time) {
@@ -235,7 +265,7 @@ func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next,
 		}
 		usd := max(0, use.sinceBase-before)
 		if b.place(use.who.name) >= 0 {
-			usd = min(usd, max(0, use.overDay))
+			usd = min(usd, use.pastGuarantee)
 		}
 		if over := p.pot.pay(usd); over > 0 && use.who.mode == config.KeyBudgetModeLimited {
 			g.beyond = append(g.beyond, beyondPot{key: use.who.name, provider: name, usd: over})
@@ -256,13 +286,18 @@ func (p *provider) toSave(now time.Time) (savedPot, bool) {
 			now.Sub(last.At) < potSavedEvery) {
 		return savedPot{}, false
 	}
-	p.saved = savedPot{V: potVersion, Ready: p.ready}
+	p.saved = p.asSaved()
+	return p.saved, true
+}
+
+func (p *provider) asSaved() savedPot {
+	saved := savedPot{V: potVersion, Ready: p.ready}
 	if p.pot != nil {
 		pot := *p.pot
 		pot.Seen = maps.Clone(pot.Seen)
-		p.saved.Pot = &pot
+		saved.Pot = &pot
 	}
-	return p.saved, true
+	return saved
 }
 
 func (g *Gate) bookBeyond(now time.Time) {

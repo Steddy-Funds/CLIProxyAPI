@@ -23,6 +23,8 @@ type gateLedger struct {
 	uses   []gateUse
 	recent map[string]float64
 	panics bool
+
+	cacheReadsCountHalf bool
 }
 
 func (l *gateLedger) Sum(f Filter, _ time.Time) Spend {
@@ -36,6 +38,10 @@ func (l *gateLedger) Sum(f Filter, _ time.Time) Spend {
 		if use.key == f.Key && use.provider == f.Provider && !use.at.Before(f.Since) && (f.Until.IsZero() || use.at.Before(f.Until)) {
 			total.USD += use.usd
 		}
+	}
+	total.MeterUSD = total.USD
+	if l.cacheReadsCountHalf {
+		total.MeterUSD /= 2
 	}
 	return total
 }

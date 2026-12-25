@@ -63,6 +63,7 @@ func (b *Budgets) Report(caller string) any {
 			ByProvider: byProvider(today[name], lastWeek[name]),
 		})
 	}
+	b.describe(&status, now)
 	return status
 }
 

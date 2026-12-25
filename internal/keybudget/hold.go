@@ -10,6 +10,7 @@ const (
 	week         = 7 * 24 * time.Hour
 	levelLife    = time.Hour
 	cushionFades = 24 * time.Hour
+	crumbUSD     = 1e-6
 )
 
 type owed struct {
@@ -156,15 +157,22 @@ func placeHolds(logins []loginBook, guarantees []owed, margin, cushion float64, 
 			if i == 0 {
 				rest = need
 			}
-			room := max(0, login.week.left-login.week.heldAll())
-			usd := min(rest, need, room*login.week.rate/margin)
-			login.week.held[place] = usd * margin / login.week.rate
-			login.week.unmet[place] = min(rest, need) > usd
+			usd := min(rest, need)
+			if usd < crumbUSD {
+				continue
+			}
+			room, wanted := max(0, login.week.left-login.week.heldAll()), usd*margin/login.week.rate
+			if wanted > room {
+				login.week.held[place], login.week.unmet[place] = room, true
+				usd = room * login.week.rate / margin
+			} else {
+				login.week.held[place] = wanted
+			}
 			rest -= usd
 
 			if login.short.known {
 				room = max(0, login.short.left-login.short.heldAll())
-				wanted := min(guarantee.leftToday(), usd) * margin / login.short.rate
+				wanted = min(guarantee.leftToday(), usd) * margin / login.short.rate
 				login.short.held[place] = min(room, wanted)
 				login.short.unmet[place] = wanted > room
 			}

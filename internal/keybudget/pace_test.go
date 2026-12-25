@@ -2,6 +2,7 @@ package keybudget
 
 import (
 	"math"
+	"slices"
 	"testing"
 	"time"
 )
@@ -104,8 +105,28 @@ type drained struct {
 	reset time.Time
 }
 
-func burnToTheResets(t *testing.T, start time.Time, logins []gateLogin, polls time.Duration) []drained {
-	const callUSD = 0.02
+func serveOneCall(bench *gateBench, key string, usd float64, logins []gateLogin, now time.Time) bool {
+	view, denied := bench.gate.Admit(key, []string{"claude"}, now)
+	defer view.End()
+	if denied != nil {
+		return false
+	}
+	chosen := -1
+	for i, login := range logins {
+		if _, held := view.Withheld[login.id]; !held && login.used < 100 && (chosen < 0 || login.resets.Before(logins[chosen].resets)) {
+			chosen = i
+		}
+	}
+	if chosen < 0 {
+		return false
+	}
+	logins[chosen].used = min(100, logins[chosen].used+usd/logins[chosen].rate)
+	bench.ledger.spend(key, "claude", usd, now)
+	return true
+}
+
+func burnToTheResets(t *testing.T, start time.Time, logins []gateLogin, prodUSDPerDay float64) []drained {
+	const callUSD, polls = 0.02, 5 * time.Minute
 	bench := newGateBench(gateKey("prod", "free", "claude", 10.0, 0.0), gateKey("swarm", "limited"))
 	bench.ledger.recent["swarm"] = callUSD
 	last := start
@@ -125,26 +146,13 @@ func burnToTheResets(t *testing.T, start time.Time, logins []gateLogin, polls ti
 				step = time.Second
 			}
 		}
+		if prodUSDPerDay > 0 && !serveOneCall(bench, "prod", prodUSDPerDay*step.Hours()/24, logins, now) {
+			t.Fatalf("%v: prod found nothing left", now)
+		}
 		if step < time.Minute || now.Sub(start)%polls == 0 {
 			bench.read(now, logins...)
 		}
-		for calls := 0; calls < 100_000; calls++ {
-			view, denied := bench.gate.Admit("swarm", []string{"claude"}, now)
-			if denied != nil {
-				break
-			}
-			chosen := -1
-			for i, login := range logins {
-				if _, held := view.Withheld[login.id]; !held && login.used < 100 && (chosen < 0 || login.resets.Before(logins[chosen].resets)) {
-					chosen = i
-				}
-			}
-			view.End()
-			if chosen < 0 {
-				break
-			}
-			logins[chosen].used = min(100, logins[chosen].used+callUSD/logins[chosen].rate)
-			bench.ledger.spend("swarm", "claude", callUSD, now)
+		for serveOneCall(bench, "swarm", callUSD, logins, now) {
 			bench.gate.write("claude", now)
 		}
 		next := now.Add(step)
@@ -163,22 +171,33 @@ func burnToTheResets(t *testing.T, start time.Time, logins []gateLogin, polls ti
 func TestTheEvenPaceEndsAtZeroAtTheReset(t *testing.T) {
 	beforeTheClocksGoBack := atUTC(t, "2026-10-28T04:00:00Z")
 	in := func(d time.Duration) time.Time { return beforeTheClocksGoBack.Add(d) }
-	for name, logins := range map[string][]gateLogin{
-		"one login": {{id: "a", provider: "claude", used: 20, resets: in(week), rate: 1}},
-		"four logins": {
-			{id: "a", provider: "claude", used: 20, resets: in(30 * time.Hour), rate: 1},
-			{id: "b", provider: "claude", used: 70, resets: in(77 * time.Hour), rate: 1.4},
-			{id: "c", provider: "claude", used: 0, resets: in(120 * time.Hour), rate: 0.8},
-			{id: "d", provider: "claude", used: 50, resets: in(week), rate: 1},
-		},
+	oneLogin := []gateLogin{{id: "a", provider: "claude", used: 20, resets: in(week), rate: 1}}
+	fourLogins := []gateLogin{
+		{id: "a", provider: "claude", used: 20, resets: in(30 * time.Hour), rate: 1},
+		{id: "b", provider: "claude", used: 70, resets: in(77 * time.Hour), rate: 1.4},
+		{id: "c", provider: "claude", used: 0, resets: in(120 * time.Hour), rate: 0.8},
+		{id: "d", provider: "claude", used: 50, resets: in(week), rate: 1},
+	}
+	for name, week := range map[string]struct {
+		logins        []gateLogin
+		prodUSDPerDay float64
+		mayBeLeft     float64
+	}{
+		"one login":   {oneLogin, 10, 0.01},
+		"four logins": {fourLogins, 10, 0.01},
+		"one login, its guarantee kept to the end":     {oneLogin, 0, 0.5},
+		"four logins, their guarantee kept to the end": {fourLogins, 0, 0.5},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ends := burnToTheResets(t, beforeTheClocksGoBack, logins, 5*time.Minute)
+			ends := burnToTheResets(t, beforeTheClocksGoBack, slices.Clone(week.logins), week.prodUSDPerDay)
 			if len(ends) == 0 {
 				t.Fatal("no reset was reached")
 			}
 			for _, end := range ends {
-				t.Logf("%s: %.4f%% left", end.reset.Format(time.RFC3339), end.left)
+				t.Logf("%s: %.4f%% is left", end.reset.Format(time.RFC3339), end.left)
+				if end.left > week.mayBeLeft {
+					t.Errorf("%s: %.4f%% is left at the reset", end.reset.Format(time.RFC3339), end.left)
+				}
 			}
 		})
 	}

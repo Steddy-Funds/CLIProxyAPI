@@ -111,9 +111,13 @@ func (r *plainRule) keepBack(margin float64) {
 			for _, kept := range login.kept {
 				room -= kept
 			}
-			percent := min(min(missing, untilItResets)*margin/login.dollarsPerPercent, max(0, room))
+			neededHere := min(missing, untilItResets)
+			if lessThanATokenCosts := 1e-6; neededHere < lessThanATokenCosts {
+				neededHere = 0
+			}
+			percent := min(neededHere*margin/login.dollarsPerPercent, max(0, room))
 			login.kept = append(login.kept, percent)
-			login.owedBy = append(login.owedBy, min(missing, untilItResets) > 0)
+			login.owedBy = append(login.owedBy, neededHere > 0)
 			missing -= percent * login.dollarsPerPercent / margin
 		}
 	}

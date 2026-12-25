@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -39,6 +40,8 @@ type Gate struct {
 	writing       sync.Mutex
 	spareOneByOne sync.Mutex
 
+	earlierUseRead atomic.Bool
+
 	mu        sync.Mutex
 	policy    *policy
 	levels    []LoginLevels
@@ -65,6 +68,8 @@ type provider struct {
 	ready  bool
 	loaded bool
 	saved  savedPot
+
+	countedTooEarly bool
 
 	reserved int64
 	inside   map[string]int64
@@ -116,6 +121,8 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 	if g.enabled == nil {
 		g.enabled = func(string) bool { return true }
 	}
+	_, reads := g.ledger.(ledgerThatLoads)
+	g.earlierUseRead.Store(!reads)
 	g.SetConfig(block)
 	return g
 }
@@ -183,7 +190,7 @@ func (g *Gate) Refresh(now time.Time) {
 		}
 	}()
 	g.mu.Lock()
-	enforces := g.policy.enforces()
+	on, enforces := g.policy != nil, g.policy.enforces()
 	names := map[string]bool{}
 	for _, login := range g.levels {
 		names[login.Provider] = true
@@ -193,12 +200,31 @@ func (g *Gate) Refresh(now time.Time) {
 	}
 	g.mu.Unlock()
 	if enforces {
+		g.noteEarlierUse()
 		for name := range names {
 			g.write(name, now)
 		}
 		g.bookBeyond(now)
 	}
-	g.saveRefused(now)
+	if on {
+		g.saveRefused(now)
+	}
+}
+
+func (g *Gate) SaveBeforeShutdown(now time.Time) {
+	g.Refresh(now)
+	unsaved := map[string]savedPot{}
+	g.mu.Lock()
+	for name, p := range g.providers {
+		if p.pot != nil {
+			p.saved = p.asSaved()
+			unsaved[name] = p.saved
+		}
+	}
+	g.mu.Unlock()
+	for name, saved := range unsaved {
+		g.store.Save(potKey(name), saved, 0)
+	}
 }
 
 func (p *policy) enforces() bool {
@@ -335,6 +361,7 @@ func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.V
 	g.mu.Lock()
 	func() {
 		defer g.mu.Unlock()
+		ask.extraUSD -= g.reservedBeyondThePots()
 		for i, name := range names {
 			p := g.provider(name)
 			if no := ask.refusedWhole(policy, p, books[i], name, now); no != nil {
@@ -387,7 +414,7 @@ func (r request) refusedWhole(policy *policy, p *provider, b *book, name string,
 		return nil
 	case p.insideLeft(b, r.name) > 0:
 		return nil
-	case !p.pot.Closed && left > 0, r.extraUSD+min(0, left) > 0:
+	case !p.pot.Closed && left > 0, r.extraUSD > 0:
 		return nil
 	}
 	opens := p.pot.opensAt(left, b.pace, now)
@@ -445,6 +472,15 @@ func (p *provider) left() float64 {
 		return 0
 	}
 	return p.pot.USD - usdOf(p.reserved)
+}
+
+func (g *Gate) reservedBeyondThePots() (usd float64) {
+	for _, p := range g.providers {
+		if p.pot != nil {
+			usd += max(0, -p.left())
+		}
+	}
+	return usd
 }
 
 func (p *provider) insideLeft(b *book, key string) float64 {
