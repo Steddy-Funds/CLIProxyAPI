@@ -50,17 +50,20 @@ type loginsOffBody struct {
 }
 
 func (o *LoginsOff) Error() string {
+	return fmt.Sprintf("Gateway: every %s login is switched off in the gateway's dashboard. Switch one on to go on. Signing in again won't help.", providerNames(o.Providers))
+}
+
+func providerNames(providers []string) string {
 	var names []string
 	for _, provider := range loginProviders {
-		if slices.Contains(o.Providers, provider.id) {
+		if slices.Contains(providers, provider.id) {
 			names = append(names, provider.name)
 		}
 	}
-	every := strings.Join(names, " and ")
 	if last := len(names) - 1; last > 1 {
-		every = strings.Join(names[:last], ", ") + " and " + names[last]
+		return strings.Join(names[:last], ", ") + " and " + names[last]
 	}
-	return fmt.Sprintf("Gateway: every %s login is switched off in the gateway's dashboard. Switch one on to go on. Signing in again won't help.", every)
+	return strings.Join(names, " and ")
 }
 
 func (o *LoginsOff) StatusCode() int { return loginsOffStatus[otherPath].status }
