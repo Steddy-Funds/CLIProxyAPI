@@ -1000,6 +1000,22 @@ func TestAGoodBlockHidesNoJump(t *testing.T) {
 	}
 }
 
+func TestAReturnThatNoBlockFailsOnIsLearned(t *testing.T) {
+	a, b := claude("a"), claude("b")
+	r := newRig(a, b)
+	r.poll()
+	r.blocks(5, 57, a, b)
+	r.blocks(3, 28.5, a, b)
+	r.blocks(10, 57, a, b)
+	if check := r.book.Check("claude"); check.Good != 10 || len(r.told()) != 1 {
+		t.Fatalf("after the return: %+v, told %+v", check, r.told())
+	}
+	r.blocks(1, 28.5, a, b)
+	if jump := r.book.Check("claude").Jump; !near(jump.ToUSD, 28.5, 0.01) || jump.FromUSD < 45 || len(r.told()) != 2 {
+		t.Fatalf("halved again: %+v, told %+v", jump, r.told())
+	}
+}
+
 func TestGoodBlocksTellNoJumpWhenOthersFailTheCheck(t *testing.T) {
 	a, small, smaller := claude("a"), claude("small"), claude("smaller")
 	r := newRig(a, small, smaller)
