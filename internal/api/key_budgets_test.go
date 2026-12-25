@@ -58,6 +58,7 @@ func budgetServerWith(t *testing.T, withBlock bool, cfg *proxyconfig.Config, opt
 	t.Cleanup(func() { counting.Shutdown(context.Background()) })
 	cfg.SDKConfig, cfg.WebsocketAuth = sdkconfig.SDKConfig{APIKeys: []string{productKey, managerKey}}, true
 	server := newTestServerWithConfig(t, cfg, append(opts, WithKeyBudgets(counting))...)
+	server.accessManager.SetFirst(counting.ChildAccess())
 	server.AttachWebsocketRoute("/v1/ws", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	return server
 }
@@ -69,6 +70,33 @@ func answerTo(server *Server, method, path, key string) *httptest.ResponseRecord
 	recorder := httptest.NewRecorder()
 	server.engine.ServeHTTP(recorder, request)
 	return recorder
+}
+
+func TestNoRouteLetsAClientKeyStandInForAnUnknownChildKey(t *testing.T) {
+	server := budgetServer(t, true)
+	parameter := regexp.MustCompile(`[:*][a-z_A-Z]+`)
+	var open []string
+	refused := 0
+	for _, route := range server.engine.Routes() {
+		request := httptest.NewRequest(route.Method, parameter.ReplaceAllString(route.Path, "x"), strings.NewReader(`{}`))
+		request.Header.Set("Authorization", "Bearer "+productKey)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Api-Key", keybudget.ChildKeyPrefix+strings.Repeat("0", 32))
+		answer := httptest.NewRecorder()
+		server.engine.ServeHTTP(answer, request)
+		if answer.Code == http.StatusUnauthorized && ojson.GetBytes(answer.Body.Bytes(), "error.code").String() == "child_key_unknown" {
+			refused++
+			continue
+		}
+		open = append(open, route.Method+" "+route.Path)
+	}
+	pagesThatTakeNoClientKey := []string{
+		"GET /", "GET /anthropic/callback", "GET /antigravity/callback", "GET /callback", "GET /codex/callback",
+		"GET /devin/callback", "GET /google-ultra/callback", "GET /healthz", "GET /management.html", "HEAD /healthz",
+	}
+	if slices.Sort(open); refused == 0 || !slices.Equal(open, sorted(pagesThatTakeNoClientKey)) {
+		t.Errorf("%d refused, not refused:\n%s", refused, strings.Join(open, "\n"))
+	}
 }
 
 func TestControlKeyMayCallNothingButItsEndpoints(t *testing.T) {
@@ -92,7 +120,7 @@ func TestControlKeyMayCallNothingButItsEndpoints(t *testing.T) {
 	}
 	itsEndpoints := []string{
 		"GET " + budgets.Path, "GET " + budgets.Path + "/events", "GET " + budgets.Path + "/forecast",
-		"POST " + budgets.Path + "/changes",
+		"POST " + budgets.Path + "/changes", "GET " + budgets.Path + "/keys", "PUT " + budgets.Path + "/keys/:id",
 	}
 	if want := append(pagesThatTakeNoClientKey, itsEndpoints...); refused == 0 || !slices.Equal(open, sorted(want)) {
 		t.Errorf("%d refused, not refused:\n%s", refused, strings.Join(open, "\n"))

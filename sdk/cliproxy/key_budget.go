@@ -77,6 +77,7 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 		block = nil
 	}
 	s.keyBudgetControl.HideClientKeys(cfg.APIKeys)
+	s.keyBudgets.SetClientKeys(cfg.APIKeys)
 	counted := s.keyBudgets.Counting()
 	s.keyBudgets.Apply(block)
 	s.keyBudgetControl.Apply(s.keyBudgets.Block(), time.Now())

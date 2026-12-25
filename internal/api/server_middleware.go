@@ -628,6 +628,10 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool, settle
 func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handler, settle settleFunc) gin.HandlerFunc {
 	fallback := realtimeStandardAuthMiddleware(manager, settle)
 	return func(c *gin.Context) {
+		if _, _, isChildKey := manager.DecidedFirst(c.Request.Context(), c.Request); isChildKey {
+			fallback(c)
+			return
+		}
 		authorization, matched, errAuthenticate := handler.AuthenticateClientSecret(c.Request)
 		if !matched {
 			fallback(c)
