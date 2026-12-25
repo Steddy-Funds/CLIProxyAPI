@@ -2,9 +2,12 @@ package cliproxy
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 )
@@ -96,6 +99,71 @@ func TestARouteGoesOnWhenItsFirstModelIsSwitchedOff(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestALoginSwitchedOffByHandStaysSoWhenItsSignInIsRefused(t *testing.T) {
+	t.Parallel()
+	const password, codexLogin = "made-up-password", "codex-bert@example.com.json"
+	for name, expiredWhileOff := range map[string]bool{"switched off and refused": true, "refused and switched off": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			upstream, attempts := fakeUpstream(t)
+			fake := fakeProvidersBehindAProxy(t)
+			fake.codexSays.Store(aLoginIsSignedOut)
+			files := gatewayIn(t, upstream, "")
+			files.env = []string{"SSL_CERT_FILE=" + fake.certFile, "MANAGEMENT_PASSWORD=" + password}
+			files.edit(t, noRoutes, claudeAndCodexRoutes)
+			files.edit(t, strings.Replace(codexKeysPart, "UPSTREAM", upstream, 1), "")
+			files.addLogin(t, "codex", "bert@example.com", fake.proxyURL, expiredWhileOff)
+			if expiredWhileOff {
+				files.expireLogin(t, codexLogin)
+			}
+			g := files.startServing(t, "house-model", "claude-opus-5-5")
+			if !expiredWhileOff {
+				g.untilRefused(routedCodexCalls[0])
+				g.switchInTheDashboard(password, codexLogin, true)
+			}
+			eventually(t, "the sign-in is refused", func() bool { return strings.Contains(g.log.String(), "invalid_grant") }, g.log.String)
+			eventually(t, "Codex's models are gone", func() bool {
+				_, listed := g.call(http.MethodGet, "/v1/models", "client-agent", "", nil)
+				return !strings.Contains(listed, "gpt-6.2-sol")
+			})
+			for _, call := range routedCodexCalls {
+				before := attempts.Load()
+				if status, body := g.call(http.MethodPost, call.path, "client-agent", call.body, nil); status != http.StatusOK || attempts.Load() == before {
+					t.Errorf("%s: %d %s", call.path, status, body)
+				}
+			}
+			status, _, body := g.answer(codexSearch.path, "client-agent", codexSearch.body)
+			if status != http.StatusBadRequest {
+				t.Errorf("%d", status)
+			}
+			checkLoginsOff(t, body.Get("error"), "invalid_request_error", "codex", everyCodexLoginIsOff)
+		})
+	}
+}
+
+func (f gatewayFiles) expireLogin(t *testing.T, name string) {
+	t.Helper()
+	path := filepath.Join(f.dir, "auths", name)
+	login, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if login, err = ojson.SetBytes(login, "expired", time.Now().Add(-time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, login, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (g *gateway) untilRefused(call pathCall) {
+	g.t.Helper()
+	eventually(g.t, "a sign-in is refused", func() bool {
+		_, _ = g.call(http.MethodPost, call.path, "client-agent", call.body, nil)
+		return strings.Contains(g.log.String(), "invalid_grant")
+	}, g.log.String)
 }
 
 func TestEveryModelOnTheRouteSwitchedOff(t *testing.T) {
