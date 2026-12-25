@@ -456,6 +456,65 @@ func TestASaveThatHasToMakeWayWritesNothingAndGoesAgain(t *testing.T) {
 	}
 }
 
+func TestASaveThatAlwaysHasToMakeWayWaitsForTheNextQuestion(t *testing.T) {
+	file := madeUpLogin("claude", nil)
+	file.onDisk(t, func(map[string]any) {})
+	m, id := file.loaded(t), file.saved.ID
+	m.change(t, id, refusedForGood)
+	read, reads, isBusy := readAuthSnapshotFileFunc, 0, true
+	defer func() { readAuthSnapshotFileFunc = read }()
+	readAuthSnapshotFileFunc = func(path string) ([]byte, error) {
+		if reads++; isBusy {
+			m.metadataPersistPreempt(id).cancel()
+		}
+		return read(path)
+	}
+	since, needed := m.LoginNeedsSignInSince(id)
+	if !needed || reads != 1+savesAgainAfterMakingWay || file.saves != 0 {
+		t.Errorf("needed %t, tried %d times, saved %d times", needed, reads, file.saves)
+	}
+	isBusy = false
+	if again, _ := m.LoginNeedsSignInSince(id); !again.Equal(since) || file.saves != 1 {
+		t.Errorf("since %v, then %v, saved %d times", since, again, file.saves)
+	}
+}
+
+func TestASaveKnowsTheTimeOfTheLastQuestion(t *testing.T) {
+	file := madeUpLogin("claude", nil)
+	m, id := file.loaded(t), file.saved.ID
+	first := time.Now()
+	theTokenEnds, later := first.Add(time.Minute), first.Add(2*time.Minute)
+	m.change(t, id, heldByAnthropic)
+	saving, goOn, saved := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	tries := 0
+	file.refuse = func(context.Context) error {
+		if tries++; tries == 1 {
+			close(saving)
+			<-goOn
+		}
+		return nil
+	}
+	go func() {
+		defer close(saved)
+		m.rememberGivingUp(context.Background(), id, first)
+	}()
+	<-saving
+	m.change(t, id, func(auth *Auth) {
+		auth.Disabled, auth.Status, auth.RequiresSignIn = false, StatusActive, true
+		delete(auth.Metadata, antigravityTOSDisabledReasonKey)
+		auth.Metadata["expired"] = theTokenEnds.Format(time.RFC3339)
+	})
+	if note := m.rememberGivingUp(context.Background(), id, later); note.reason != signInNeeded {
+		t.Fatalf("once its token has ended: %+v", note)
+	}
+	m.metadataPersistPreempt(id).cancel()
+	close(goOn)
+	<-saved
+	if note := savedNote(file.saved); note.reason != signInNeeded || !note.since.Equal(later.UTC().Truncate(time.Second)) {
+		t.Errorf("saved %+v", note)
+	}
+}
+
 func TestACodexSignInWithoutATokenIsNotTheLoginAroundIt(t *testing.T) {
 	login := func(siwc map[string]any) *Auth {
 		return &Auth{Provider: "codex", Metadata: map[string]any{"access_token": "made-up-token", "refresh_token": "made-up-refresh-token", "use_siwc": true, "siwc": siwc}}
@@ -654,9 +713,16 @@ func TestALoginSwitchedBackOnByHandIsNotNotedAsHeld(t *testing.T) {
 	file = madeUpLogin("antigravity", nil)
 	file.onDisk(t, leftover)
 	m = file.loaded(t)
-	m.change(t, id, signedOut)
+	m.change(t, id, func(auth *Auth) {
+		signedOut(auth)
+		auth.Status = StatusError
+		auth.Metadata[antigravityTOSDisabledReasonKey] = "TOS_VIOLATION"
+	})
 	if _, needed := m.LoginNeedsSignInSince(id); !needed || file.saves != 1 {
 		t.Errorf("needed %t, saved %d times", needed, file.saves)
+	}
+	if why, _, held := m.LoginHeldByProvider(id); held {
+		t.Errorf("switched on, and held for %q", why)
 	}
 }
 

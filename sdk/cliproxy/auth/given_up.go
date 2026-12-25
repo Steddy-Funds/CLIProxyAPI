@@ -24,6 +24,11 @@ const (
 	givenUpGrantKey  = "grant"
 )
 
+const (
+	savesAgainAfterMakingWay = 5
+	pauseAfterMakingWay      = 100 * time.Millisecond
+)
+
 type givenUpNote struct {
 	reason givenUpReason
 	since  time.Time
@@ -87,6 +92,8 @@ func whyGivenUpNow(auth *Auth, now time.Time) givenUpReason {
 
 func whyHeld(auth *Auth) givenUpReason {
 	switch {
+	case !isAuthDisabled(auth):
+		return ""
 	case hasClaudeAccountOnHoldDisabled(auth):
 		return accountOnHold
 	case hasAntigravityTOSViolation(auth):
@@ -139,7 +146,7 @@ func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.
 	note, isSaved := m.noteGivingUpLocked(authID, now)
 	_, isSaving := m.askedToSaveGivenUp[authID]
 	if !isSaved {
-		m.askToSaveGivenUpLocked(authID)
+		m.askToSaveGivenUpLocked(authID, now)
 	}
 	m.mu.Unlock()
 	if isSaved || isSaving {
@@ -148,35 +155,43 @@ func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	for m.takeAskedSave(authID) {
+	madeWay := 0
+	for asked := m.takeAskedSave(authID); !asked.IsZero(); asked = m.takeAskedSave(authID) {
 		saving, stop := context.WithCancel(withMetadataPersistContext(WithoutSkipPersist(context.WithoutCancel(ctx))))
-		m.saveGivingUp(saving, stop, authID, now)
-		if hadToMakeWay := saving.Err() != nil; hadToMakeWay {
+		m.saveGivingUp(saving, stop, authID, asked)
+		hadToMakeWay := saving.Err() != nil
+		stop()
+		if !hadToMakeWay {
+			continue
+		}
+		time.Sleep(pauseAfterMakingWay)
+		if madeWay++; madeWay <= savesAgainAfterMakingWay {
 			m.mu.Lock()
-			m.askToSaveGivenUpLocked(authID)
+			m.askToSaveGivenUpLocked(authID, asked)
 			m.mu.Unlock()
 		}
-		stop()
 	}
 	return note
 }
 
-func (m *Manager) askToSaveGivenUpLocked(authID string) {
+func (m *Manager) askToSaveGivenUpLocked(authID string, now time.Time) {
 	if m.askedToSaveGivenUp == nil {
-		m.askedToSaveGivenUp = map[string]bool{}
+		m.askedToSaveGivenUp = map[string]time.Time{}
 	}
-	m.askedToSaveGivenUp[authID] = true
+	if now.After(m.askedToSaveGivenUp[authID]) {
+		m.askedToSaveGivenUp[authID] = now
+	}
 }
 
-func (m *Manager) takeAskedSave(authID string) bool {
+func (m *Manager) takeAskedSave(authID string) (asked time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.askedToSaveGivenUp[authID] {
+	if asked = m.askedToSaveGivenUp[authID]; asked.IsZero() {
 		delete(m.askedToSaveGivenUp, authID)
-		return false
+	} else {
+		m.askedToSaveGivenUp[authID] = time.Time{}
 	}
-	m.askedToSaveGivenUp[authID] = false
-	return true
+	return asked
 }
 
 func (m *Manager) saveGivingUp(saving context.Context, makeWay context.CancelFunc, authID string, now time.Time) {
@@ -235,10 +250,7 @@ func asItsFileHasIt(auth *Auth, reason givenUpReason) (*Auth, bool) {
 		return nil, false
 	}
 	inFile.Disabled, _ = ParseCredentialBool(inFile.Metadata["disabled"])
-	var hold givenUpReason
-	if inFile.Disabled {
-		hold = whyHeld(&Auth{Provider: inFile.Provider, Disabled: true, Metadata: inFile.Metadata})
-	}
+	hold := whyHeld(&Auth{Provider: inFile.Provider, Disabled: inFile.Disabled, Metadata: inFile.Metadata})
 	isSameHold := hold == reason || hold == "" && reason == signInNeeded
 	isSameLogin := grantInUse(inFile) == grantInUse(auth) && !secretGrantChanged(auth, inFile)
 	return inFile, isSameHold && isSameLogin
