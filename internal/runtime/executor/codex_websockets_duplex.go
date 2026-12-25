@@ -1084,12 +1084,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					acceptedSteers[id] = codexAcceptedSteer{parent: parent, eventID: consumeSubmission().eventID}
 					turns.SteerAccepted()
 				case "response.steer.failed":
-					if _, accepted := acceptedSteers[id]; accepted {
+					_, accepted := acceptedSteers[id]
+					if accepted {
 						removeAcceptedSteer(id)
 					} else {
 						consumeSubmission()
 					}
-					turns.SteerFailed()
+					turns.SteerFailed(accepted)
 					releaseSteeringSettings(parent)
 				case "response.steer.pending":
 					// Tool results may already be waiting in the writer. No automatic

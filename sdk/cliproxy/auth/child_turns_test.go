@@ -20,7 +20,10 @@ func TestEachTurnOfAConnectionEndsItsOwnCall(t *testing.T) {
 		"that turn answered by the gateway":         {"create started steer accepted ended steer-unsent started here", "2"},
 		"that turn sent and led to a response":      {"create started steer accepted ended steer-unsent started sent accepted ended started", "3"},
 		"the later of two steers fails":             {"create started steer accepted steer steer-failed ended started", "2"},
-		"an accepted steer fails":                   {"create started steer accepted steer-failed", "1"},
+		"an accepted steer fails":                   {"create started steer accepted accepted-steer-failed", "1"},
+		"an accepted steer fails before a new one":  {"create started steer accepted steer accepted steer accepted-steer-failed ended started ended", "4"},
+		"the only accepted steer fails":             {"create started steer accepted steer accepted-steer-failed", "1 3"},
+		"a steer fails after its response started":  {"create started steer accepted ended started steer accepted-steer-failed", "2 3"},
 		"a steer and the create that goes on":       {"create started steer ended create started ended", ""},
 		"a steer behind a waiting create":           {"create started create steer ended started ended", "3"},
 		"a steer that failed":                       {"create started create steer steer-failed", "1 2"},
@@ -63,7 +66,9 @@ func TestEachTurnOfAConnectionEndsItsOwnCall(t *testing.T) {
 				case "refused":
 					turns.Refused()
 				case "steer-failed":
-					turns.SteerFailed()
+					turns.SteerFailed(false)
+				case "accepted-steer-failed":
+					turns.SteerFailed(true)
 				case "here":
 					turns.AnsweredHere()
 				case "to-the-client":

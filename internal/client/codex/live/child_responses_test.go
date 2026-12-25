@@ -324,3 +324,21 @@ func TestASidebandThatNeverOpensLeavesNoCallBehind(t *testing.T) {
 	r.wantRefusedAndClosed(t, "child_key_spent")
 	budget.want(t, "closed", 2, 0)
 }
+
+func TestASidebandThatJoinsWhileItsChildIsRefusedKeepsTheSession(t *testing.T) {
+	for range 2000 {
+		store, usage := newSessionStore(), &callUsage{}
+		session := store.put(childsCall, liveSession{usage: usage})
+		refused := make(chan struct{})
+		go func() {
+			defer close(refused)
+			store.completeUnlessJoined(usage, "child_key_refused")
+		}()
+		_, claim := store.claim(childsCall)
+		<-refused
+		joined := claim == sessionClaimAcquired
+		if session.resources.closed == joined {
+			t.Fatalf("joined %v, its resources closed %v", joined, session.resources.closed)
+		}
+	}
+}

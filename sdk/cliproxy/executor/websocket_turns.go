@@ -9,7 +9,7 @@ type WebsocketTurns interface {
 	Ended()
 	Refused()
 	SteerAccepted()
-	SteerFailed()
+	SteerFailed(afterItWasAccepted bool)
 }
 
 type websocketTurnsKey struct{}
@@ -27,11 +27,11 @@ func WebsocketTurnsFrom(ctx context.Context) WebsocketTurns {
 
 type nobodyFollowsTheTurns struct{}
 
-func (nobodyFollowsTheTurns) Sent()          {}
-func (nobodyFollowsTheTurns) AnsweredHere()  {}
-func (nobodyFollowsTheTurns) Ended()         {}
-func (nobodyFollowsTheTurns) Refused()       {}
-func (nobodyFollowsTheTurns) SteerAccepted() {}
-func (nobodyFollowsTheTurns) SteerFailed()   {}
+func (nobodyFollowsTheTurns) Sent()            {}
+func (nobodyFollowsTheTurns) AnsweredHere()    {}
+func (nobodyFollowsTheTurns) Ended()           {}
+func (nobodyFollowsTheTurns) Refused()         {}
+func (nobodyFollowsTheTurns) SteerAccepted()   {}
+func (nobodyFollowsTheTurns) SteerFailed(bool) {}
 
 func (nobodyFollowsTheTurns) Started(connection context.Context) context.Context { return connection }

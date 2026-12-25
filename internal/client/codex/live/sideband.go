@@ -197,14 +197,19 @@ func (s *sessionStore) completeUnlessJoined(usage *callUsage, reason string) {
 	}
 	var ended []liveSession
 	s.mu.Lock()
-	for _, entry := range s.sessions {
-		if entry.session.usage == usage && !entry.claimed {
-			ended = append(ended, entry.session)
+	for callID, entry := range s.sessions {
+		if entry.session.usage != usage || entry.claimed {
+			continue
 		}
+		delete(s.sessions, callID)
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		ended = append(ended, entry.session)
 	}
 	s.mu.Unlock()
 	for _, session := range ended {
-		s.complete(session, reason)
+		endLiveSession(session, reason)
 	}
 }
 

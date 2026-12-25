@@ -43,10 +43,17 @@ func (f *followedTurns) Ended() {
 
 func (f *followedTurns) SteerAccepted() { f.told = append(f.told, "steer accepted") }
 
+func (f *followedTurns) SteerFailed(afterItWasAccepted bool) {
+	if afterItWasAccepted {
+		f.told = append(f.told, "accepted steer failed")
+	} else {
+		f.told = append(f.told, "steer failed")
+	}
+}
+
 func (f *followedTurns) Sent()         {}
 func (f *followedTurns) AnsweredHere() {}
 func (f *followedTurns) Refused()      {}
-func (f *followedTurns) SteerFailed()  {}
 
 func TestEveryResponseOfAConnectionReportsToItsOwnCall(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,7 +65,7 @@ func TestEveryResponseOfAConnectionReportsToItsOwnCall(t *testing.T) {
 		defer func() { _ = conn.Close() }()
 		for _, answer := range [][]string{
 			{`{"type":"response.created","response":{"id":"r1"}}`, `{"type":"response.completed","response":{"id":"r1","output":[]}}`},
-			{`{"type":"response.created","response":{"id":"r2"}}`, `{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"r2"}}`, `{"type":"response.created","response":{"id":"r3","previous_response_id":"r2"}}`, `{"type":"response.completed","response":{"id":"r3","output":[]}}`},
+			{`{"type":"response.created","response":{"id":"r2"}}`, `{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"r2"}}`, `{"type":"response.steer.accepted","steer":{"id":"s2","previous_response_id":"r2"}}`, `{"type":"response.steer.failed","steer":{"id":"s2","previous_response_id":"r2"}}`, `{"type":"response.steer.failed","steer":{"id":"s3","previous_response_id":"r2"}}`, `{"type":"response.created","response":{"id":"r3","previous_response_id":"r2"}}`, `{"type":"response.completed","response":{"id":"r3","output":[]}}`},
 		} {
 			if _, _, err = conn.ReadMessage(); err != nil {
 				return
@@ -97,7 +104,7 @@ func TestEveryResponseOfAConnectionReportsToItsOwnCall(t *testing.T) {
 			cancel()
 		}
 	}
-	if told, want := strings.Join(turns.told, ", "), "started, ended, started, steer accepted, started, ended"; told != want {
+	if told, want := strings.Join(turns.told, ", "), "started, ended, started, steer accepted, steer accepted, accepted steer failed, steer failed, started, ended"; told != want {
 		t.Errorf("told: %s\nwant: %s", told, want)
 	}
 	for number, turn := range turns.runs[1:] {

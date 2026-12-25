@@ -83,7 +83,7 @@ func (t *childTurns) leadToTheNextResponse() (calls int) {
 }
 
 func isACreate(call *ChildCall) bool     { return !call.steers }
-func isASteer(call *ChildCall) bool      { return call.steers }
+func isAccepted(call *ChildCall) bool    { return call.steers && call.accepted }
 func isNotAccepted(call *ChildCall) bool { return call.steers && !call.accepted }
 
 func (t *childTurns) Ended() {
@@ -107,14 +107,14 @@ func (t *childTurns) SteerAccepted() {
 	}
 }
 
-func (t *childTurns) SteerFailed() {
+func (t *childTurns) SteerFailed(afterItWasAccepted bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	failed := slices.IndexFunc(t.waiting, isNotAccepted)
-	if failed < 0 {
-		failed = slices.IndexFunc(t.waiting, isASteer)
+	couldHaveFailed := isNotAccepted
+	if afterItWasAccepted {
+		couldHaveFailed = isAccepted
 	}
-	t.endOneWaiting(failed)
+	t.endOneWaiting(slices.IndexFunc(t.waiting, couldHaveFailed))
 }
 
 func (t *childTurns) endOneWaiting(at int) {
