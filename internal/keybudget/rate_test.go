@@ -960,6 +960,22 @@ func TestTheFirstBlockOfAChangeIsNoKnowledgeYet(t *testing.T) {
 	}
 }
 
+func TestUseOutsideTheGatewayCostsALoginNoKnowledge(t *testing.T) {
+	busy, slow := claude("busy"), claude("slow")
+	r := newRig(busy, slow)
+	r.poll()
+	r.blocks(10, 57, busy)
+	r.blocks(1, 57, slow)
+	r.blocks(1, 7, slow)
+	if r.book.OutsideUse("slow") != 1 || len(r.told()) != 0 {
+		t.Fatalf("used outside %d times, told %+v", r.book.OutsideUse("slow"), r.told())
+	}
+	r.blocks(2, 28.5, slow)
+	if jump := r.book.Check("claude").Jump; !near(jump.FromUSD, 57, 0.01) || !near(jump.ToUSD, 28.5, 0.01) || len(r.told()) != 1 {
+		t.Fatalf("the change after it: %+v, told %+v", jump, r.told())
+	}
+}
+
 func TestRatesSinceTheJumpDropsAllOfTheOldWorth(t *testing.T) {
 	slow, busy := claude("slow"), claude("busy")
 	r := newRig(slow, busy)
