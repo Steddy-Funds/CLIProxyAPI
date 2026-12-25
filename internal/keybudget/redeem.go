@@ -72,6 +72,7 @@ type Redeemer struct {
 	mu       sync.Mutex
 	loaded   bool
 	loading  chan loadedRedemptions
+	saidLost bool
 	patience time.Duration
 	attempts []redemption
 
@@ -277,8 +278,7 @@ func (r *Redeemer) candidates(perDay int, now time.Time) []LoginLevels {
 	logins := r.outOfQuota(now)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.loadLocked(now); err != nil {
-		log.Warnf("key budgets: no free reset is redeemed, earlier ones can't be read: %v", err)
+	if r.loadLocked(now) != nil {
 		return nil
 	}
 	if r.countLocked(now) >= perDay || r.waitsForItsEndLocked(logins) {
@@ -572,13 +572,13 @@ func (r *Redeemer) tell(attempt redemption, masked, reason string, at time.Time)
 	})
 }
 
-func (r *Redeemer) Redemptions(now time.Time) int {
+func (r *Redeemer) Redemptions(now time.Time) (used int, known bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.loadLocked(now); err != nil {
-		panic("key budgets: the redemptions can't be read")
+	if r.loadLocked(now) != nil {
+		return 0, false
 	}
-	return r.countLocked(now)
+	return r.countLocked(now), true
 }
 
 func (r *Redeemer) countLocked(now time.Time) int {
@@ -630,6 +630,18 @@ func (r *Redeemer) loadLocked(now time.Time) error {
 	if r.loaded {
 		return nil
 	}
+	err := r.readLocked(now)
+	switch {
+	case err != nil && !r.saidLost:
+		log.Warnf("key budgets: earlier redemptions can't be read, so no free reset is redeemed: %v", err)
+	case err == nil && r.saidLost:
+		log.Info("key budgets: earlier redemptions can be read again")
+	}
+	r.saidLost = err != nil
+	return err
+}
+
+func (r *Redeemer) readLocked(now time.Time) error {
 	var read loadedRedemptions
 	if r.loading == nil {
 		r.loading = make(chan loadedRedemptions, 1)
