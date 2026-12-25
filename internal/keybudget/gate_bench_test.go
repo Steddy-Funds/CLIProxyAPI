@@ -256,6 +256,9 @@ func (b *gateBench) restart() *gateBench {
 		}
 		return !b.disabled[authID]
 	}
+	if earlierUseIsReadAtOnce := len(b.ledger.uses) > 0; earlierUseIsReadAtOnce {
+		b.ledger.merges++
+	}
 	b.gate = NewGate(&b.block, Deps{Enabled: enabled}, Neighbours{Ledger: b.ledger, Rates: b.rates, Store: b.store, Feed: b.feed})
 	b.gate.SetControls(b.controls)
 	return b

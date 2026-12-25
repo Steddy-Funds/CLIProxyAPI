@@ -225,7 +225,7 @@ func TestSpareIsRefusedFromTheMomentTheLimitsAreSwitchedOff(t *testing.T) {
 	}
 }
 
-func TestAStoreThatNeverAnswersKeepsSpareClosedAndTheLimitedKeyServed(t *testing.T) {
+func TestAStoreThatFailsKeepsSpareClosedAndTheLimitedKeyServed(t *testing.T) {
 	w := newWholeBench(t)
 	w.store.broken = errors.New("no answer")
 	broken := newDiskStore()
@@ -308,7 +308,7 @@ func TestAnExtraOpensAnEmptyPotAndEndsByItsDollars(t *testing.T) {
 		w.ledger.mergeEarlierUse("swarm", "claude", 25, gateNoon.Add(-time.Hour))
 		w.spendsAnExtra(t)
 	})
-	t.Run("a store that never answers the gate and the ledger", func(t *testing.T) {
+	t.Run("the ledger unread and the store failing", func(t *testing.T) {
 		w := newWholeBench(t)
 		w.store.broken = errors.New("no answer")
 		w.spendsAnExtra(t)

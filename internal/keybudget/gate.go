@@ -67,6 +67,7 @@ type provider struct {
 	loadAt time.Time
 	saved  savedPot
 
+	readLate   *pot
 	baselineAt int64
 
 	reserved int64
@@ -154,7 +155,7 @@ func (g *Gate) SetConfig(block *config.KeyBudgetsConfig) {
 		dropped = map[string]savedPot{}
 		for name, p := range g.providers {
 			if p.pot != nil {
-				p.pot, p.saved = nil, savedPot{V: potVersion, Ready: p.ready}
+				p.pot, p.readLate, p.saved = nil, nil, savedPot{V: potVersion, Ready: p.ready}
 				if p.loaded {
 					dropped[name] = p.saved
 				}
@@ -223,7 +224,7 @@ func (g *Gate) SaveBeforeShutdown(now time.Time) {
 	unsaved := map[string]savedPot{}
 	g.mu.Lock()
 	for name, p := range g.providers {
-		if p.pot != nil && p.loaded {
+		if p.pot != nil && p.loaded && p.readLate == nil {
 			p.saved = p.asSaved()
 			unsaved[name] = p.saved
 		}

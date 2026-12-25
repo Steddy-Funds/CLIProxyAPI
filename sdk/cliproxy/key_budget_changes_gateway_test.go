@@ -190,6 +190,54 @@ func TestTheManagersChangesOpenALimitedKeyWithinTheDaysBounds(t *testing.T) {
 	e.checkLog()
 }
 
+func (e *enforcedGateway) potOnDisk() (usd float64, found bool) {
+	e.t.Helper()
+	whole, err := os.ReadFile(filepath.Join(e.files.dir, "kv.db"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	copied := filepath.Join(e.t.TempDir(), "copy.db")
+	if err = os.WriteFile(copied, whole, 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	store, err := kvstore.OpenBoltStore(copied)
+	if caughtInTheMiddleOfAWrite := err != nil; caughtInTheMiddleOfAWrite {
+		return 0, false
+	}
+	defer func() { _ = store.Close() }()
+	var kept struct {
+		Pot struct {
+			USD float64 `json:"usd"`
+		} `json:"pot"`
+	}
+	found, err = keybudget.NewKV(func() (kvstore.KVClient, bool, error) { return store, true, nil }).Load("pot:claude", &kept)
+	return kept.Pot.USD, found && err == nil
+}
+
+func TestAKillInTheMiddleOfUseGivesBackOnlyTheLastSeconds(t *testing.T) {
+	t.Parallel()
+	const filledMeanwhile = 1
+	e := startEnforcedGateway(t, "on", "limited", percentUsedWithAFullPot)
+	pot := func() float64 { return e.provider("claude").Get("pot.usd").Float() }
+	eventually(t, "the pot is there", func() bool { return pot() > 0 }, func() string { return e.status("client-manager").Raw })
+	e.restart(syscall.SIGTERM)
+
+	full := pot()
+	e.spend("agent", 2)
+	paid := full - 2*enforcedUSDPerCall + filledMeanwhile
+	eventually(t, "the pot pays", func() bool { return pot() <= paid }, func() string { return e.provider("claude").Raw })
+	eventually(t, "what it paid is on disk", func() bool {
+		usd, found := e.potOnDisk()
+		return found && usd <= paid
+	})
+	e.spend("agent", 1)
+	e.restart(syscall.SIGKILL)
+	if usd := pot(); usd > paid || usd < paid-enforcedUSDPerCall-filledMeanwhile {
+		t.Errorf("the pot held $%v, paid for two calls of $%v, and holds $%v after the kill", full, enforcedUSDPerCall, usd)
+	}
+	e.checkLog()
+}
+
 const slowStoreEnv = "KEY_BUDGET_TEST_SLOW_STORE"
 
 type storeSlowToGiveHours struct {

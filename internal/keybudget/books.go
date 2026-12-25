@@ -89,8 +89,8 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 
 	g.mu.Lock()
 	ready := p.ready
-	base := time.Time{}
-	if p.pot != nil {
+	base, holdsAPot := time.Time{}, p.pot != nil
+	if holdsAPot {
 		base = p.pot.Base
 	}
 	g.mu.Unlock()
@@ -103,7 +103,10 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	if base.IsZero() || base.After(now) {
 		base = next
 	}
-	uses := g.usesOf(policy, b, name, base, next, now)
+	var uses []potUse
+	if countsForAPot := b.enforcing && (b.known || holdsAPot); countsForAPot {
+		uses = g.usesOf(policy, b, name, base, next, now)
+	}
 	mergedMeanwhile := g.mergesOfEarlierUse() != merges
 
 	g.mu.Lock()
@@ -112,13 +115,17 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 		return b
 	}
 	p.ready = ready
+	if b.enforcing && b.known && p.pot == nil {
+		p.pot = newPot(b.pace, uses, next, now)
+	}
+	if b.enforcing && p.pot != nil && (p.baselineAt != merges || mergedMeanwhile) {
+		p.pot.countFrom(uses, next)
+		p.baselineAt = merges
+	}
 	if b.enforcing && b.known {
-		if p.pot == nil {
-			p.pot = newPot(b.pace, uses, next, now)
-		}
-		if p.baselineAt != merges || mergedMeanwhile {
-			p.pot.countFrom(uses, next)
-			p.baselineAt = merges
+		if p.readLate != nil {
+			p.pot.goOnFrom(p.readLate, b.pace, now)
+			p.readLate = nil
 		}
 		g.settlePot(p, b, uses, name, next, now)
 	}
@@ -152,12 +159,10 @@ func (g *Gate) loadPot(policy *policy, name string, p *provider, now time.Time) 
 		return
 	}
 	p.ready, p.saved = p.ready || saved.Ready, saved.copy()
-	if saved.Pot != nil {
-		if untilNow := p.pot; untilNow != nil {
-			saved.Pot.USD = max(0, saved.Pot.USD-untilNow.paid)
-			saved.Pot.Base, saved.Pot.Seen = untilNow.Base, untilNow.Seen
-		}
-		p.pot = saved.Pot
+	if p.pot != nil {
+		p.readLate = saved.Pot
+	} else if p.pot = saved.Pot; p.pot != nil {
+		p.pot.countFromTheStart()
 	}
 }
 
@@ -237,9 +242,6 @@ func (g *Gate) owedAt(policy *policy, name string, at, now time.Time) (guarantee
 }
 
 func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time.Time) []potUse {
-	if !b.enforcing || !b.known {
-		return nil
-	}
 	thisHour := now.Truncate(time.Hour)
 	var uses []potUse
 	for _, key := range policy.Keys {
@@ -301,6 +303,12 @@ func (p *pot) countFrom(uses []potUse, base time.Time) {
 	}
 }
 
+func (p *pot) countFromTheStart() {
+	for key := range p.Seen {
+		p.Seen[key] = 0
+	}
+}
+
 func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next, now time.Time) {
 	p.pot.fill(b.pace, now)
 	seen := make(map[string]float64, len(uses))
@@ -327,7 +335,7 @@ func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next,
 
 func (p *provider) toSave(now time.Time) (savedPot, bool) {
 	last := p.saved.Pot
-	if !p.loaded || p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
+	if !p.loaded || p.readLate != nil || p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
 		p.pot.Closed == last.Closed && p.pot.LowSince.Equal(last.LowSince) &&
 			p.pot.Base.Equal(last.Base) && maps.Equal(p.pot.Seen, last.Seen) &&
 			now.Sub(last.At) < potSavedEvery) {

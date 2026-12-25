@@ -62,6 +62,16 @@ func (p *pot) pay(usd float64) (beyond float64) {
 	return usd - paid
 }
 
+func (p *pot) goOnFrom(saved *pot, pace evenPace, now time.Time) {
+	p.fill(pace, now)
+	filled := pace.usdPerHour * hours(max(0, now.Sub(saved.At)))
+	p.USD = min(p.USD, max(0, saved.USD+filled-p.paid))
+	p.Closed = p.Closed || saved.Closed
+	if !saved.LowSince.IsZero() {
+		p.LowSince = saved.LowSince
+	}
+}
+
 func (p *pot) settle(pace evenPace, now time.Time) {
 	if p.USD <= 0 {
 		p.Closed = true
