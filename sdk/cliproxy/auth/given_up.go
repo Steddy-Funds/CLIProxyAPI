@@ -3,8 +3,11 @@ package auth
 import (
 	"cmp"
 	"context"
+	"maps"
+	"reflect"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -17,10 +20,11 @@ const (
 )
 
 const (
-	givenUpKey       = "given_up"
-	givenUpReasonKey = "reason"
-	givenUpSinceKey  = "since"
-	givenUpGrantKey  = "grant"
+	givenUpKey        = "given_up"
+	givenUpReasonKey  = "reason"
+	givenUpSinceKey   = "since"
+	givenUpGrantKey   = "grant"
+	givenUpUnsavedKey = "unsaved"
 )
 
 func (m *Manager) LoginNeedsSignInSince(authID string) (since time.Time, needed bool) {
@@ -45,12 +49,16 @@ func (m *Manager) givenUpSince(authID string) (givenUpReason, time.Time) {
 	}
 	now := time.Now()
 	m.rememberGivingUp(context.Background(), authID, now)
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	auth := m.auths[authID]
 	reason := whyGivenUp(auth, now)
 	if reason == "" {
 		return "", time.Time{}
+	}
+	if !noteTells(auth, reason) {
+		noteGivingUp(auth, reason, now)
+		markNoteUnsaved(auth)
 	}
 	_, since := givenUpNote(auth)
 	return reason, since
@@ -60,15 +68,23 @@ func whyGivenUp(auth *Auth, now time.Time) givenUpReason {
 	if reason := whyGivenUpNow(auth, now); reason != "" {
 		return reason
 	}
-	if auth != nil && !isAuthDisabled(auth) && noteTells(auth, signInNeeded) {
+	if !isAuthDisabled(auth) && isSignInStillNeeded(auth) {
 		return signInNeeded
 	}
 	return ""
 }
 
+func isSignInStillNeeded(auth *Auth) bool {
+	return isLogin(auth) && noteTells(auth, signInNeeded) && grantInUse(auth) != ""
+}
+
+func isLogin(auth *Auth) bool {
+	return auth != nil && auth.Metadata != nil && auth.AuthKind() != AuthKindAPIKey && isLoginProvider(canonicalSchedulingProvider(auth.Provider))
+}
+
 func whyGivenUpNow(auth *Auth, now time.Time) givenUpReason {
 	switch {
-	case auth == nil || auth.Metadata == nil || auth.AuthKind() == AuthKindAPIKey || !isLoginProvider(canonicalSchedulingProvider(auth.Provider)):
+	case !isLogin(auth):
 		return ""
 	case hasClaudeAccountOnHoldDisabled(auth):
 		return accountOnHold
@@ -94,17 +110,62 @@ func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.
 	if remembered {
 		return
 	}
-	releaseMutation := m.lockAuthMutation(authID)
+	saving, stop := context.WithCancel(withMetadataPersistContext(WithoutSkipPersist(context.WithoutCancel(ctx))))
+	defer stop()
+	releaseMutation, err := m.lockAuthMutationWithPersistCancel(saving, authID, stop)
+	if err != nil {
+		return
+	}
 	defer releaseMutation()
+	releaseSaveGate, ok := m.acquireMetadataSaveGate(saving, stop)
+	if !ok {
+		return
+	}
+	defer releaseSaveGate()
+	m.mu.RLock()
+	loaded := m.auths[authID].Clone()
+	m.mu.RUnlock()
+	if isNoteUpToDate(loaded, now) || isFileChangedSinceLoaded(loaded) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	auth := m.auths[authID]
 	if isNoteUpToDate(auth, now) {
 		return
 	}
-	if err := m.persistLocked(WithoutSkipPersist(context.WithoutCancel(ctx)), auth); err != nil {
-		log.WithField("auth_index", auth.Index).Warn("key budgets: why a login was given up couldn't be saved, so a restart forgets since when")
+	if err := m.persistLocked(saving, auth); err != nil && saving.Err() == nil {
+		log.WithField("auth_index", auth.Index).Warn("key budgets: why a login was given up couldn't be saved yet, so a restart now forgets since when")
 	}
+}
+
+func isFileChangedSinceLoaded(auth *Auth) bool {
+	path := auth.Attributes[AttributePath]
+	if path == "" {
+		return false
+	}
+	onDisk, err := readAuthSnapshotFileFunc(path)
+	if err != nil {
+		return true
+	}
+	auth.Metadata["disabled"] = auth.Disabled
+	inMemory, err := json.Marshal(auth.Metadata)
+	if err != nil {
+		return true
+	}
+	saved, loaded := map[string]any{"disabled": false}, map[string]any{}
+	if json.Unmarshal(onDisk, &saved) != nil || json.Unmarshal(inMemory, &loaded) != nil {
+		return true
+	}
+	NormalizeCredentialMetadata(saved)
+	NormalizeCredentialMetadata(loaded)
+	delete(saved, givenUpKey)
+	for key, value := range saved {
+		if !reflect.DeepEqual(value, loaded[key]) {
+			return true
+		}
+	}
+	return false
 }
 
 func isNoteUpToDate(auth *Auth, now time.Time) bool {
@@ -115,7 +176,13 @@ func isNoteUpToDate(auth *Auth, now time.Time) bool {
 	if _, noted := auth.Metadata[givenUpKey]; !noted {
 		return reason == ""
 	}
-	return noteTells(auth, cmp.Or(reason, signInNeeded))
+	if isNoteUnsaved(auth) {
+		return false
+	}
+	if reason == "" {
+		return isSignInStillNeeded(auth)
+	}
+	return noteTells(auth, reason)
 }
 
 func updateGivenUpNote(ctx context.Context, auth *Auth, now time.Time) {
@@ -123,15 +190,39 @@ func updateGivenUpNote(ctx context.Context, auth *Auth, now time.Time) {
 		return
 	}
 	reason := whyGivenUpNow(auth, now)
+	if reason == "" && isSignInStillNeeded(auth) {
+		reason = signInNeeded
+	}
 	if reason == "" {
 		delete(auth.Metadata, givenUpKey)
 		return
 	}
-	note := map[string]any{givenUpReasonKey: string(reason), givenUpSinceKey: now.UTC().Format(time.RFC3339)}
+	noteGivingUp(auth, reason, now)
+}
+
+func noteGivingUp(auth *Auth, reason givenUpReason, now time.Time) {
+	since := now
+	if noteTells(auth, reason) {
+		_, since = givenUpNote(auth)
+	}
+	note := map[string]any{givenUpReasonKey: string(reason), givenUpSinceKey: since.UTC().Format(time.RFC3339)}
 	if reason == signInNeeded {
 		note[givenUpGrantKey] = grantInUse(auth)
 	}
 	auth.Metadata[givenUpKey] = note
+}
+
+func isNoteUnsaved(auth *Auth) bool {
+	note, _ := auth.Metadata[givenUpKey].(map[string]any)
+	return note[givenUpUnsavedKey] == true
+}
+
+func markNoteUnsaved(auth *Auth) {
+	if note, _ := auth.Metadata[givenUpKey].(map[string]any); note != nil {
+		note = maps.Clone(note)
+		note[givenUpUnsavedKey] = true
+		auth.Metadata[givenUpKey] = note
+	}
 }
 
 func forgetRefusedSignIn(auth *Auth, now time.Time) {
@@ -160,9 +251,9 @@ func noteText(auth *Auth, key string) string {
 }
 
 func grantInUse(auth *Auth) string {
-	refreshToken := authRefreshToken(auth)
+	accessToken, refreshToken := cmp.Or(authAccessToken(auth), AntigravityAccessToken(auth)), cmp.Or(authRefreshToken(auth), AntigravityRefreshGrant(auth))
 	if IsCodexUseSIWC(auth) {
 		refreshToken = authSIWCTokenField(auth, "refresh_token")
 	}
-	return OAuthGrantFingerprint(authAccessToken(auth), refreshToken, "", "")
+	return OAuthGrantFingerprint(accessToken, refreshToken, "", "")
 }
