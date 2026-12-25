@@ -2489,6 +2489,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}
+		m.noteResult(ctx, auth, result.Success, now)
 		_ = m.persistLocked(ctx, auth)
 		authSnapshot = auth.Clone()
 		if trackCooldownState {
@@ -2914,7 +2915,6 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		if !isDisabled {
 			clearTOSViolationMetadata(auth)
 			clearClaudeAccountOnHoldMetadata(auth)
-			forgetRefusedSignIn(auth, now)
 		}
 		if isDisabled {
 			// A disabled credential (operator action or terminal TOS) stays

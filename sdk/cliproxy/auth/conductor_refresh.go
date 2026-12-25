@@ -2675,9 +2675,8 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		m.persistRefreshedTOSViolation(ctx, id, base)
 	} else if decision.accountOnHold {
 		m.persistRefreshedClaudeAccountOnHold(ctx, id, base)
-	} else {
-		go m.rememberGivingUp(ctx, id, now)
 	}
+	go m.rememberGivingUp(ctx, id, now)
 	if disabledSnapshot != nil {
 		m.forgetWeightedAuthUpTo(disabledSnapshot.ID, disabledSnapshot.RegistrationEpoch, disabledSnapshot.Generation)
 		m.invalidateDisabledSessionAffinity(disabledSnapshot)

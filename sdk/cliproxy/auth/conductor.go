@@ -349,6 +349,7 @@ type Manager struct {
 	authMutationLocks      sync.Map
 	metadataPersistCancels sync.Map
 	metadataSaveGate       sync.Map
+	givenUp                map[string]givenUpNote
 	// authLoadGate allows concurrent credential transactions, but excludes whole-store reloads.
 	// Mutations acquire one permit; Load acquires all permits before reading the store.
 	authLoadGate *semaphore.Weighted
