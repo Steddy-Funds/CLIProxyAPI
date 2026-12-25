@@ -81,6 +81,9 @@ func WriteGatewayRefusal(w http.ResponseWriter, r *http.Request, err error) (bod
 	if !ok {
 		return nil, false
 	}
+	if _, ofAChildKey := refusal.(*ChildKeyDenied); ofAChildKey {
+		noteChildKeyRefused(w)
+	}
 	answer := refusal.answer(path, time.Now())
 	header := w.Header()
 	header.Set("Content-Type", "application/json")
