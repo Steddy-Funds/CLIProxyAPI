@@ -67,8 +67,12 @@ type Control struct {
 	n    Neighbours
 	deps ControlDeps
 
-	changing   sync.Mutex
-	clientKeys atomic.Pointer[clientKeys]
+	changing    sync.Mutex
+	changesMade patientRead[changeRecord]
+	clientKeys  atomic.Pointer[clientKeys]
+
+	loading   sync.Mutex
+	keptState patientRead[controlState]
 
 	mu                            sync.RWMutex
 	cfg                           *config.KeyBudgetsConfig
@@ -231,14 +235,15 @@ func (c *Control) wakeUp() {
 }
 
 func (c *Control) load(now time.Time) {
+	c.loading.Lock()
+	defer c.loading.Unlock()
 	c.mu.RLock()
 	loaded := c.loaded
 	c.mu.RUnlock()
 	if loaded {
 		return
 	}
-	var kept controlState
-	found, errLoad := c.n.Store.Load(controlKey, &kept)
+	kept, found, errLoad := c.keptState.load(c.n.Store, controlKey)
 	unreadable := errLoad != nil || (found && kept.V != recordsVersion)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -247,9 +252,6 @@ func (c *Control) load(now time.Time) {
 			log.Warnf("key budgets: the changes can't be read, so none is in force: %v", errLoad)
 		}
 		c.saidUnreadable = true
-		return
-	}
-	if c.loaded {
 		return
 	}
 	for day, usd := range kept.Days {
@@ -652,8 +654,8 @@ func (c *Control) earlier(id string) (*changeRecord, error) {
 		}
 	}
 	c.mu.RUnlock()
-	var record changeRecord
-	if found, errLoad := c.n.Store.Load(changeKey+id, &record); errLoad != nil || !found {
+	record, found, errLoad := c.changesMade.load(c.n.Store, changeKey+id)
+	if errLoad != nil || !found {
 		return nil, errLoad
 	}
 	return &record, nil
