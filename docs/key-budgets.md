@@ -91,7 +91,8 @@ block, so take it out before you go back to one.
 A change nobody named shows by itself with the second bad block after it, as
 `error_check.rate_jump` and as an event of kind `rate_jump`. Nothing else changes: the logins
 learn the new worth block by block. To drop what they learned before, set `rates-since` to its
-`since`. Steady use of the logins outside the gateway looks the same.
+`since`. Steady use of the logins outside the gateway looks the same. A worth that falls to
+under a third shows only as `outside_use`.
 
 ### The names file
 
@@ -261,9 +262,11 @@ key and every login, with the login's email masked. Without the block the answer
 - `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
   dollars predicted within `hold-margin`. 9 of them have to pass. `failing_since` is set once
   that can't happen any more, so with the second bad one. `rate_jump` is set when a check that
-  had passed fails and its bad blocks are all off in the same direction by about the same
-  factor: a percent's worth went from `from_usd` to `to_usd`, and `since` is when the first of
-  them began. It stays until the check passes again.
+  had passed fails, and its last two bad blocks are off in the same direction by about the same
+  factor: a percent's worth went from `from_usd` to `to_usd`, both the average of the two. The
+  change lies before `since`, when the second of them closed. A block of a login that had no
+  worth of its own yet doesn't count here, and one that shows use elsewhere is no such sign. It
+  stays until the check passes again.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
   login was used elsewhere. They teach no rate, and count in the check. A login's first block
   is measured against its own average, so steady use elsewhere shows only in the check.
