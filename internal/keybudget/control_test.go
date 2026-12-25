@@ -156,7 +156,7 @@ func newBench(t *testing.T) *bench {
 }
 
 func (b *bench) restart(now time.Time) {
-	b.c = NewControl(Neighbours{Store: b.store, Feed: b.events}, ControlDeps{Redemptions: func(time.Time) int { return b.redemptions }})
+	b.c = NewControl(Neighbours{Store: b.store, Feed: b.events}, ControlDeps{Redemptions: func(time.Time) (int, bool) { return b.redemptions, true }})
 	b.c.Apply(budgetBlock(), now)
 	b.c.Tick(now)
 }

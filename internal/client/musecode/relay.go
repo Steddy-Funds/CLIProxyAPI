@@ -151,7 +151,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	if cfg != nil && auth.RequestScopedErrorConfigFromContext(ctx) == nil {
 		ctx = auth.WithRequestScopedErrorConfig(ctx, cfg)
 	}
-	ctx = auth.WithSingleBudgetAdmission(ctx)
+	ctx = auth.WithBudgetModel(auth.WithSingleBudgetAdmission(ctx), ojson.GetBytes(reqBody, "model").String())
 	selectionOpts := coreexecutor.Options{
 		Headers:         c.Request.Header.Clone(),
 		OriginalRequest: reqBody,

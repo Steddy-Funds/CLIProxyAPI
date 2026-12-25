@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -72,6 +73,7 @@ func (h *OpenAIAPIHandler) handleXAISpeech(c *gin.Context) {
 		return
 	}
 
+	nameBudgetModel(c, cmp.Or(requested, model))
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	// Keep-alive newlines would be prefixed onto the audio body.
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, xaiSpeechHandlerType, model, payload, "")

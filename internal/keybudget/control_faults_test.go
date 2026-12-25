@@ -99,19 +99,24 @@ func TestAClockFarAheadForAMomentRenewsNothing(t *testing.T) {
 
 func TestRedemptionsThatFailBlockNobody(t *testing.T) {
 	b := newBench(t)
-	b.c.deps.Redemptions = func(time.Time) int { panic("redemptions") }
-	survives(func() { b.refused(mode("swarm", "nitro", 60), noon, CodeNotReady) })
-	survives(func() {
-		if b.describe("manager", noon).AgentBounds != nil {
-			t.Error("the status claims to know the day's redemptions")
-		}
-	})
+	for _, fails := range []func(time.Time) (int, bool){
+		func(time.Time) (int, bool) { panic("redemptions") },
+		func(time.Time) (int, bool) { return 0, false },
+	} {
+		b.c.deps.Redemptions = fails
+		survives(func() { b.refused(mode("swarm", "nitro", 60), noon, CodeNotReady) })
+		survives(func() {
+			if b.describe("manager", noon).AgentBounds != nil {
+				t.Error("the status claims to know the day's redemptions")
+			}
+		})
+	}
 	returnsSoon(t, "Mode after a panic", func() { b.c.Mode("production", noon) })
 
 	b = newBench(t)
-	b.c.deps.Redemptions = func(time.Time) int {
+	b.c.deps.Redemptions = func(time.Time) (int, bool) {
 		returnsSoon(t, "Overspent beside the count", func() { b.c.Overspent("swarm", "claude", 1, noon) })
-		return 0
+		return 0, true
 	}
 	b.must(mode("swarm", "nitro", 60), noon)
 	b.describe("manager", noon)

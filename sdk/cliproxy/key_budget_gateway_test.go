@@ -53,6 +53,15 @@ func runGateway(path string) int {
 			return 1
 		}
 	}
+	if stored := os.Getenv(storeThatStopsEnv); stored != "" {
+		if err = serveFromAStoreThatStops(stored); err != nil {
+			fmt.Println("store:", err)
+			return 1
+		}
+	}
+	if resets := os.Getenv(claudeResetsEnv); resets != "" {
+		claudeResetsBaseURL = resets
+	}
 	service, err := NewBuilder().WithConfig(cfg).WithConfigPath(path).Build()
 	if err != nil {
 		fmt.Println("build:", err)

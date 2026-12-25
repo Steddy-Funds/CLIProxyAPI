@@ -456,7 +456,7 @@ func TestTheGateAsksTheChangesFromItsFirstRequestOn(t *testing.T) {
 	if _, refusal := service.keyBudgetControl.Change(t.Context(), "manager", request, time.Now); refusal != nil {
 		t.Fatal(refusal)
 	}
-	if _, denied := service.keyBudgetGate.Admit("agent", []string{"claude"}, now); denied == nil || denied.Reason != coreauth.BudgetReasonSpare {
+	if _, denied := service.keyBudgetGate.Admit("agent", "claude-opus-5-5", []string{"claude"}, now); denied == nil || denied.Reason != coreauth.BudgetReasonSpare {
 		t.Errorf("the gate isn't joined to the changes before the manager can ask it: %+v", denied)
 	}
 }

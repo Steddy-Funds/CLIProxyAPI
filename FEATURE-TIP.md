@@ -13,6 +13,7 @@
 | [#4](https://github.com/Steddy-Funds/CLIProxyAPI/pull/4) | Routing keeps 3% of a window in reserve instead of 10%, and nothing once the window is near its reset | `low-quota-percent`, `recover-quota-percent` and `reset-soon-hours` in the [routing guide](docs/model-routing.md#quota-and-recovery) |
 | [#5](https://github.com/Steddy-Funds/CLIProxyAPI/pull/5) | Routing keeps 10% of a window in reserve for a login without a free reset, and nothing for one that has a free reset left. Replaces the 3% of #4 and lowers `reset-soon-hours` to 5 | [Free resets](docs/model-routing.md#free-resets). Needs usage history on. |
 | [#14](https://github.com/Steddy-Funds/CLIProxyAPI/pull/14) | Key budgets, release 1: counts what every client key uses in tokens and list dollars, and learns what a percent of each login is worth. Refuses nobody | [Key budgets](docs/key-budgets.md). Off without a `key-budgets` block. Levels and rates need usage history on. |
+| [#28](https://github.com/Steddy-Funds/CLIProxyAPI/pull/28) | Key budgets, release 2: guarantees, an even pace, changes by one managing key, spare capacity and nitro. A client is told why no login can serve and until when, and a route goes on past a model whose logins are switched off | [Key budgets](docs/key-budgets.md). `enforce: off` refuses no call but a `spare` key's. The last two need no configuration. |
 
 ## Updating the fork
 

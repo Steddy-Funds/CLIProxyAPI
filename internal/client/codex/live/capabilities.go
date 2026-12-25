@@ -84,7 +84,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
 				coreexecutor.ExecutionSessionMetadataKey: callID,
 			},
 		}
-		selection, selectedAuth, errSelect := h.selectOAuth(ctx, session.model, selectionOpts)
+		selection, selectedAuth, errSelect := h.selectOAuth(auth.WithBudgetModel(ctx, session.askedModel), session.model, selectionOpts)
 		if errSelect != nil {
 			writeSelectionError(c, errSelect)
 			return

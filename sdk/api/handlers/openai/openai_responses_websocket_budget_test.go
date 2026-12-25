@@ -24,13 +24,15 @@ type turnBudget struct {
 	mu       sync.Mutex
 	withheld []string
 	asked    []string
+	models   []string
 	reserved int
 }
 
-func (b *turnBudget) Admit(key string, _ []string, now time.Time) (coreauth.View, *coreauth.BudgetDenied) {
+func (b *turnBudget) Admit(key, askedModel string, _ []string, now time.Time) (coreauth.View, *coreauth.BudgetDenied) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.asked = append(b.asked, key)
+	b.models = append(b.models, askedModel)
 	b.reserved++
 	withheld := map[string]*coreauth.BudgetDenied{}
 	for _, id := range b.withheld {
@@ -46,6 +48,12 @@ func (b *turnBudget) Admit(key string, _ []string, now time.Time) (coreauth.View
 func (b *turnBudget) Release(view coreauth.View) { view.End() }
 
 func (b *turnBudget) HoldsInForce(string, time.Time) bool { return false }
+
+func (b *turnBudget) askedModels() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.Join(b.models, " ")
+}
 
 func (b *turnBudget) withhold(ids ...string) {
 	b.mu.Lock()
@@ -63,17 +71,21 @@ type steeredGateway struct {
 	t      *testing.T
 	url    string
 	budget *turnBudget
+	model  string
 
 	mu     sync.Mutex
 	turns  []string
 	finish chan struct{}
 }
 
-const steeredModel = "steered-budget-model"
+const (
+	steeredModel     = "steered-budget-model"
+	routedToSteering = "model-routed-to-steering"
+)
 
 func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 	t.Helper()
-	g := &steeredGateway{t: t, budget: &turnBudget{}, finish: make(chan struct{}, 16)}
+	g := &steeredGateway{t: t, budget: &turnBudget{}, model: steeredModel, finish: make(chan struct{}, 16)}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if err != nil {
@@ -101,20 +113,25 @@ func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 
 	cfg := &config.Config{}
 	cfg.Codex.ResponseSteering, cfg.CodexResponseSteering = true, true
+	cfg.ModelRouting = config.ModelRoutingConfig{Enabled: true, Routes: []config.ModelRoute{{Model: routedToSteering, Fallbacks: []config.ModelRouteTarget{{Model: steeredModel}}}}}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.SetConfig(cfg)
 	manager.RegisterExecutor(runtimeexecutor.NewCodexAutoExecutor(cfg))
 	manager.SetKeyBudget(g.budget)
-	for _, id := range logins {
+	addLogin := func(id, model string, status coreauth.Status) {
 		login := &coreauth.Auth{
-			ID: id, Provider: "codex", Status: coreauth.StatusActive,
+			ID: id, Provider: "codex", Status: status, Disabled: status == coreauth.StatusDisabled,
 			Attributes: map[string]string{"api_key": id, "base_url": upstream.URL, "websockets": "true"},
 		}
 		if _, err := manager.Register(context.Background(), login); err != nil {
 			t.Fatal(err)
 		}
-		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: steeredModel}})
+		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	addLogin("switched-off", routedToSteering, coreauth.StatusDisabled)
+	for _, id := range logins {
+		addLogin(id, steeredModel, coreauth.StatusActive)
 	}
 	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
 	h.SettleBudgetKey = func(ctx context.Context, _ string, _ http.Header, frame []byte) (context.Context, error) {
@@ -144,7 +161,7 @@ func (g *steeredGateway) connect() *websocket.Conn {
 
 func (g *steeredGateway) send(conn *websocket.Conn, name string) {
 	g.t.Helper()
-	frame := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[],"client_metadata":{"name":%q}}`, steeredModel, name)
+	frame := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[],"client_metadata":{"name":%q}}`, g.model, name)
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
 		g.t.Fatal(err)
 	}
@@ -209,6 +226,36 @@ func TestEveryTurnOfASteeredConnectionAsksTheBudget(t *testing.T) {
 	g.wantTurn(conn, "main")
 	if asked, _ := g.budget.state(); asked != "main helper helper main" {
 		t.Errorf("the budget is asked for %q", asked)
+	}
+	if models := g.budget.askedModels(); models != strings.Join([]string{steeredModel, steeredModel, steeredModel, steeredModel}, " ") {
+		t.Errorf("the client asked for %q", models)
+	}
+}
+
+func TestATurnOnARoutedModelIsRefusedUnderTheClientsWord(t *testing.T) {
+	g := steeredGatewayWith(t, "steered-by-a-route")
+	g.model = routedToSteering
+	conn := g.connect()
+	g.wantTurn(conn, "main")
+
+	g.budget.withhold("steered-by-a-route")
+	want := []string{routedToSteering}
+	for _, next := range []struct{ request, asked string }{
+		{`{"type":"response.create","model":"` + routedToSteering + `","input":[]}`, routedToSteering},
+		{`{"type":"response.create","input":[]}`, routedToSteering},
+		{`{"type":"response.steer","previous_response_id":"r1","input":[]}`, routedToSteering},
+		{`{"type":"response.create","model":"` + steeredModel + `","input":[]}`, steeredModel},
+	} {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(next.request)); err != nil {
+			t.Fatal(err)
+		}
+		if frame := g.next(conn); frame.Get("error.code").String() != "gateway_key_budget" {
+			t.Fatalf("after %s: %s", next.request, frame.Raw)
+		}
+		want = append(want, next.asked)
+	}
+	if models := g.budget.askedModels(); models != strings.Join(want, " ") {
+		t.Errorf("the budget hears %q, want %q", models, want)
 	}
 }
 

@@ -462,8 +462,12 @@ func (g *Gate) Describe(status *Status, now time.Time) {
 		return
 	}
 	for i := range status.Keys {
-		counts := refused[status.Keys[i].Key]
+		key := status.Keys[i].Key
+		counts := refused[key]
 		status.Keys[i].Refused = &counts
+		if policy.enforces() || policy.standing(key).mode == config.KeyBudgetModeSpare {
+			status.Keys[i].LastRefused = g.lastRefused.of(key, now)
+		}
 	}
 	for i := range status.Providers {
 		shown := &status.Providers[i]

@@ -151,6 +151,14 @@ func checkRefusal(t *testing.T, refusal ojson.Result, errorType, retryAfter stri
 	}
 }
 
+func (g *gateway) lastRefused(name string) (models []string) {
+	for _, refusal := range g.used(name).Get("last_refused").Array() {
+		models = append(models, refusal.Get("model").String())
+	}
+	slices.Sort(models)
+	return slices.Compact(models)
+}
+
 func TestEveryPathGetsItsOwnRefusal(t *testing.T) {
 	upstream, attempts := fakeUpstream(t)
 	for _, passthrough := range []string{"", "requests: {passthrough-headers: true}\n"} {
@@ -190,13 +198,64 @@ func TestEveryPathGetsItsOwnRefusal(t *testing.T) {
 			eventually(t, "the status counts the refusals", func() bool {
 				return strings.Contains(g.used("agent").Get("refused").Raw, strconv.FormatInt(refusedCalls, 10))
 			}, func() string { return g.used("agent").Raw })
+			if asked := []string{"claude-opus-5-5", "gpt-6.2-sol", "gpt-realtime", "house-model"}; !slices.Equal(g.lastRefused("agent"), asked) {
+				t.Errorf("last_refused: %s", g.used("agent").Get("last_refused").Raw)
+			}
+			if own := g.status("client-agent").Get("keys"); own.Get("#").Int() != 1 || own.Get("0.last_refused.#").Int() == 0 {
+				t.Errorf("the key's own view: %s", own.Raw)
+			}
 			g.mustCall("/v1/messages", "client-product", claudeCall, nil)
+			if other := g.status("client-product").Get("keys"); other.Get("#").Int() != 1 || other.Get("0.last_refused").Raw != "null" {
+				t.Errorf("another key's view: %s", other.Raw)
+			}
 			for _, secret := range []string{"client-agent", "upstream-good"} {
 				if strings.Contains(g.log.String(), secret) {
 					t.Errorf("%s is in the log", secret)
 				}
 			}
 		})
+	}
+}
+
+func TestARefusalIsListedUnderTheModelTheClientNamed(t *testing.T) {
+	upstream, attempts := fakeUpstream(t)
+	files := gatewayIn(t, upstream, "")
+	files.write(t, upstream, strings.Replace(files.block(), "{name: agent, mode: free, ", "{name: agent, mode: spare, ", 1))
+	files.edit(t, "  openai-compatibility:\n", "  meta: [{name: muse-made-up, base-url: "+upstream+", keys: [{api-key: upstream-muse}]}]\n  xai: [{name: xai-made-up, base-url: "+upstream+", keys: [{api-key: upstream-xai}]}]\n  openai-compatibility:\n")
+	g := files.start(t)
+	status, _, secret := g.answer("/v1/realtime/client_secrets", "client-agent", `{"session":{"type":"realtime","model":"gpt-realtime-mini"}}`)
+	if status != http.StatusOK || secret.Get("value").String() == "" {
+		t.Fatalf("no client secret: %d", status)
+	}
+	const namesNoModel = ""
+	var want []string
+	for _, call := range []struct{ name, method, path, key, body, model string }{
+		{"a Codex search", http.MethodPost, "/backend-api/codex/alpha/search", "client-agent", `{"id":"s1","model":"codex-search-model","query":"hi"}`, "codex-search-model"},
+		{"a search", http.MethodPost, "/v1/alpha/search", "client-agent", `{"id":"s1","model":"plain-search-model","query":"hi"}`, "plain-search-model"},
+		{"Muse Code", http.MethodPost, "/muse-code/search", "client-agent", `{"model":"muse-search-model","query":"hi"}`, "muse-search-model"},
+		{"Muse Code without a model", http.MethodPost, "/muse-code/search", "client-agent", `{"query":"hi"}`, namesNoModel},
+		{"a call with a client secret", http.MethodPost, "/v1/realtime/calls", secret.Get("value").String(), `{"sdp":"v=0"}`, "gpt-realtime-mini"},
+		{"an image", http.MethodPost, "/v1/images/generations", "client-agent", `{"model":"gpt-image-1.5","prompt":"hi"}`, "gpt-image-1.5"},
+		{"an image edit", http.MethodPost, "/v1/images/edits", "client-agent", `{"prompt":"hi","images":[{"image_url":"data:image/png;base64,AA=="}]}`, "gpt-image-2"},
+		{"a video", http.MethodPost, "/openai/v1/videos", "client-agent", `{"model":"sora-2","prompt":"hi"}`, "sora-2"},
+		{"an xAI video", http.MethodPost, "/v1/videos/generations", "client-agent", `{"model":"xai/grok-imagine-video","prompt":"hi"}`, "xai/grok-imagine-video"},
+		{"speech", http.MethodPost, "/v1/audio/speech", "client-agent", `{"model":"tts-1","input":"hi"}`, "tts-1"},
+		{"speech without a model", http.MethodPost, "/v1/tts", "client-agent", `{"input":"hi"}`, "grok-tts"},
+		{"a video's status", http.MethodGet, "/v1/videos/made-up", "client-agent", "", namesNoModel},
+	} {
+		if code, body := g.call(call.method, call.path, call.key, call.body, nil); code != http.StatusTooManyRequests {
+			t.Errorf("%s: %d %s", call.name, code, body)
+		}
+		if call.model != namesNoModel {
+			want = append(want, call.model)
+		}
+		slices.Sort(want)
+		if listed := g.lastRefused("agent"); !slices.Equal(listed, want) {
+			t.Errorf("after %s: %q, want %q", call.name, listed, want)
+		}
+	}
+	if tried := attempts.Load(); tried != 0 {
+		t.Errorf("%d refused calls went upstream", tried)
 	}
 }
 
@@ -225,6 +284,12 @@ func TestAWebsocketIsRefusedByAFrameAndTheSessionGoesOnOnceItOpens(t *testing.T)
 			}
 			checkRefusal(t, frame.Get("error"), usageLimitReached, frame.Get("headers.Retry-After").String())
 		}
+	}
+	if _, response, err := websocket.DefaultDialer.Dial("ws://"+g.address+"/v1/realtime?model=gpt-realtime", http.Header{"Authorization": {"Bearer client-agent"}}); err == nil || response == nil || response.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("a realtime connection: %v %+v", err, response)
+	}
+	if asked := []string{"gpt-6.2-sol", "gpt-realtime"}; !slices.Equal(g.lastRefused("agent"), asked) {
+		t.Errorf("last_refused: %s", g.used("agent").Get("last_refused").Raw)
 	}
 	if tried := attempts.Load(); tried != 0 {
 		t.Errorf("%d refused turns went upstream", tried)
