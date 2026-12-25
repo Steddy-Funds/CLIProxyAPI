@@ -68,11 +68,12 @@ type PriceTable struct {
 type modelRates [bands]Rate
 
 type Prices struct {
-	readAt    time.Time
-	models    map[string]modelRates
-	overrides map[string]config.ModelPrice
-	dearest   sync.Map
-	resolved  sync.Map
+	readAt          time.Time
+	cacheReadWeight float64
+	models          map[string]modelRates
+	overrides       map[string]config.ModelPrice
+	dearest         sync.Map
+	resolved        sync.Map
 }
 
 type resolvedPrice struct {
@@ -81,12 +82,14 @@ type resolvedPrice struct {
 	known bool
 }
 
-func NewPrices(overrides map[string]config.ModelPrice) (*Prices, error) {
-	return pricesFrom(listedPrices, overrides)
+type Cost struct{ USD, MeterUSD float64 }
+
+func NewPrices(overrides map[string]config.ModelPrice, cacheReadWeight float64) (*Prices, error) {
+	return pricesFrom(listedPrices, overrides, cacheReadWeight)
 }
 
-func pricesFrom(listed []byte, overrides map[string]config.ModelPrice) (*Prices, error) {
-	prices := &Prices{models: map[string]modelRates{}, overrides: make(map[string]config.ModelPrice, len(overrides))}
+func pricesFrom(listed []byte, overrides map[string]config.ModelPrice, cacheReadWeight float64) (*Prices, error) {
+	prices := &Prices{cacheReadWeight: cacheReadWeight, models: map[string]modelRates{}, overrides: make(map[string]config.ModelPrice, len(overrides))}
 	for model, price := range overrides {
 		prices.overrides[modelName(model)] = price
 	}
@@ -114,18 +117,20 @@ func (p *Prices) ReadAt() time.Time { return p.readAt }
 
 func (p *Prices) Known(provider, model string) bool { return p.resolve(provider, model).known }
 
-func (p *Prices) Cost(provider, model string, band uint8, tier string, tokens Tokens) float64 {
+func (p *Prices) Cost(provider, model string, band uint8, tier string, tokens Tokens) Cost {
 	price := p.resolve(provider, model)
 	rate := price.rates[min(int(band), bands-1)]
-	usd := (float64(tokens.Uncached+tokens.Unclassified)*rate.Input +
-		float64(tokens.CacheRead)*rate.CacheRead +
+	cacheReads := float64(tokens.CacheRead) * rate.CacheRead / 1e6
+	others := (float64(tokens.Uncached+tokens.Unclassified)*rate.Input +
 		float64(tokens.CacheWrite5m)*rate.CacheWrite5m +
 		float64(tokens.CacheWrite1h)*rate.CacheWrite1h +
 		float64(tokens.Output)*rate.Output) / 1e6
 	if factor, ok := tierFactors[[2]string{price.name, tier}]; ok {
-		usd *= factor
+		cacheReads *= factor
+		others *= factor
 	}
-	return usd + float64(tokens.WebSearches)*rate.WebSearch
+	others += float64(tokens.WebSearches) * rate.WebSearch
+	return Cost{USD: others + cacheReads, MeterUSD: others + cacheReads*p.cacheReadWeight}
 }
 
 func (p *Prices) resolve(provider, model string) resolvedPrice {

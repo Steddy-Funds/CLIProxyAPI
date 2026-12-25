@@ -19,6 +19,8 @@ import (
 const (
 	flushEvery       = 10 * time.Second
 	levelsStaleAfter = time.Hour
+
+	everyCacheReadCounts = 1
 )
 
 const (
@@ -65,7 +67,7 @@ func (s *state) mode(key string) string {
 func New(deps Deps) *Budgets { return newBudgets(deps, NewKV(nil), time.Now) }
 
 func newBudgets(deps Deps, store *KV, now func() time.Time) *Budgets {
-	prices, err := NewPrices(nil)
+	prices, err := NewPrices(nil, everyCacheReadCounts)
 	budgets := &Budgets{deps: deps, now: now, store: store, ledger: NewBook(store, prices)}
 	budgets.others.Store(&Neighbours{Ledger: budgets.ledger, Store: store})
 	budgets.reportPrices(err)
@@ -141,7 +143,7 @@ func (b *Budgets) Apply(block *config.KeyBudgetsConfig) {
 	for _, key := range block.Keys {
 		next.keys[key.Name] = key
 	}
-	prices, errPrices := NewPrices(block.Prices)
+	prices, errPrices := NewPrices(block.Prices, block.CacheReadWeight)
 	b.reportPrices(errPrices)
 	b.ledger.SetPrices(prices)
 	b.readNames(block.NamesFile, current == nil || current.block.NamesFile != block.NamesFile)

@@ -99,7 +99,7 @@ func (b *Budgets) allKeys(current *state, used map[string]map[string]Spend) []st
 func usageOf(providers map[string]Spend) Usage {
 	var sum Spend
 	for _, spend := range providers {
-		sum.add(spend.Tokens, spend.USD)
+		sum.merge(spend)
 	}
 	return Usage{Calls: sum.Calls, USD: sum.USD, Tokens: UsageTokens{
 		Uncached:     sum.Tokens.Uncached,

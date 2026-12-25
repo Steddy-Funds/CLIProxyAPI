@@ -63,15 +63,20 @@ type Filter struct {
 }
 
 type Spend struct {
-	Calls  int64
-	Tokens Tokens
-	USD    float64
+	Calls         int64
+	Tokens        Tokens
+	USD, MeterUSD float64
 }
 
-func (s *Spend) add(tokens Tokens, usd float64) {
+func (s *Spend) add(tokens Tokens, cost Cost) {
 	s.Calls += tokens.Calls
 	s.Tokens.add(tokens)
-	s.USD += usd
+	s.USD += cost.USD
+	s.MeterUSD += cost.MeterUSD
+}
+
+func (s *Spend) merge(more Spend) {
+	s.add(more.Tokens, Cost{USD: more.USD, MeterUSD: more.MeterUSD})
 }
 
 type NoLedger struct{}
@@ -142,22 +147,22 @@ func hourOf(t time.Time) int64 { return t.Unix() - t.Unix()%hourSeconds }
 func (b *Book) Add(entry EntryKey, tokens Tokens) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	usd := b.add(entry, tokens, true)
-	if usd > 0 && tokens.Calls > 0 {
-		who := [2]string{b.name(entry.Key), b.name(entry.Provider)}
+	at, cost := b.add(entry, tokens, true)
+	if cost.USD > 0 && tokens.Calls > 0 {
+		who := [2]string{at.key, at.provider}
 		costs := b.recent[who]
 		if costs == nil {
 			costs = &recentCosts{}
 			b.recent[who] = costs
 		}
-		costs.add(usd / float64(tokens.Calls))
+		costs.add(recentCall{line: at, tokens: tokens, meterUSD: cost.MeterUSD / float64(tokens.Calls)})
 	}
 }
 
-func (b *Book) add(entry EntryKey, tokens Tokens, dirty bool) float64 {
+func (b *Book) add(entry EntryKey, tokens Tokens, dirty bool) (line, Cost) {
 	entry.Hour -= entry.Hour % hourSeconds
 	if entry.Hour < b.oldest {
-		return 0
+		return line{}, Cost{}
 	}
 	at := line{
 		key:      b.name(entry.Key),
@@ -177,15 +182,15 @@ func (b *Book) add(entry EntryKey, tokens Tokens, dirty bool) float64 {
 	hour.lines[at] = sum
 	hour.dirty = hour.dirty || dirty
 
-	usd := b.prices.Cost(at.provider, at.model, at.band, at.tier, tokens)
+	cost := b.prices.Cost(at.provider, at.model, at.band, at.tier, tokens)
 	who := spender{at.key, at.provider, at.login}
 	spend := hour.spends[who]
-	spend.add(tokens, usd)
+	spend.add(tokens, cost)
 	hour.spends[who] = spend
 
 	used := [2]string{at.provider, at.model}
 	b.models[used] = max(b.models[used], entry.Hour)
-	return usd
+	return at, cost
 }
 
 func (b *Book) name(text string) string {
@@ -203,6 +208,9 @@ func (b *Book) SetPrices(prices *Prices) {
 	hours := make([]int64, 0, len(b.hours))
 	for hour := range b.hours {
 		hours = append(hours, hour)
+	}
+	for _, costs := range b.recent {
+		costs.reprice(prices)
 	}
 	b.mu.Unlock()
 	for _, at := range hours {
@@ -275,7 +283,7 @@ func (b *Book) Sum(filter Filter, now time.Time) Spend {
 			filter.Login != "" && filter.Login != who.login {
 			return
 		}
-		sum.add(spend.Tokens, spend.USD)
+		sum.merge(spend)
 	})
 	return sum
 }
@@ -289,7 +297,7 @@ func (b *Book) ByKey(since, now time.Time) map[string]map[string]Spend {
 			sums[who.key] = providers
 		}
 		sum := providers[who.provider]
-		sum.add(spend.Tokens, spend.USD)
+		sum.merge(spend)
 		providers[who.provider] = sum
 	})
 	return sums
@@ -311,35 +319,57 @@ func (b *Book) Unpriced(since time.Time) []string {
 func (b *Book) Recent(key, provider string, now time.Time) float64 {
 	b.mu.RLock()
 	costs := b.recent[[2]string{key, provider}]
-	var usd float64
+	var meterUSD float64
 	if costs != nil {
-		usd = costs.p90
+		meterUSD = costs.p90
 	}
 	b.mu.RUnlock()
 	if costs != nil {
-		return usd
+		return meterUSD
 	}
 	week := b.Sum(Filter{Key: key, Provider: provider, Since: now.Add(-weekLong)}, now)
 	if calls := week.Calls - week.Tokens.Failed; calls > 0 {
-		return week.USD / float64(calls)
+		return week.MeterUSD / float64(calls)
 	}
 	return 0
 }
 
-type recentCosts struct {
-	usd  []float64
-	next int
-	p90  float64
+type recentCall struct {
+	line     line
+	tokens   Tokens
+	meterUSD float64
 }
 
-func (c *recentCosts) add(usd float64) {
-	if len(c.usd) < recentCalls {
-		c.usd = append(c.usd, usd)
+type recentCosts struct {
+	calls []recentCall
+	next  int
+	p90   float64
+}
+
+func (c *recentCosts) add(call recentCall) {
+	if len(c.calls) < recentCalls {
+		c.calls = append(c.calls, call)
 	} else {
-		c.usd[c.next] = usd
+		c.calls[c.next] = call
 		c.next = (c.next + 1) % recentCalls
 	}
-	sorted := slices.Clone(c.usd)
+	c.rank()
+}
+
+func (c *recentCosts) reprice(prices *Prices) {
+	for i := range c.calls {
+		call := &c.calls[i]
+		at := call.line
+		call.meterUSD = prices.Cost(at.provider, at.model, at.band, at.tier, call.tokens).MeterUSD / float64(call.tokens.Calls)
+	}
+	c.rank()
+}
+
+func (c *recentCosts) rank() {
+	sorted := make([]float64, len(c.calls))
+	for i := range c.calls {
+		sorted[i] = c.calls[i].meterUSD
+	}
 	slices.Sort(sorted)
 	c.p90 = sorted[(len(sorted)*9-1)/10]
 }

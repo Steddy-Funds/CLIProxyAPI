@@ -379,3 +379,20 @@ func TestOtherPartsValuesAreWrittenThoughTheLedgerIsNotRead(t *testing.T) {
 		t.Errorf("wrote %v", client.sets)
 	}
 }
+
+func TestBlocksCacheReadWeightAppliesAtOnceAndLeavesTheStatusAlone(t *testing.T) {
+	budgets := budgetsFor(t, Deps{}, nil)
+	budgets.ledger.Add(use("swarm", "claude", "1", testNow), Tokens{Calls: 1, CacheRead: 1_000_000})
+	before := budgets.ledger.Sum(Filter{}, testNow)
+	shown := statusOf(t, budgets, "swarm").Get("keys").Raw
+	block := testBlock(budgets.state.Load().block.NamesFile)
+	block.CacheReadWeight = 0.5
+	budgets.Apply(block)
+	after := budgets.ledger.Sum(Filter{}, testNow)
+	if before.USD <= 0 || before.USD != before.MeterUSD || after.USD != before.USD || !closeTo(after.MeterUSD, before.USD/2) {
+		t.Errorf("before %+v, after %+v", before, after)
+	}
+	if now := statusOf(t, budgets, "swarm").Get("keys").Raw; now != shown {
+		t.Errorf("the status changed from %s to %s", shown, now)
+	}
+}

@@ -30,7 +30,7 @@ func testPrices(t *testing.T, overrides map[string]config.ModelPrice) *Prices {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prices, err := pricesFrom(listed, overrides)
+	prices, err := pricesFrom(listed, overrides, everyCacheReadCounts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestCostIsDollarsPerMillionTokensOfEachClass(t *testing.T) {
 		"output":                         {Tokens{Output: million}, 20},
 		"web searches":                   {Tokens{WebSearches: 3}, 0.03},
 	} {
-		if got := prices.Cost("claude", "claude-opus-5-5", 0, "", test.tokens); !closeTo(got, test.want) {
+		if got := prices.Cost("claude", "claude-opus-5-5", 0, "", test.tokens).USD; !closeTo(got, test.want) {
 			t.Errorf("%s: %v, want %v", name, got, test.want)
 		}
 	}
@@ -89,28 +89,28 @@ func TestPromptOfAThresholdsSizeIsStillInTheBandBelow(t *testing.T) {
 	}
 	prices := testPrices(t, nil)
 	tokens := Tokens{Uncached: 1_000_000, Output: 1_000_000}
-	if below, above := prices.Cost("codex", "gpt-5.5", Band(272_000), "", tokens), prices.Cost("codex", "gpt-5.5", Band(272_001), "", tokens); !closeTo(below, 35) || !closeTo(above, 55) {
+	if below, above := prices.Cost("codex", "gpt-5.5", Band(272_000), "", tokens).USD, prices.Cost("codex", "gpt-5.5", Band(272_001), "", tokens).USD; !closeTo(below, 35) || !closeTo(above, 55) {
 		t.Errorf("below %v, above %v", below, above)
 	}
 }
 
 func TestFastModeDoublesOnlyTheModelsThatChargeForIt(t *testing.T) {
-	prices, err := NewPrices(nil)
+	prices, err := NewPrices(nil, everyCacheReadCounts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tokens := Tokens{Uncached: 1000, Output: 1000}
 	for model, factor := range map[string]float64{"claude-opus-5-5": 2, "claude-fable-5-2": 2, "claude-opus-5-6": 1, "claude-sonnet-5-6": 1} {
-		listed := prices.Cost("claude", model, 0, "", tokens)
-		if fast := prices.Cost("claude", model, 0, TierFast, tokens); listed <= 0 || !closeTo(fast, factor*listed) {
+		listed := prices.Cost("claude", model, 0, "", tokens).USD
+		if fast := prices.Cost("claude", model, 0, TierFast, tokens).USD; listed <= 0 || !closeTo(fast, factor*listed) {
 			t.Errorf("%s: %v fast, %v listed", model, fast, listed)
 		}
 	}
 	searches := Tokens{WebSearches: 1}
-	if prices.Cost("claude", "claude-opus-5-5", 0, TierFast, searches) != prices.Cost("claude", "claude-opus-5-5", 0, "", searches) {
+	if prices.Cost("claude", "claude-opus-5-5", 0, TierFast, searches).USD != prices.Cost("claude", "claude-opus-5-5", 0, "", searches).USD {
 		t.Error("fast mode doubled a web search")
 	}
-	if prices.Cost("codex", "gpt-5.5", 0, TierPriority, tokens) != prices.Cost("codex", "gpt-5.5", 0, "", tokens) {
+	if prices.Cost("codex", "gpt-5.5", 0, TierPriority, tokens).USD != prices.Cost("codex", "gpt-5.5", 0, "", tokens).USD {
 		t.Error("priority has a price the list doesn't give")
 	}
 }
@@ -133,21 +133,21 @@ func TestNamesOfOneModel(t *testing.T) {
 }
 
 func TestUnknownModelCostsTheDearestOfItsProvider(t *testing.T) {
-	prices, err := NewPrices(nil)
+	prices, err := NewPrices(nil, everyCacheReadCounts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tokens := Tokens{Uncached: 1_000_000, Output: 1_000_000}
-	unknown := prices.Cost("claude", "claude-made-up-9", 0, "", tokens)
+	unknown := prices.Cost("claude", "claude-made-up-9", 0, "", tokens).USD
 	for _, model := range registry.GetStaticModelDefinitionsByChannel("claude") {
-		if cost := prices.Cost("claude", model.ID, 0, "", tokens); cost > unknown {
+		if cost := prices.Cost("claude", model.ID, 0, "", tokens).USD; cost > unknown {
 			t.Errorf("%s costs %v, the unknown model %v", model.ID, cost, unknown)
 		}
 	}
 	if prices.Known("claude", "claude-made-up-9") || unknown <= 0 {
 		t.Errorf("unknown model: %v", unknown)
 	}
-	if elsewhere := prices.Cost("some-plugin", "made-up", 0, "", tokens); elsewhere < unknown {
+	if elsewhere := prices.Cost("some-plugin", "made-up", 0, "", tokens).USD; elsewhere < unknown {
 		t.Errorf("an unknown provider costs %v, less than claude's %v", elsewhere, unknown)
 	}
 }
@@ -160,19 +160,19 @@ func TestBlocksPriceReplacesTheListsInEveryBand(t *testing.T) {
 		"free-one": {Input: number(0), Output: number(0), CacheRead: number(0), CacheWrite5m: number(0), CacheWrite1h: number(0), WebSearch: number(0)},
 	})
 	tokens := Tokens{Uncached: 1_000_000, Output: 1_000_000}
-	if got := prices.Cost("codex", "gpt-5.5", 3, "", tokens); !closeTo(got, 1+45) {
+	if got := prices.Cost("codex", "gpt-5.5", 3, "", tokens).USD; !closeTo(got, 1+45) {
 		t.Errorf("one rate given: %v", got)
 	}
-	if got := prices.Cost("codex", "new-one", 0, "", tokens); !closeTo(got, 5) || !prices.Known("codex", "new-one") {
+	if got := prices.Cost("codex", "new-one", 0, "", tokens).USD; !closeTo(got, 5) || !prices.Known("codex", "new-one") {
 		t.Errorf("a model only the block has: %v", got)
 	}
-	if got := prices.Cost("codex", "free-one", 0, "", tokens); got != 0 || !prices.Known("codex", "free-one") {
+	if got := prices.Cost("codex", "free-one", 0, "", tokens).USD; got != 0 || !prices.Known("codex", "free-one") {
 		t.Errorf("a price of zero: %v", got)
 	}
 }
 
 func TestShippedPricesCoverTheCatalogs(t *testing.T) {
-	prices, err := NewPrices(nil)
+	prices, err := NewPrices(nil, everyCacheReadCounts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,11 +195,11 @@ func TestShippedPricesCoverTheCatalogs(t *testing.T) {
 
 func TestUnreadablePriceTableStillAnswers(t *testing.T) {
 	for _, listed := range []string{"", "{", `{"version":9,"models":{"a":[]}}`} {
-		prices, err := pricesFrom([]byte(listed), nil)
+		prices, err := pricesFrom([]byte(listed), nil, everyCacheReadCounts)
 		if err == nil {
 			t.Errorf("%q was taken", listed)
 		}
-		if cost := prices.Cost("claude", "claude-opus-5-5", 9, TierFast, Tokens{Output: 1}); cost != 0 {
+		if cost := prices.Cost("claude", "claude-opus-5-5", 9, TierFast, Tokens{Output: 1}).USD; cost != 0 {
 			t.Errorf("cost %v without a table", cost)
 		}
 	}

@@ -147,7 +147,7 @@ func TestLedgerSurvivesARestart(t *testing.T) {
 		t.Errorf("stored %+v, want %+v", stored, every)
 	}
 	want := ledger.Sum(Filter{}, testNow)
-	want.add(million(1), 4)
+	want.add(million(1), Cost{USD: 4, MeterUSD: 4})
 	if got := next.Sum(Filter{}, testNow); got.Calls != want.Calls || got.Tokens != want.Tokens || !closeTo(got.USD, want.USD) {
 		t.Errorf("after a restart %+v, want %+v", got, want)
 	}
@@ -312,5 +312,26 @@ func TestLedgerUnderConcurrentUse(t *testing.T) {
 	kept, stored := ledger.Sum(Filter{}, testNow), next.Sum(Filter{}, testNow)
 	if kept.Calls != 800 || !closeTo(kept.USD/1000, 3.2) || !reflect.DeepEqual(kept.Tokens, stored.Tokens) {
 		t.Errorf("kept %+v, stored %+v", kept, stored)
+	}
+}
+
+func TestCacheReadWeightChangesOnlyWhatIsWeighedAgainstALogin(t *testing.T) {
+	ledger := NewBook(storeOn(nil), testPrices(t, nil))
+	tokens := Tokens{Calls: 1, Uncached: 1_000_000, CacheRead: 10_000_000}
+	ledger.Add(use("a", "claude", "1", testNow), tokens)
+	ledger.addStored(hourOf(testNow), []storedLine{{Key: "stored", Provider: "claude", Model: "claude-opus-5-5", Calls: 1, Uncached: 1_000_000, CacheRead: 10_000_000}})
+	for _, test := range []struct{ weight, usd, meterUSD float64 }{{1, 6, 6}, {0.5, 6, 5}, {0, 6, 4}, {1, 6, 6}} {
+		prices := testPrices(t, nil)
+		prices.cacheReadWeight = test.weight
+		ledger.SetPrices(prices)
+		for _, key := range []string{"a", "stored"} {
+			sum := ledger.Sum(Filter{Key: key}, testNow)
+			if !closeTo(sum.USD, test.usd) || !closeTo(sum.MeterUSD, test.meterUSD) {
+				t.Errorf("weight %v: %s has %+v", test.weight, key, sum)
+			}
+			if recent := ledger.Recent(key, "claude", testNow); !closeTo(recent, test.meterUSD) {
+				t.Errorf("weight %v: a call of %s costs %v, want %v", test.weight, key, recent, test.meterUSD)
+			}
+		}
 	}
 }
