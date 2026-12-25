@@ -88,7 +88,7 @@ func agyModelOf(info *registry.ModelInfo) (agyModel, bool) {
 	if info == nil || info.DisplayName == "" || strings.EqualFold(info.DisplayName, info.ID) {
 		return agyModel{}, false
 	}
-	if slices.Contains(info.SupportedOutputModalities, "image") {
+	if slices.ContainsFunc(info.SupportedOutputModalities, isImageModality) {
 		return agyModel{}, false
 	}
 	id := strings.ToLower(info.ID)
@@ -103,10 +103,14 @@ func agyModelOf(info *registry.ModelInfo) (agyModel, bool) {
 		return agyModel{}, false
 	}
 	family, level := id[:separator], id[separator+1:]
-	if strings.HasSuffix(family, "-tiered") || antigravitycatalog.NormalizeThinkingLevelString(level) != level {
+	if level == "" || strings.HasSuffix(family, "-tiered") || antigravitycatalog.NormalizeThinkingLevelString(level) != level {
 		return agyModel{}, false
 	}
 	return agyModel{info: info, family: family, level: level, group: agyGroupOf(family)}, true
+}
+
+func isImageModality(modality string) bool {
+	return strings.EqualFold(modality, "image")
 }
 
 func agyGroupOf(family string) agyGroup {

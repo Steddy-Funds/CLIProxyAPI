@@ -28,6 +28,8 @@ func antigravityLoginModels() []*registry.ModelInfo {
 	}
 	image := named("gemini-9-image-high", "Gemini 9 Image (High)")
 	image.SupportedOutputModalities = []string{"text", "image"}
+	painter := named("gemini-9-painter-high", "Gemini 9 Painter (High)")
+	painter.SupportedOutputModalities = []string{"TEXT", "IMAGE"}
 	return []*registry.ModelInfo{
 		named("claude-opus-9-low", "Claude Opus 9 (Low)"),
 		named("claude-opus-9-high", "Claude Opus 9 (High)"),
@@ -47,7 +49,9 @@ func antigravityLoginModels() []*registry.ModelInfo {
 		named("team/claude-opus-9-medium", "Claude Opus 9 (Medium)"),
 		named("tab_flash_preview", "tab_flash_preview"),
 		named("chat_20706", ""),
+		named("gemini-4-neon-", "Gemini 4 Neon"),
 		image,
+		painter,
 	}
 }
 
@@ -121,6 +125,7 @@ func TestOtherClientsKeepTheFullModelList(t *testing.T) {
 	}
 	slices.Sort(want)
 
+	listModels(t, agyACPUserAgent)
 	for _, userAgent := range []string{"", "google-genai-sdk/1.0", "antigravity/cli/1.6.4 (auth_method=oauth-personal)", "antigravity/9.0"} {
 		got := listModels(t, userAgent)
 		if !slices.Equal(sortedNames(got), want) {
