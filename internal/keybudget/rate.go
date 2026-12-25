@@ -212,7 +212,13 @@ func (b *RateBook) provider(name string) (*providerRates, error) {
 			if cutAt.After(w.After) {
 				w.interrupt(cutAt)
 			}
+			if w.Open != nil && w.Open.From.IsZero() {
+				w.Open.From = w.Open.Since
+			}
 		}
+	}
+	if kept.Jump != (RateJump{}) {
+		b.feed.Add(jumpSeen(name, kept.Jump))
 	}
 	b.providers[name] = kept
 	return kept, nil
@@ -273,14 +279,18 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 			}
 		}
 	}
+	margin := b.marginNow()
 	for name, p := range b.providers {
-		settled, expired := p.settle(b.marginNow(), now), p.expire(now)
-		isNew := p.seeJump(b.marginNow())
+		if p.startOver(b.inForceSince(name, now)) {
+			changed[name] = true
+		}
+		settled, expired := p.settle(margin, now), p.expire(now)
+		isNew := p.seeJump(margin)
 		if settled || expired || changed[name] {
 			b.save(name, p)
 		}
 		if isNew {
-			b.feed.Add(jumpSeen(name, p.Jump, now))
+			b.feed.Add(jumpSeen(name, p.Jump))
 		}
 	}
 	b.publish()
@@ -449,7 +459,7 @@ func (p *providerRates) startOver(since time.Time) (startedOver bool) {
 	if !since.After(p.Since) {
 		return false
 	}
-	p.Since, p.Blocks, p.Told = since, nil, RateJump{}
+	*p = providerRates{V: p.V, Ready: p.Ready, Since: since, Windows: p.Windows}
 	for _, windows := range p.Windows {
 		for _, w := range windows {
 			w.Learned = slices.DeleteFunc(w.Learned, func(l lesson) bool { return l.From.Before(since) })
@@ -539,9 +549,9 @@ func jumpOf(blocks []judged, margin float64) (jump RateJump, seen bool) {
 
 func withinFactor(a, b, margin float64) bool { return max(a/b, b/a) <= margin+1e-9 }
 
-func jumpSeen(provider string, jump RateJump, now time.Time) Event {
+func jumpSeen(provider string, jump RateJump) Event {
 	return Event{
-		ID: fmt.Sprintf("rate-jump-%s-%d", provider, jump.Since.Unix()), At: now, Kind: EventRateJump, Provider: provider,
+		ID: fmt.Sprintf("rate-jump-%s-%d", provider, jump.Since.Unix()), At: jump.Since, Kind: EventRateJump, Provider: provider,
 		Detail: map[string]any{"from_usd": jump.FromUSD, "to_usd": jump.ToUSD, "since": jump.Since},
 	}
 }

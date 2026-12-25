@@ -130,15 +130,22 @@ func TestAJumpIsInTheStatusAndTheFeed(t *testing.T) {
 	}
 	g.points(20, 15)
 	jump := check().Get("rate_jump")
-	if !near(jump.Get("from_usd").Float(), 29, 1) || !near(jump.Get("to_usd").Float(), 15, 0.01) || jump.Get("since").String() == "" {
+	if !near(jump.Get("from_usd").Float(), 29, 1) || !near(jump.Get("to_usd").Float(), 15, 0.01) || jump.Get("since").String() != g.now.Format(time.RFC3339) {
 		t.Fatalf("after: %s", check().Raw)
 	}
 	if err := g.feed.Flush(context.Background(), g.now); err != nil {
 		t.Fatal(err)
 	}
-	page, err := g.feed.Page("", 10, func(Event) bool { return true }, g.now)
-	if err != nil || len(page.Events) != 1 || page.Events[0].Kind != "rate_jump" || page.Events[0].Provider != "claude" {
-		t.Fatalf("feed: %+v %v", page, err)
+	for role, want := range map[string]int{RoleManager: 1, RoleReader: 0} {
+		page, err := g.feed.Page("", 10, SeenBy(Caller{Key: "app", Role: role}), g.now)
+		if err != nil || len(page.Events) != want {
+			t.Fatalf("a %s sees %+v %v", role, page, err)
+		}
+		for _, event := range page.Events {
+			if event.Kind != "rate_jump" || event.Provider != "claude" || event.Detail["to_usd"] != jump.Get("to_usd").Float() || event.Detail["since"] != jump.Get("since").String() {
+				t.Fatalf("event %+v, status %s", event, jump.Raw)
+			}
+		}
 	}
 }
 

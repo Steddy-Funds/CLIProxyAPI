@@ -267,7 +267,7 @@ key and every login, with the login's email masked. Without the block the answer
   factor: a percent's worth went from `from_usd` to `to_usd`, both the average of the two. The
   change lies before `since`, when the second of them closed. A block of a login that had no
   worth of its own yet doesn't count here, and one that shows use elsewhere is no such sign. It
-  stays until the check passes again.
+  stays until the check no longer fails.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
   login was used elsewhere. They teach no rate, and count in the check. A login's first block
   is measured against its own average, so steady use elsewhere shows only in the check.
