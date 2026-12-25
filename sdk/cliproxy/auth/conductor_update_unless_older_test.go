@@ -7,14 +7,16 @@ import (
 
 func TestUpdateUnlessOlder(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		older       uint64
-		unversioned bool
-		taken       bool
+		name            string
+		older           uint64
+		unversioned     bool
+		registeredAgain bool
+		taken           bool
 	}{
 		{name: "the current generation", taken: true},
 		{name: "one generation older", older: 1},
 		{name: "without a generation", unversioned: true, taken: true},
+		{name: "from before the login was registered again", registeredAgain: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager := NewManager(nil, nil, nil)
@@ -33,6 +35,14 @@ func TestUpdateUnlessOlder(t *testing.T) {
 			incoming.Generation -= tc.older
 			if tc.unversioned {
 				incoming.Generation = 0
+			}
+			if tc.registeredAgain {
+				if current, err = manager.Register(context.Background(), &Auth{ID: "one", Label: "current", Provider: "claude", Metadata: map[string]any{"type": "claude"}}); err != nil {
+					t.Fatal(err)
+				}
+				if incoming.Generation <= current.Generation {
+					t.Fatalf("generation %d has to be above %d", incoming.Generation, current.Generation)
+				}
 			}
 			answer, err := manager.UpdateUnlessOlder(context.Background(), incoming)
 			if err != nil {

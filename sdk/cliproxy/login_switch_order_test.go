@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,11 @@ type pausingStore struct {
 	pauseNext atomic.Bool
 	saving    chan struct{}
 	goOn      chan struct{}
+	resumed   sync.Once
+}
+
+func (s *pausingStore) resume() {
+	s.resumed.Do(func() { close(s.goOn) })
 }
 
 func (s *pausingStore) Save(ctx context.Context, auth *coreauth.Auth) (string, error) {
@@ -63,6 +69,7 @@ func TestALoginSwitchedWhileAnotherEditOfItIsAnsweredStaysSwitched(t *testing.T)
 				files := sdkauth.NewFileTokenStore()
 				files.SetBaseDir(dir)
 				store := &pausingStore{Store: files, saving: make(chan struct{}), goOn: make(chan struct{})}
+				t.Cleanup(store.resume)
 				service, manager, _ := newIssue8556Service(t, dir, store)
 
 				path := filepath.Join(dir, "claude-switched.json")
@@ -73,6 +80,10 @@ func TestALoginSwitchedWhileAnotherEditOfItIsAnsweredStaysSwitched(t *testing.T)
 				t.Cleanup(func() { models.UnregisterClient(id) })
 				if _, err := manager.Register(coreauth.WithSkipPersist(context.Background()), registered); err != nil {
 					t.Fatal(err)
+				}
+				service.completeModelRegistrationForAuth(context.Background(), registered.Clone())
+				if served := len(models.GetModelsForClient(id)) > 0; served != off {
+					t.Fatalf("before the switch: offers models %t, want %t", served, off)
 				}
 
 				handler := management.NewHandlerWithoutConfigFilePath(&internalconfig.Config{AuthDir: dir}, manager)
@@ -106,7 +117,7 @@ func TestALoginSwitchedWhileAnotherEditOfItIsAnsweredStaysSwitched(t *testing.T)
 						err = synchronize(ctx, auth)
 					}()
 					waitForGoroutineInStack(t, "updateCoreAuthForModelRegistration", "lockAuthMutationContext")
-					close(store.goOn)
+					store.resume()
 					closesSoon(t, "the edit's copy is synchronized", synchronized)
 					closesSoon(t, "the switch is answered", switched)
 					return err
