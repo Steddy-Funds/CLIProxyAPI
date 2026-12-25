@@ -60,7 +60,9 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	noteModelsOfTurn(ctx, req.Model, req.Model)
+	if ctx.Value(modelRoutingExemptKey{}) != true {
+		noteModelsOfTurn(ctx, req.Model, req.Model)
+	}
 	if m.modelRoutingExempt(ctx, providers, req, opts) {
 		return modelRoutePlan{}, false
 	}

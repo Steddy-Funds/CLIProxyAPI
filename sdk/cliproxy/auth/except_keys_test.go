@@ -113,14 +113,16 @@ func TestATurnOfAnExceptKeyLeavesTheFallbackItsConnectionRunsOn(t *testing.T) {
 		fallbacks []internalconfig.ModelRouteTarget
 		fails     error
 		pinned    string
+		exempt    bool
 		served    string
 		refused   error
 	}{
-		"another model":                {toCodex, modelRouteQuotaError(), "", "two", errBoundToAFallback},
-		"another provider":             {toAnotherProvider, modelRouteQuotaError(), "", "elsewhere", errBoundToAFallback},
-		"another provider, kept on it": {toAnotherProvider, nil, "elsewhere", "elsewhere", errBoundToAFallback},
-		"the route's own one":          {toCodex, nil, "", "one", nil},
-		"the route's own, kept on it":  {toCodex, nil, "one", "one", nil},
+		"another model":                        {toCodex, modelRouteQuotaError(), "", false, "two", errBoundToAFallback},
+		"another provider":                     {toAnotherProvider, modelRouteQuotaError(), "", false, "elsewhere", errBoundToAFallback},
+		"another provider, kept on it":         {toAnotherProvider, nil, "elsewhere", false, "elsewhere", errBoundToAFallback},
+		"another provider, chosen by a plugin": {toAnotherProvider, nil, "elsewhere", true, "elsewhere", nil},
+		"the route's own one":                  {toCodex, nil, "", false, "one", nil},
+		"the route's own, kept on it":          {toCodex, nil, "one", false, "one", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newModelRouteTest(t, budgetModel)
@@ -135,7 +137,11 @@ func TestATurnOfAnExceptKeyLeavesTheFallbackItsConnectionRunsOn(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ctx, turn := WithBudgetTurn(WithBudgetKey(ctx, "app"))
-			result, err := r.manager.ExecuteStream(ctx, []string{"claude", "antigravity"}, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: first.pinned}})
+			call := ctx
+			if first.exempt {
+				call = WithModelRoutingExempt(ctx)
+			}
+			result, err := r.manager.ExecuteStream(call, []string{"claude", "antigravity"}, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: first.pinned}})
 			if err != nil {
 				t.Fatal(err)
 			}
