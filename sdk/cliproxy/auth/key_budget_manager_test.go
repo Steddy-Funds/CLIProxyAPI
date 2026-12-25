@@ -464,7 +464,7 @@ func TestEveryCallerThatPicksALoginWritesTheRefusal(t *testing.T) {
 		}
 		relative, err := filepath.Rel(root, path)
 		callers = append(callers, filepath.ToSlash(relative))
-		if !strings.HasPrefix(filepath.ToSlash(relative), "sdk/cliproxy/auth/") && !strings.Contains(string(source), "WriteBudgetDenied(") {
+		if !strings.HasPrefix(filepath.ToSlash(relative), "sdk/cliproxy/auth/") && !strings.Contains(string(source), "WriteGatewayRefusal(") {
 			t.Errorf("%s picks a login and never writes the budget's refusal", relative)
 		}
 		return err

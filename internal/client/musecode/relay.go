@@ -174,7 +174,7 @@ func (h *Handler) Handle(c *gin.Context) {
 				c.JSON(clienterror.HTTPStatusFromErrorOr(lastErr, http.StatusBadGateway), gin.H{"error": lastErr.Error()})
 				return
 			}
-			if _, denied := auth.WriteBudgetDenied(c.Writer, c.Request, errSelect); denied {
+			if _, refused := auth.WriteGatewayRefusal(c.Writer, c.Request, errSelect); refused {
 				return
 			}
 			status := clienterror.HTTPStatusFromErrorOr(errSelect, http.StatusServiceUnavailable)

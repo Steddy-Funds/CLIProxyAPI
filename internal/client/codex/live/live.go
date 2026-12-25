@@ -873,7 +873,7 @@ func writeLiveError(c *gin.Context, status int, message string) {
 }
 
 func writeSelectionError(c *gin.Context, err error) {
-	if _, denied := auth.WriteBudgetDenied(c.Writer, c.Request, err); denied {
+	if _, refused := auth.WriteGatewayRefusal(c.Writer, c.Request, err); refused {
 		return
 	}
 	status := clienterror.HTTPStatusFromErrorOr(err, http.StatusServiceUnavailable)

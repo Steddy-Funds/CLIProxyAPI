@@ -168,7 +168,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		}
 		errCause = msg.Error
 	}
-	if body, denied := coreauth.WriteBudgetDenied(c.Writer, c.Request, errCause); denied {
+	if body, refused := coreauth.WriteGatewayRefusal(c.Writer, c.Request, errCause); refused {
 		appendAPIResponse(c, body)
 		return
 	}

@@ -248,8 +248,8 @@ func TestALoginsEmailNeverLeavesTheGate(t *testing.T) {
 			t.Fatalf("%s isn't refused", key)
 		}
 		answer := httptest.NewRecorder()
-		auth.WriteBudgetDenied(answer, httptest.NewRequest(http.MethodPost, "/v1/messages", nil), denied)
-		frame, _ := auth.BudgetDeniedWebsocketFrame(denied)
+		auth.WriteGatewayRefusal(answer, httptest.NewRequest(http.MethodPost, "/v1/messages", nil), denied)
+		frame, _ := auth.GatewayRefusalFrame(denied)
 		shown.WriteString(denied.Error())
 		shown.Write(answer.Body.Bytes())
 		shown.Write(frame)

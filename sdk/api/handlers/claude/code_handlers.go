@@ -653,7 +653,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		}
 		errCause = msg.Error
 	}
-	if body, denied := coreauth.WriteBudgetDenied(c.Writer, c.Request, errCause); denied {
+	if body, refused := coreauth.WriteGatewayRefusal(c.Writer, c.Request, errCause); refused {
 		appendClaudeAPIResponse(c, body)
 		return
 	}

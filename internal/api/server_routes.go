@@ -450,7 +450,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		selected, err = s.handlers.AuthManager.SelectAuthWithCredentialPolicy(ctx, "codex", selectionModel, auth.CredentialPolicyCodexAlphaSearchV1, selectionOpts)
 	}
 	if err != nil {
-		if _, denied := auth.WriteBudgetDenied(c.Writer, c.Request, err); denied {
+		if _, refused := auth.WriteGatewayRefusal(c.Writer, c.Request, err); refused {
 			return
 		}
 		status := clienterror.HTTPStatusFromErrorOr(err, http.StatusServiceUnavailable)

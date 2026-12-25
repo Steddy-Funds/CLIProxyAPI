@@ -42,48 +42,82 @@ type budgetRefusalFrame struct {
 	Headers map[string]string `json:"headers"`
 }
 
-func WriteBudgetDenied(w http.ResponseWriter, r *http.Request, err error) (body []byte, written bool) {
-	denied, ok := errors.AsType[*BudgetDenied](err)
+type refusalPath int
+
+const (
+	otherPath refusalPath = iota
+	messagesPath
+	codexPath
+)
+
+func refusalPathOf(r *http.Request) refusalPath {
+	if r == nil || r.URL == nil {
+		return otherPath
+	}
+	switch path := r.URL.Path; {
+	case strings.Contains(path, "/v1/messages"):
+		return messagesPath
+	case strings.Contains(path, "/responses"), strings.Contains(path, "/backend-api/codex"):
+		return codexPath
+	}
+	return otherPath
+}
+
+type refusalAnswer struct {
+	status  int
+	headers map[string]string
+	body    []byte
+}
+
+type gatewayRefusal interface {
+	error
+	answer(path refusalPath, now time.Time) refusalAnswer
+	websocketFrame(now time.Time) []byte
+}
+
+func WriteGatewayRefusal(w http.ResponseWriter, r *http.Request, err error) (body []byte, written bool) {
+	refusal, ok := errors.AsType[gatewayRefusal](err)
 	if !ok {
 		return nil, false
 	}
-	path := ""
-	if r != nil && r.URL != nil {
-		path = r.URL.Path
-	}
-	now := time.Now()
-	body = denied.body(path, now)
+	answer := refusal.answer(refusalPathOf(r), time.Now())
 	header := w.Header()
 	header.Set("Content-Type", "application/json")
-	header.Set("Retry-After", strconv.FormatInt(denied.retrySeconds(now), 10))
 	header.Set("X-Should-Retry", "false")
-	w.WriteHeader(http.StatusTooManyRequests)
-	_, _ = w.Write(body)
-	return body, true
+	for name, value := range answer.headers {
+		header.Set(name, value)
+	}
+	w.WriteHeader(answer.status)
+	_, _ = w.Write(answer.body)
+	return answer.body, true
 }
 
-func BudgetDeniedWebsocketFrame(err error) (frame []byte, denied bool) {
-	if d, ok := errors.AsType[*BudgetDenied](err); ok {
-		return d.websocketFrame(time.Now()), true
+func GatewayRefusalFrame(err error) (frame []byte, refused bool) {
+	if refusal, ok := errors.AsType[gatewayRefusal](err); ok {
+		return refusal.websocketFrame(time.Now()), true
 	}
 	return nil, false
 }
 
-func (d *BudgetDenied) body(path string, now time.Time) []byte {
-	switch {
-	case strings.Contains(path, "/v1/messages"):
-		return mustMarshal(budgetRefusalBody{Type: "error", Error: d.refusal(errorTypeRateLimit, now)})
-	case strings.Contains(path, "/responses"), strings.Contains(path, "/backend-api/codex"):
-		return mustMarshal(budgetRefusalBody{Error: d.codexRefusal(now)})
+func (d *BudgetDenied) answer(path refusalPath, now time.Time) refusalAnswer {
+	body := budgetRefusalBody{Error: d.refusal(errorTypeRateLimit, now)}
+	switch path {
+	case messagesPath:
+		body.Type = "error"
+	case codexPath:
+		body.Error = d.codexRefusal(now)
 	}
-	return mustMarshal(budgetRefusalBody{Error: d.refusal(errorTypeRateLimit, now)})
+	return refusalAnswer{status: http.StatusTooManyRequests, headers: d.retryAfter(now), body: mustMarshal(body)}
 }
 
 func (d *BudgetDenied) websocketFrame(now time.Time) []byte {
 	return mustMarshal(budgetRefusalFrame{
-		Type: "error", Status: http.StatusTooManyRequests, Error: d.codexRefusal(now),
-		Headers: map[string]string{"Retry-After": strconv.FormatInt(d.retrySeconds(now), 10)},
+		Type: "error", Status: http.StatusTooManyRequests, Error: d.codexRefusal(now), Headers: d.retryAfter(now),
 	})
+}
+
+func (d *BudgetDenied) retryAfter(now time.Time) map[string]string {
+	return map[string]string{"Retry-After": strconv.FormatInt(d.retrySeconds(now), 10)}
 }
 
 func mustMarshal(value any) []byte {
