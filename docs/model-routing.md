@@ -182,3 +182,24 @@ fallback targets.
 
 To turn off model routing, set `model-routing.enabled` to `false` or remove the
 block and reload the configuration.
+
+## Every login switched off
+
+When no login can serve a call, and each login that otherwise could is switched off in the
+dashboard, the error says so and names the providers:
+
+> Gateway: every Claude login is switched off in the gateway's dashboard. Switch one on to
+> go on. Signing in again won't help.
+
+Its code is `gateway_logins_off`, with the providers' ids in `provider`. It carries
+`x-should-retry: false` and no `Retry-After`. The status is the one the client of each path
+stops at:
+
+| Path | Status | `error.type` |
+| --- | --- | --- |
+| `/v1/messages` | 403 | `permission_error` |
+| `/v1/responses`, `/v1/responses/compact`, `/backend-api/codex/*` | 400, on a websocket a frame with it | `invalid_request_error` |
+| any other | 503 | `api_error` |
+
+A login that is signed out, cooling down, withheld by a budget or removed keeps the error
+it had, and so does a model that no login has, on or off.

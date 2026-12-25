@@ -511,6 +511,9 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
+	if _, refused := coreauth.GatewayRefusalFrame(errMsg.Error); refused {
+		return true
+	}
 	if coreauth.IsTerminalAuthError(errMsg.Error) ||
 		coreauth.IsExplicitSchedulerRejection(errMsg.Error) ||
 		isResponsesWebsocketTOSViolationError(errMsg) {

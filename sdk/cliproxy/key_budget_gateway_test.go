@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -251,6 +252,11 @@ func eventually(t *testing.T, what string, done func() bool, details ...func() s
 
 func (f gatewayFiles) start(t *testing.T) *gateway {
 	t.Helper()
+	return f.startServing(t, "claude-opus-5-5", "house-model", "gpt-6.2-sol")
+}
+
+func (f gatewayFiles) startServing(t *testing.T, models ...string) *gateway {
+	t.Helper()
 	process := exec.Command(os.Args[0], "-test.run=^$")
 	process.Env = []string{gatewayConfigEnv + "=" + f.config, "HOME=" + f.dir, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=" + nowhere, "HTTPS_PROXY=" + nowhere, "NO_PROXY=127.0.0.1"}
 	process.Dir = f.dir
@@ -273,7 +279,7 @@ func (f gatewayFiles) start(t *testing.T) *gateway {
 		}
 		code, body := g.call(http.MethodGet, "/v1/models", "client-product", "", nil)
 		last = fmt.Sprint(code, " ", body)
-		return code == http.StatusOK && strings.Contains(body, "claude-opus-5-5") && strings.Contains(body, "house-model") && strings.Contains(body, "gpt-6.2-sol")
+		return code == http.StatusOK && !slices.ContainsFunc(models, func(model string) bool { return !strings.Contains(body, model) })
 	}, func() string { return last })
 	return g
 }
