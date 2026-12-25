@@ -171,7 +171,8 @@ While the pot isn't known, `spare` keys are refused at once.
 - A change past a bound is refused whole, with the bound in the answer.
 - Changes and the day's sums survive a restart. A change that can't be stored gets a `503`
   `not_ready` and isn't made.
-- A key or an email address in `reason` or `thread` is stored as `[key]` or `[email]`.
+- A client key of `access.api-keys`, another key with a vendor's prefix or an email address in
+  `reason` or `thread` is stored as `[key]` or `[email]`. An `id` that holds one is refused.
 
 With `enforce: off` nothing a change does reaches a `limited` key.
 
