@@ -326,19 +326,27 @@ func TestASidebandThatNeverOpensLeavesNoCallBehind(t *testing.T) {
 }
 
 func TestASidebandThatJoinsWhileItsChildIsRefusedKeepsTheSession(t *testing.T) {
-	for range 2000 {
-		store, usage := newSessionStore(), &callUsage{}
-		session := store.put(childsCall, liveSession{usage: usage})
-		refused := make(chan struct{})
-		go func() {
-			defer close(refused)
-			store.completeUnlessJoined(usage, "child_key_refused")
-		}()
-		_, claim := store.claim(childsCall)
-		<-refused
-		joined := claim == sessionClaimAcquired
-		if session.resources.closed == joined {
-			t.Fatalf("joined %v, its resources closed %v", joined, session.resources.closed)
+	store, usage := newSessionStore(), &callUsage{}
+	first := store.put("call-1", liveSession{usage: usage})
+	second := store.put("call-2", liveSession{usage: usage})
+	joinTheOther := func(other liveSession) func() error {
+		return func() error {
+			if other.resources.closed {
+				return nil
+			}
+			if _, claim := store.claim(other.callID); claim == sessionClaimAcquired {
+				other.resources.add(func() error {
+					t.Error("the sideband that joined was closed")
+					return nil
+				})
+			}
+			return nil
 		}
+	}
+	first.resources.add(joinTheOther(second))
+	second.resources.add(joinTheOther(first))
+	store.completeUnlessJoined(usage, "child_key_refused")
+	if !first.resources.closed || !second.resources.closed {
+		t.Error("a session nobody joined goes on")
 	}
 }
