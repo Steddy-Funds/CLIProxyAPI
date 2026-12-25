@@ -34,6 +34,7 @@ type spareSpell struct {
 	CountedSince time.Time `json:"counted_since"`
 
 	drainedBy               string
+	drainedAt               time.Time
 	unknownSince            time.Time
 	opensAtUSD, closesAtUSD float64
 }
@@ -78,7 +79,7 @@ func (c *Control) Spare(provider string, now time.Time) bool {
 	}
 	c.spare.mu.Lock()
 	if spell = c.spare.at[provider]; spell.Open && spell.drainedBy == "" {
-		spell.drainedBy = view.whoDrainedIt()
+		spell.drainedBy, spell.drainedAt = view.whoDrainedIt(), now
 		c.spare.at[provider] = spell
 	}
 	c.spare.mu.Unlock()
@@ -94,13 +95,13 @@ func (c *Control) look(provider string, now time.Time) (view potView) {
 		}
 	}()
 	c.mu.RLock()
-	cfg := c.cfg
+	cfg, changesKnown := c.cfg, c.loaded
 	c.mu.RUnlock()
 	if cfg == nil || c.deps.Enforcing == nil || !c.deps.Enforcing(provider, now) {
 		return view
 	}
 	view.enforcing = true
-	if !c.freshLevels(provider, now) {
+	if !changesKnown || !c.freshLevels(provider, now) {
 		return view
 	}
 	pot := c.n.Pots.Pot(provider, now)
@@ -119,14 +120,17 @@ func (c *Control) look(provider string, now time.Time) (view potView) {
 }
 
 func (c *Control) enabled(login LoginLevels) bool {
-	return c.deps.Enabled == nil || c.deps.Enabled(login.AuthID)
+	if c.deps.Enabled == nil {
+		return true
+	}
+	return orWhenItPanics(false, func() bool { return c.deps.Enabled(login.AuthID) })
 }
 
 func (c *Control) levels() []LoginLevels {
 	if c.deps.Levels == nil {
 		return nil
 	}
-	return c.deps.Levels()
+	return orWhenItPanics(nil, c.deps.Levels)
 }
 
 func (c *Control) freshLevels(provider string, now time.Time) bool {
@@ -168,19 +172,22 @@ func (c *Control) tickSpare(now time.Time) {
 		s.mu.Lock()
 		before := s.at[provider]
 		after := before.step(view, now)
-		opening := after.Open && !before.Open
-		if !opening {
+		turns := after.Open != before.Open
+		switch {
+		case !turns:
 			s.at[provider] = after
+			s.unsaved = s.unsaved || after.stored() != before.stored()
+		case before.Open:
+			s.at[provider] = before.refusesUntilItsEndIsSaved(after)
 		}
-		s.unsaved = s.unsaved || after.stored() != before.stored()
 		s.mu.Unlock()
-		if !opening {
+		if !turns {
 			continue
 		}
 		next := s.copy()
 		next.Providers[provider] = after
 		if errSave := c.n.Store.SaveNow(context.Background(), spareKey, next, 0); errSave != nil {
-			log.Warnf("key budgets: spare of %s stays closed, since its opening can't be saved: %v", provider, errSave)
+			log.Warnf("key budgets: spare of %s stays closed, and its status waits until it can be saved: %v", provider, errSave)
 			continue
 		}
 		s.mu.Lock()
@@ -202,26 +209,26 @@ func (c *Control) tickSpare(now time.Time) {
 }
 
 func (s spareSpell) step(view potView, now time.Time) spareSpell {
-	if !view.enforcing {
-		s.CountedSince = time.Time{}
-		return s.close(ClosedStale, now)
+	if s.Open && s.drainedBy != "" {
+		return s.close(s.drainedBy, s.drainedAt)
 	}
 	if !view.known {
 		if s.unknownSince.IsZero() || s.unknownSince.After(now) {
 			s.unknownSince = now
 		}
-		if now.Sub(s.unknownSince) >= closesWhenUnknownFor {
-			return s.close(ClosedStale, now)
+		if now.Sub(s.unknownSince) < closesWhenUnknownFor {
+			return s
 		}
-		return s
+		if !view.enforcing {
+			s.CountedSince = time.Time{}
+		}
+		return s.close(ClosedStale, now)
 	}
 	s.unknownSince, s.opensAtUSD, s.closesAtUSD = time.Time{}, view.opensAtUSD, view.closesAtUSD
 	if s.CountedSince.IsZero() || s.CountedSince.After(now) {
 		s.CountedSince = *At(now)
 	}
 	switch {
-	case s.Open && s.drainedBy != "":
-		return s.close(s.drainedBy, now)
 	case s.Open && view.pot.USD <= view.closesAtUSD:
 		return s.close(view.whoDrainedIt(), now)
 	case !s.Open && view.pot.USD >= view.opensAtUSD && view.pot.USD > view.closesAtUSD && view.waits(s, now) == 0:
@@ -234,6 +241,11 @@ func (s spareSpell) step(view potView, now time.Time) spareSpell {
 	return s
 }
 
+func (s spareSpell) refusesUntilItsEndIsSaved(end spareSpell) spareSpell {
+	s.drainedBy, s.drainedAt = end.ClosedReason, end.LastClosedAt
+	return s
+}
+
 func (s spareSpell) close(reason string, now time.Time) spareSpell {
 	if s.Open {
 		s.Open, s.drainedBy, s.ClosedReason, s.LastClosedAt = false, "", reason, *At(now)
@@ -242,7 +254,7 @@ func (s spareSpell) close(reason string, now time.Time) spareSpell {
 }
 
 func (s spareSpell) stored() spareSpell {
-	s.drainedBy, s.unknownSince, s.opensAtUSD, s.closesAtUSD = "", time.Time{}, 0, 0
+	s.drainedBy, s.drainedAt, s.unknownSince, s.opensAtUSD, s.closesAtUSD = "", time.Time{}, time.Time{}, 0, 0
 	return s
 }
 
@@ -255,8 +267,9 @@ func (s *spareSpells) copy() spareState {
 func (c *Control) loadSpare() bool {
 	s := &c.spare
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.loaded {
+	loaded := s.loaded
+	s.mu.Unlock()
+	if loaded {
 		return true
 	}
 	var kept spareState
@@ -264,6 +277,8 @@ func (c *Control) loadSpare() bool {
 	if errLoad != nil || found && kept.V != recordsVersion {
 		return false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	maps.Copy(s.at, kept.Providers)
 	s.loaded = true
 	return true

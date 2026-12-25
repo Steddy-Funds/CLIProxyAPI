@@ -53,7 +53,7 @@ func (h *Changes) Make(c *gin.Context) {
 		fail(c, h.Control.Malformed(h.Key(c), request.Thread, wrong))
 		return
 	}
-	change, refusal := h.Control.Change(c.Request.Context(), h.Key(c), request, h.Now())
+	change, refusal := h.Control.Change(c.Request.Context(), h.Key(c), request, h.Now)
 	if refusal != nil {
 		fail(c, refusal)
 		return

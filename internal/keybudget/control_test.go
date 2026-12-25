@@ -161,6 +161,8 @@ func (b *bench) restart(now time.Time) {
 	b.c.Tick(now)
 }
 
+func at(now time.Time) func() time.Time { return func() time.Time { return now } }
+
 func ptr[T any](value T) *T { return &value }
 
 func mode(key, to string, minutes int) ChangeRequest {
@@ -179,7 +181,7 @@ func (b *bench) ask(request ChangeRequest, now time.Time) (Change, *APIError) {
 		request.ID = fmt.Sprintf("id-%d", b.ids)
 	}
 	request.Reason, request.Thread = "work that can't wait", "thread:budget"
-	return b.c.Change(context.Background(), "manager", request, now)
+	return b.c.Change(context.Background(), "manager", request, at(now))
 }
 
 func (b *bench) must(request ChangeRequest, now time.Time) Change {
@@ -208,7 +210,7 @@ func TestOnlyAControlKeyOfTheFileMakesChanges(t *testing.T) {
 	for _, caller := range []string{"production", "owner", "probe", "swarm", "vip", "turbo", "long", OtherKey, "", "unlisted", "Manager"} {
 		request := limitsOff(60)
 		request.ID, request.Reason, request.Thread = "x", "r", "manager"
-		if _, refusal := b.c.Change(t.Context(), caller, request, noon); refusal == nil || refusal.Code != CodeNotManager {
+		if _, refusal := b.c.Change(t.Context(), caller, request, at(noon)); refusal == nil || refusal.Code != CodeNotManager {
 			t.Errorf("%q: %+v", caller, refusal)
 		}
 		if refusal := b.c.Malformed(caller, "manager", "bad"); refusal.Code != CodeNotManager {
@@ -325,11 +327,11 @@ func TestReasonThreadAndIDAreRequired(t *testing.T) {
 	} {
 		request := good
 		spoil(&request)
-		if _, refusal := b.c.Change(t.Context(), "manager", request, noon); refusal == nil || refusal.Code != CodeBadRequest {
+		if _, refusal := b.c.Change(t.Context(), "manager", request, at(noon)); refusal == nil || refusal.Code != CodeBadRequest {
 			t.Errorf("%s: %+v", name, refusal)
 		}
 	}
-	if _, refusal := b.c.Change(t.Context(), "manager", good, noon); refusal != nil {
+	if _, refusal := b.c.Change(t.Context(), "manager", good, at(noon)); refusal != nil {
 		t.Errorf("good: %+v", *refusal)
 	}
 }
@@ -352,6 +354,7 @@ func TestTheDaysDollarsEndWhatAllowedThem(t *testing.T) {
 	if b.c.Mode("long", noon) != ModeOff {
 		t.Error("a change that costs nothing ended with the dollars")
 	}
+	b.c.Tick(noon)
 	if ended := b.events.reasons(EventChangeEnded); !slices.Equal(ended, []string{"dollars", "dollars", "dollars"}) {
 		t.Errorf("ended: %v", ended)
 	}
@@ -372,6 +375,7 @@ func TestExtrasAreUsedFirstEndingFirstAndCountOnce(t *testing.T) {
 	if got := b.c.ExtraUSD(noon); got != 90 {
 		t.Errorf("left: %v", got)
 	}
+	b.c.Tick(noon)
 	if ended := b.events.reasons(EventChangeEnded); !slices.Equal(ended, []string{"dollars"}) {
 		t.Errorf("ended: %v", ended)
 	}
@@ -485,7 +489,7 @@ func TestTwoAtOnceCantBothTakeTheLastDollar(t *testing.T) {
 		group.Go(func() {
 			request := extra(60, 60)
 			request.ID, request.Reason, request.Thread = fmt.Sprintf("at-once-%d", i), "r", "t"
-			if _, refusal := b.c.Change(context.Background(), "manager", request, noon); refusal == nil {
+			if _, refusal := b.c.Change(context.Background(), "manager", request, at(noon)); refusal == nil {
 				made.Store(i, true)
 			} else if refusal.Code != CodeOverDailyUSD {
 				t.Errorf("refused with %s", refusal.Code)
@@ -494,7 +498,7 @@ func TestTwoAtOnceCantBothTakeTheLastDollar(t *testing.T) {
 		group.Go(func() {
 			request := mode("pods", "nitro", 60)
 			request.ID, request.Reason, request.Thread = "one", "r", "t"
-			change, refusal := b.c.Change(context.Background(), "manager", request, noon)
+			change, refusal := b.c.Change(context.Background(), "manager", request, at(noon))
 			if refusal != nil {
 				t.Errorf("repeat refused: %+v", *refusal)
 			}
@@ -828,7 +832,7 @@ func TestAChangeIsMadeThoughItsCallerHangsUp(t *testing.T) {
 	hangUp()
 	request := extra(100, 60)
 	request.ID, request.Reason, request.Thread = "hung-up", "r", "t"
-	if _, refusal := b.c.Change(hungUp, "manager", request, noon); refusal != nil {
+	if _, refusal := b.c.Change(hungUp, "manager", request, at(noon)); refusal != nil {
 		t.Fatalf("refused: %+v", *refusal)
 	}
 	b.store.kill()
@@ -863,7 +867,7 @@ func TestAChangeWaitsForTheOneBeingSaved(t *testing.T) {
 		go func() {
 			request := extra(200, 60)
 			request.ID, request.Reason, request.Thread = "second", "r", "t"
-			_, refusal := b.c.Change(context.Background(), "manager", request, noon)
+			_, refusal := b.c.Change(context.Background(), "manager", request, at(noon))
 			second <- refusal
 		}()
 		for range 100_000 {

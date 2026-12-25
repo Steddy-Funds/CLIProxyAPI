@@ -1,0 +1,261 @@
+package keybudget
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+)
+
+func returnsSoon(t *testing.T, what string, call func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); call() }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s never returned", what)
+	}
+}
+
+func survives(call func()) {
+	defer func() { _ = recover() }()
+	call()
+}
+
+func TestARepeatDoesNothingNewLongAfterAKill(t *testing.T) {
+	b := newBench(t)
+	off := limitsOff(60)
+	off.ID = "off"
+	b.must(off, noon)
+	b.must(ChangeRequest{Op: OpLimits, State: "on"}, noon)
+	b.store.kill()
+	b.restart(noon)
+	later := noon.Add(61 * time.Minute)
+	b.c.Tick(later)
+	b.store.batch()
+	b.must(off, later.Add(time.Minute))
+	if !b.c.LimitsOn(later.Add(time.Minute)) {
+		t.Error("the repeat lifted the limits again")
+	}
+}
+
+func TestNoEndIsToldThatAKillTakesBack(t *testing.T) {
+	store := newDiskStore()
+	feed := NewEventFeed(store, func() time.Time { return noon })
+	b := &bench{t: t, store: store}
+	restart := func() {
+		b.c = NewControl(Neighbours{Store: store, Feed: feed}, ControlDeps{})
+		b.c.Apply(budgetBlock(), noon)
+		b.c.Tick(noon)
+	}
+	restart()
+	b.must(limitsOff(720), noon)
+	b.c.Overspent("swarm", "claude", 290, noon)
+	store.batch()
+	b.c.Overspent("swarm", "claude", 10, noon)
+	told := func() bool {
+		if errFlush := feed.Flush(t.Context(), noon); errFlush != nil {
+			t.Fatal(errFlush)
+		}
+		page, errPage := feed.Page("", 100, everything, noon)
+		if errPage != nil {
+			t.Fatal(errPage)
+		}
+		for _, event := range page.Events {
+			if event.Kind == EventChangeEnded {
+				return true
+			}
+		}
+		return false
+	}
+	toldBeforeTheKill := told()
+	store.kill()
+	restart()
+	if toldBeforeTheKill && !b.c.LimitsOn(noon) {
+		t.Error("the feed tells an end, and the change is in force again")
+	}
+	b.c.Overspent("swarm", "claude", 10, noon)
+	b.c.Tick(noon)
+	store.kill()
+	restart()
+	if !told() || !b.c.LimitsOn(noon) {
+		t.Error("the end isn't told after a tick, or a kill takes it back")
+	}
+}
+
+func TestAClockFarAheadForAMomentRenewsNothing(t *testing.T) {
+	b := newBench(t)
+	b.c.Overspent("swarm", "claude", 300, noon)
+	b.c.Tick(noon.AddDate(0, 0, 40))
+	b.c.Tick(noon)
+	b.refused(extra(1, 60), noon, CodeOverDailyUSD)
+}
+
+func TestRedemptionsThatFailBlockNobody(t *testing.T) {
+	b := newBench(t)
+	b.c.deps.Redemptions = func(time.Time) int { panic("redemptions") }
+	survives(func() { b.refused(mode("swarm", "nitro", 60), noon, CodeNotReady) })
+	survives(func() {
+		if b.describe("manager", noon).AgentBounds != nil {
+			t.Error("the status claims to know the day's redemptions")
+		}
+	})
+	returnsSoon(t, "Mode after a panic", func() { b.c.Mode("production", noon) })
+
+	b = newBench(t)
+	b.c.deps.Redemptions = func(time.Time) int {
+		returnsSoon(t, "Overspent beside the count", func() { b.c.Overspent("swarm", "claude", 1, noon) })
+		return 0
+	}
+	b.must(mode("swarm", "nitro", 60), noon)
+	b.describe("manager", noon)
+}
+
+func TestLevelsThatPanicDontStopTheGateway(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	b.c.deps.Levels = func() []LoginLevels { panic("levels") }
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Errorf("reached the gateway: %v", recovered)
+		}
+	}()
+	b.c.Tick(noon.Add(time.Second))
+	b.c.Forecast(9, noon.Add(time.Second))
+	if b.c.Spare("claude", noon.Add(time.Second)) {
+		t.Error("served")
+	}
+	b.c.deps.Enabled = func(string) bool { panic("enabled") }
+	b.c.deps.Levels = func() []LoginLevels {
+		return []LoginLevels{{Provider: "claude", ReadAt: noon, FreeResets: 1, FreeUntil: noon.Add(time.Hour)}}
+	}
+	b.c.Forecast(9, noon)
+}
+
+func TestSpareDoesntWaitForAReadOfTheDisk(t *testing.T) {
+	b := newSpareBench(t)
+	asked := false
+	b.store.beforeLoad = func(key string) {
+		if key == spareKey {
+			asked = true
+			returnsSoon(t, "Spare during a read", func() { b.c.Spare("claude", noon) })
+		}
+	}
+	b.start(noon)
+	if !asked {
+		t.Error("nothing was read")
+	}
+}
+
+func TestAKeyOrAnEmailInTheTextIsHidden(t *testing.T) {
+	store := newDiskStore()
+	feed := NewEventFeed(store, func() time.Time { return noon })
+	c := NewControl(Neighbours{Store: store, Feed: feed}, ControlDeps{})
+	c.Apply(budgetBlock(), noon)
+	c.Tick(noon)
+	const key, email = "sk-marker-pasted-by-mistake", "marker-person@example.com"
+	request := limitsOff(60)
+	request.ID, request.Reason, request.Thread = "1", "for "+email+" with "+key, "thread:"+key
+	change, refusal := c.Change(t.Context(), "manager", request, at(noon))
+	if refusal != nil {
+		t.Fatalf("refused: %+v", *refusal)
+	}
+	if again, refusal := c.Change(t.Context(), "manager", request, at(noon)); refusal != nil || again.Reason != change.Reason {
+		t.Errorf("the repeat: %+v %+v", again, refusal)
+	}
+	c.Malformed("swarm", email, "bad")
+	request.ID = key
+	if _, refusal := c.Change(t.Context(), "manager", request, at(noon)); refusal == nil || refusal.Code != CodeBadRequest {
+		t.Errorf("an id that is a key: %+v", refusal)
+	}
+	if errFlush := feed.Flush(t.Context(), noon); errFlush != nil {
+		t.Fatal(errFlush)
+	}
+	store.batch()
+	status := &Status{You: Caller{Key: "swarm", Role: RoleReader}}
+	c.Describe(status, noon)
+	shown, errMarshal := json.Marshal(status)
+	if errMarshal != nil {
+		t.Fatal(errMarshal)
+	}
+	all := string(shown) + fmt.Sprint(change)
+	for name, value := range store.disk {
+		all += name + string(value)
+	}
+	for _, secret := range []string{key, email} {
+		if strings.Contains(all, secret) {
+			t.Errorf("%s is kept or shown", secret)
+		}
+	}
+
+	const thread = "thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-000000000000%3Adelegate-task%3Aask-something-long-1"
+	plain := limitsOff(60)
+	plain.ID, plain.Reason, plain.Thread = "2", "a…@example.com is at 97%, a task-force needs it", thread
+	if change, refusal := c.Change(t.Context(), "manager", plain, at(noon)); refusal != nil || change.Thread != thread || change.Reason != plain.Reason {
+		t.Errorf("ordinary text was changed: %+v %+v", change, refusal)
+	}
+}
+
+func TestSpareIsClosedWhileTheChangesCantBeRead(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	request := mode("long", "off", 720)
+	request.ID, request.Reason, request.Thread = "1", "r", "t"
+	if _, refusal := b.c.Change(context.Background(), "manager", request, at(noon)); refusal != nil {
+		t.Fatalf("refused: %+v", *refusal)
+	}
+	b.store.disk[controlKey] = []byte(`{"v":2}`)
+	b.start(noon)
+	if b.c.Spare("claude", noon) {
+		t.Error("open, though a change may have turned the key off")
+	}
+}
+
+func TestAClosingIsShownOnlyOnceItIsSaved(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	b.store.failSave = errors.New("disk full")
+	b.fill(0, noon.Add(2*time.Minute))
+	shownBeforeTheKill := b.status(noon.Add(2 * time.Minute)).LastClosedAt
+	b.store.kill()
+	b.store.failSave = nil
+	b.start(noon.Add(10 * time.Minute))
+	after := b.status(noon.Add(10 * time.Minute)).LastClosedAt
+	if shownBeforeTheKill != nil && !after.Equal(*shownBeforeTheKill) {
+		t.Errorf("closed at %v, and after a kill at %v", shownBeforeTheKill, after)
+	}
+}
+
+func TestLimitsThatAreOffForAMomentAtAStartKeepTheSpell(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	b.enforcing = false
+	b.start(noon.Add(time.Minute))
+	if b.c.Spare("claude", noon.Add(time.Minute)) {
+		t.Error("served while the limits are off")
+	}
+	b.enforcing = true
+	b.tick(noon.Add(2 * time.Minute))
+	if !b.c.Spare("claude", noon.Add(2*time.Minute)) || !b.status(noon.Add(2*time.Minute)).Since.Equal(noon) {
+		t.Errorf("the spell ended: %+v", b.status(noon.Add(2*time.Minute)))
+	}
+}
+
+func TestKeysWithoutANameDontSeeEachOther(t *testing.T) {
+	if SeenBy(Caller{Key: OtherKey, Role: RoleReader})(Event{Kind: EventChangeRefused, Key: OtherKey}) {
+		t.Error("one unnamed key reads what another did")
+	}
+}
+
+func TestNoChangeSharesAnEventIDWithAnEnd(t *testing.T) {
+	made := changeMade(changeRecord{Change: Change{ID: "ended-5"}})
+	ended := changeEnded(changeRecord{Change: Change{ID: "5"}})
+	if made.ID == ended.ID {
+		t.Errorf("both are %s", made.ID)
+	}
+}

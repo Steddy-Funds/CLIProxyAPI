@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +44,7 @@ const (
 	recordsVersion      = 1
 	keepRecords         = 35 * 24 * time.Hour
 	keepEndedForTheFeed = time.Hour
+	daysKept            = 35
 	setBackBeyond       = time.Minute
 	tickEvery           = 5 * time.Second
 
@@ -71,6 +73,7 @@ type Control struct {
 	zone                          *time.Location
 	files                         map[string]config.KeyBudgetKey
 	state                         controlState
+	endsToTell                    []changeRecord
 	loaded                        bool
 	saidUnreadable                bool
 	savingChange, saveAfterChange bool
@@ -131,7 +134,7 @@ func (c *Control) Run(ctx context.Context, clock func() time.Time) {
 	ticker := time.NewTicker(tickEvery)
 	defer ticker.Stop()
 	for {
-		c.Tick(clock())
+		orWhenItPanics(struct{}{}, func() struct{} { c.Tick(clock()); return struct{}{} })
 		select {
 		case <-ctx.Done():
 			return
@@ -144,7 +147,14 @@ func (c *Control) Run(ctx context.Context, clock func() time.Time) {
 func (c *Control) Tick(now time.Time) {
 	now = withoutMonotonic(now)
 	c.load(now)
+	c.settleAt(now)
+	c.tellEnds()
+	c.tickSpare(now)
+}
+
+func (c *Control) settleAt(now time.Time) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.watchClock(now)
 	c.settle(now)
 	anyInForce := c.inForce(now, func(*changeRecord) bool { return true }) != nil
@@ -152,8 +162,53 @@ func (c *Control) Tick(now time.Time) {
 	if anyInForce && diskCouldMissASetBack {
 		c.save()
 	}
+}
+
+func (c *Control) tellEnds() {
+	c.mu.RLock()
+	waiting := len(c.endsToTell) > 0
+	c.mu.RUnlock()
+	if !waiting {
+		return
+	}
+	c.changing.Lock()
+	defer c.changing.Unlock()
+	c.mu.Lock()
+	next := c.state.copy()
+	c.savingChange = true
 	c.mu.Unlock()
-	c.tickSpare(now)
+	errSave := c.saveNow(context.Background(), next)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.saved(errSave, next)
+}
+
+func (c *Control) saveNow(ctx context.Context, next controlState) error {
+	return c.n.Store.SaveNow(ctx, controlKey, next, 0)
+}
+
+func (c *Control) saved(errSave error, onDisk controlState) {
+	bookedMeanwhile := c.saveAfterChange
+	c.savingChange, c.saveAfterChange = false, false
+	if errSave != nil {
+		c.takeBackOnDisk()
+		return
+	}
+	c.savedClock = onDisk.Clock
+	if bookedMeanwhile {
+		c.save()
+	}
+	endedOnDisk := map[string]bool{}
+	for _, record := range onDisk.Changes {
+		endedOnDisk[record.Change.ID] = record.EndedAs != ""
+	}
+	c.endsToTell = slices.DeleteFunc(c.endsToTell, func(ended changeRecord) bool {
+		if !endedOnDisk[ended.Change.ID] {
+			return false
+		}
+		c.n.Feed.Add(changeEnded(ended))
+		return true
+	})
 }
 
 func withoutMonotonic(now time.Time) time.Time { return now.Round(0) }
@@ -196,6 +251,7 @@ func (c *Control) load(now time.Time) {
 		c.save()
 	}
 	for _, record := range c.state.Changes {
+		c.keepForARepeat(record)
 		c.n.Feed.Add(changeMade(record))
 		if record.EndedAs != "" {
 			c.n.Feed.Add(changeEnded(record))
@@ -216,12 +272,13 @@ func (c *Control) Role(key string) string {
 }
 
 func (c *Control) role(key string) string {
-	namesOneKey := key != "" && key != OtherKey
-	if namesOneKey && c.files[key].Mode == config.KeyBudgetModeControl {
+	if namesOneKey(key) && c.files[key].Mode == config.KeyBudgetModeControl {
 		return RoleManager
 	}
 	return RoleReader
 }
+
+func namesOneKey(key string) bool { return key != "" && key != OtherKey }
 
 func (c *Control) Mode(key string, now time.Time) string {
 	c.mu.RLock()
@@ -387,20 +444,28 @@ func (c *Control) settle(now time.Time) {
 		}
 	}
 	kept := slices.DeleteFunc(c.state.Changes, func(record changeRecord) bool {
-		return !record.Ended.IsZero() && now.Sub(record.Ended) > keepEndedForTheFeed
+		untold := slices.ContainsFunc(c.endsToTell, func(ended changeRecord) bool { return ended.Change.ID == record.Change.ID })
+		return !record.Ended.IsZero() && now.Sub(record.Ended) > keepEndedForTheFeed && !untold
 	})
 	changed = changed || len(kept) != len(c.state.Changes)
 	c.state.Changes = kept
-	oldest := c.day(now.Add(-keepRecords))
-	maps.DeleteFunc(c.state.Days, func(day string, _ float64) bool { return day < oldest })
+	days := slices.Sorted(maps.Keys(c.state.Days))
+	for _, old := range days[:max(0, len(days)-daysKept)] {
+		delete(c.state.Days, old)
+	}
 	if changed {
 		c.save()
 	}
 }
 
 func (c *Control) report(ended changeRecord) {
-	c.n.Feed.Add(changeEnded(ended))
-	c.n.Store.Save(changeKey+ended.Change.ID, ended, keepRecords)
+	c.endsToTell = append(c.endsToTell, ended)
+	c.keepForARepeat(ended)
+	c.wakeUp()
+}
+
+func (c *Control) keepForARepeat(record changeRecord) {
+	c.n.Store.Save(changeKey+record.Change.ID, record, keepRecords)
 }
 
 func (c *Control) watchClock(now time.Time) {
@@ -452,11 +517,12 @@ func (s controlState) copy() controlState {
 	return s
 }
 
-func (c *Control) Change(ctx context.Context, caller string, request ChangeRequest, now time.Time) (Change, *APIError) {
-	now = withoutMonotonic(now)
+func (c *Control) Change(ctx context.Context, caller string, request ChangeRequest, clock func() time.Time) (Change, *APIError) {
+	request.Reason, request.Thread = hideSecrets(request.Reason), hideSecrets(request.Thread)
 	c.changing.Lock()
 	defer c.changing.Unlock()
-	change, refusal := c.change(ctx, caller, request, now)
+	afterTheWait := withoutMonotonic(clock())
+	change, refusal := c.change(ctx, caller, request, afterTheWait)
 	if refusal != nil {
 		c.n.Feed.Add(changeRefused(caller, request.Thread, refusal))
 	}
@@ -474,6 +540,9 @@ func (c *Control) change(ctx context.Context, caller string, request ChangeReque
 	if !validID(request.ID) {
 		return Change{}, refuse(CodeBadRequest, "id must be 1 to %d visible ASCII characters.", maxIDLength)
 	}
+	if hideSecrets(request.ID) != request.ID {
+		return Change{}, refuse(CodeBadRequest, "id must not hold a key or an email address.")
+	}
 
 	earlier, errLoad := c.earlier(request.ID)
 	if errLoad != nil {
@@ -486,44 +555,47 @@ func (c *Control) change(ctx context.Context, caller string, request ChangeReque
 		return earlier.Change, nil
 	}
 
-	c.mu.Lock()
-	c.watchClock(now)
-	c.settle(now)
-	record, refusal := c.judge(caller, request, now)
+	record, next, refusal := c.prepare(caller, request, c.redemptions(now), now)
 	if refusal != nil {
-		c.mu.Unlock()
 		return Change{}, refusal
 	}
-	next := c.state.copy()
-	c.enter(&next, record, now)
-	c.savingChange = true
-	c.mu.Unlock()
-
 	evenIfTheCallerHangsUp := context.WithoutCancel(ctx)
-	errSave := c.n.Store.SaveNow(evenIfTheCallerHangsUp, controlKey, next, 0)
+	errSave := c.saveNow(evenIfTheCallerHangsUp, next)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.savingChange = false
-	bookedMeanwhile := c.saveAfterChange
-	c.saveAfterChange = false
+	if errSave == nil {
+		for _, replaced := range c.enter(&c.state, record, now) {
+			c.report(replaced)
+		}
+	}
+	c.saved(errSave, next)
 	if errSave != nil {
-		c.takeBackOnDisk()
 		log.Warnf("key budgets: a change could not be saved and was not made: %v", errSave)
 		return Change{}, refuse(CodeNotReady, "The change could not be saved, so it was not made.")
 	}
-	for _, replaced := range c.enter(&c.state, record, now) {
-		c.report(replaced)
-	}
-	if bookedMeanwhile {
-		c.save()
-	}
-	c.n.Store.Save(changeKey+request.ID, record, keepRecords)
+	c.keepForARepeat(record)
 	c.n.Feed.Add(changeMade(record))
 	return record.Change, nil
 }
 
+func (c *Control) prepare(caller string, request ChangeRequest, redeemed *int, now time.Time) (changeRecord, controlState, *APIError) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.watchClock(now)
+	c.settle(now)
+	record, refusal := c.judge(caller, request, redeemed, now)
+	if refusal != nil {
+		return changeRecord{}, controlState{}, refusal
+	}
+	next := c.state.copy()
+	c.enter(&next, record, now)
+	c.savingChange = true
+	return record, next, nil
+}
+
 func (c *Control) Malformed(caller, thread, why string) *APIError {
+	thread = hideSecrets(thread)
 	c.mu.RLock()
 	refusal := c.admit(caller)
 	c.mu.RUnlock()
@@ -577,7 +649,7 @@ func (r *changeRecord) replaces(older *changeRecord) bool {
 	return r.Request.Op != OpExtra && r.Request.Op == older.Request.Op && r.Request.Key == older.Request.Key
 }
 
-func (c *Control) judge(caller string, request ChangeRequest, now time.Time) (changeRecord, *APIError) {
+func (c *Control) judge(caller string, request ChangeRequest, redeemed *int, now time.Time) (changeRecord, *APIError) {
 	if refusalByTheFileNow := c.admit(caller); refusalByTheFileNow != nil {
 		return changeRecord{}, refusalByTheFileNow
 	}
@@ -606,7 +678,7 @@ func (c *Control) judge(caller string, request ChangeRequest, now time.Time) (ch
 	if asked, most := *request.Minutes, c.maxMinutes(); asked > most {
 		return changeRecord{}, refuse(CodeTooLong, "A change may last %d minutes at most.", most).past(float64(most), float64(asked))
 	}
-	if refusal := c.checkDay(&record, now); refusal != nil {
+	if refusal := c.checkDay(&record, redeemed, now); refusal != nil {
 		return changeRecord{}, refusal
 	}
 	record.Until = now.Add(time.Duration(*request.Minutes) * time.Minute)
@@ -614,13 +686,16 @@ func (c *Control) judge(caller string, request ChangeRequest, now time.Time) (ch
 	return record, nil
 }
 
-func (c *Control) checkDay(record *changeRecord, now time.Time) *APIError {
+func (c *Control) checkDay(record *changeRecord, redeemed *int, now time.Time) *APIError {
 	if !record.lifts() {
 		return nil
 	}
 	limits, renews := c.cfg.AgentLimits, c.renewsAt(now).UTC().Format("15:04Z")
 	if record.Request.Mode == config.KeyBudgetModeNitro {
-		if used := c.redemptions(now); used >= limits.RedemptionsPerDay {
+		if redeemed == nil {
+			return refuse(CodeNotReady, "Today's free resets can't be counted.")
+		}
+		if used := *redeemed; used >= limits.RedemptionsPerDay {
 			return refuse(CodeOverDailyRedemptions, "Today's free resets are redeemed: %d of %d. The day renews at %s.",
 				used, limits.RedemptionsPerDay, renews).past(float64(limits.RedemptionsPerDay), float64(used+1))
 		}
@@ -637,11 +712,25 @@ func (c *Control) checkDay(record *changeRecord, now time.Time) *APIError {
 	return nil
 }
 
-func (c *Control) redemptions(now time.Time) int {
-	if c.deps.Redemptions == nil {
-		return 0
+func (c *Control) redemptions(now time.Time) *int {
+	count := func() *int {
+		var redeemed int
+		if c.deps.Redemptions != nil {
+			redeemed = c.deps.Redemptions(now)
+		}
+		return &redeemed
 	}
-	return c.deps.Redemptions(now)
+	return orWhenItPanics(nil, count)
+}
+
+func orWhenItPanics[T any](fallback T, ask func() T) (answer T) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Errorf("key budgets: a part failed: %v", recovered)
+			answer = fallback
+		}
+	}()
+	return ask()
 }
 
 func (c *Control) renewsAt(now time.Time) time.Time {
@@ -712,6 +801,15 @@ func checkShape(request ChangeRequest) *APIError {
 	return nil
 }
 
+var (
+	fullEmail = regexp.MustCompile(`[A-Za-z0-9._%+-]*[A-Za-z0-9_%+-]@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+`)
+	keyLike   = regexp.MustCompile(`\b(sk-|sk_|AIza|ghp_|gho_|github_pat_|xai-|ya29\.|eyJ)[A-Za-z0-9._-]{8,}`)
+)
+
+func hideSecrets(text string) string {
+	return keyLike.ReplaceAllString(fullEmail.ReplaceAllString(text, "[email]"), "[key]")
+}
+
 func validID(id string) bool {
 	return id != "" && len(id) <= maxIDLength && !strings.ContainsFunc(id, func(r rune) bool { return r <= ' ' || r > '~' })
 }
@@ -745,7 +843,7 @@ func changeMade(record changeRecord) Event {
 
 func changeEnded(record changeRecord) Event {
 	return Event{
-		ID: "change-ended-" + record.Change.ID, At: record.Ended, Kind: EventChangeEnded, Key: record.Change.Key,
+		ID: "change_ended-" + record.Change.ID, At: record.Ended, Kind: EventChangeEnded, Key: record.Change.Key,
 		Reason: record.EndedAs, Detail: map[string]any{"change": record.Change},
 	}
 }
@@ -763,6 +861,7 @@ func (c *Control) Describe(status *Status, now time.Time) {
 	for i := range status.Providers {
 		status.Providers[i].Spare = c.spareStatus(status.Providers[i].Provider, now)
 	}
+	redeemed := c.redemptions(now)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for i := range status.Keys {
@@ -783,10 +882,12 @@ func (c *Control) Describe(status *Status, now time.Time) {
 		change := record.Change
 		status.Limits = &Limits{OffUntil: At(record.Until), SetByThread: &change.Thread, Reason: &change.Reason}
 	}
-	status.AgentBounds = &AgentBounds{
-		ExtraUSDUsed: roundUSD(c.usedFromTodayOn(now)), ExtraUSDMax: c.cfg.AgentLimits.ExtraUSDPerDay,
-		RedemptionsUsed: c.redemptions(now), RedemptionsMax: c.cfg.AgentLimits.RedemptionsPerDay,
-		MaxMinutes: c.maxMinutes(), RenewsAt: c.renewsAt(now).UTC(),
+	if redeemed != nil {
+		status.AgentBounds = &AgentBounds{
+			ExtraUSDUsed: roundUSD(c.usedFromTodayOn(now)), ExtraUSDMax: c.cfg.AgentLimits.ExtraUSDPerDay,
+			RedemptionsUsed: *redeemed, RedemptionsMax: c.cfg.AgentLimits.RedemptionsPerDay,
+			MaxMinutes: c.maxMinutes(), RenewsAt: c.renewsAt(now).UTC(),
+		}
 	}
 	manager := c.role(status.You.Key) == RoleManager
 	status.Changes = []Change{}

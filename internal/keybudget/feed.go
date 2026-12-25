@@ -82,7 +82,7 @@ func (f *EventFeed) Run(ctx context.Context) {
 	defer ticker.Stop()
 	failing := false
 	for {
-		errFlush := f.Flush(context.WithoutCancel(ctx), f.clock())
+		errFlush := orWhenItPanics(ErrNoFeed, func() error { return f.Flush(context.WithoutCancel(ctx), f.clock()) })
 		if errFlush != nil && !failing {
 			log.Warnf("key budgets: events can't be kept, so none is shown until they can: %v", errFlush)
 		}
@@ -339,7 +339,7 @@ func (f *EventFeed) Page(cursor string, limit int, see func(Event) bool, now tim
 
 func SeenBy(caller Caller) func(Event) bool {
 	return func(event Event) bool {
-		return caller.Role == RoleManager || event.Key != "" && event.Key == caller.Key
+		return caller.Role == RoleManager || namesOneKey(event.Key) && event.Key == caller.Key
 	}
 }
 

@@ -115,7 +115,7 @@ func TestTheCallThatFindsTheKeepLineClosesSpare(t *testing.T) {
 		t.Error("a reservation that was given back opened it again below three hours")
 	}
 	b.tick(noon.Add(3 * time.Second))
-	if status := b.status(noon.Add(3 * time.Second)); status.Open || *status.ClosedReason != ClosedUsed || !status.LastClosedAt.Equal(noon.Add(3*time.Second)) {
+	if status := b.status(noon.Add(3 * time.Second)); status.Open || *status.ClosedReason != ClosedUsed || !status.LastClosedAt.Equal(noon.Add(time.Second)) {
 		t.Errorf("status: %+v", status)
 	}
 }
@@ -192,6 +192,7 @@ func TestAPotThatStartsFullIsNotSpare(t *testing.T) {
 	}
 	b.enforcing = false
 	b.tick(noon.Add(4 * time.Hour))
+	b.tick(noon.Add(4*time.Hour + closesWhenUnknownFor))
 	b.enforcing = true
 	b.tick(noon.Add(5 * time.Hour))
 	if b.c.Spare("claude", noon.Add(5*time.Hour)) {
