@@ -69,7 +69,77 @@ type window struct {
 	rate     float64
 	resetsAt time.Time
 	held     []float64
+	heldUSD  []float64
 	unmet    []bool
+
+	changesAt time.Time
+	rateAfter float64
+}
+
+type worthChange struct {
+	at       time.Time
+	usdAfter float64
+}
+
+func changeAhead(provider string, rates Rates, now time.Time) worthChange {
+	at, usdAfter, ahead := rates.ChangeAhead(provider, now)
+	if !ahead || !at.After(now) || usdAfter <= 0 {
+		return worthChange{}
+	}
+	return worthChange{at, usdAfter}
+}
+
+func (c worthChange) times(share float64) worthChange {
+	return worthChange{c.at, c.usdAfter * share}
+}
+
+func (w window) changingWorth(change worthChange, now time.Time) window {
+	w.rateAfter = w.rate
+	switch {
+	case !w.known || change.at.IsZero() || !change.at.Before(w.resetsAt):
+	case change.at.After(now):
+		w.changesAt, w.rateAfter = change.at, change.usdAfter
+	default:
+		w.rate, w.rateAfter = change.usdAfter, change.usdAfter
+	}
+	return w
+}
+
+func (w window) changesItsWorth() bool { return !w.changesAt.IsZero() }
+
+func (w window) evenRate(now time.Time) float64 {
+	if !w.changesItsWorth() {
+		return w.rate
+	}
+	before, after := hours(w.changesAt.Sub(now)), hours(w.resetsAt.Sub(w.changesAt))
+	return (before + after) / (before/w.rate + after/w.rateAfter)
+}
+
+func (w window) losesWorth() bool { return w.changesItsWorth() && w.rateAfter < w.rate }
+
+func (w window) mostNeededAtLessWorth(guarantee owed, zone *time.Location) float64 {
+	if !w.losesWorth() {
+		return 0
+	}
+	ifNothingIsUsedBefore := owed{day: guarantee.day}
+	return ifNothingIsUsedBefore.needUntil(w.resetsAt, w.changesAt, zone)
+}
+
+type holding struct {
+	percent, usd float64
+	unmet        bool
+}
+
+func (w window) hold(usd, mostAtLessWorth, margin float64) holding {
+	room := max(0, w.left-w.heldAll())
+	usdAfter := min(usd, mostAtLessWorth)
+	wantedAfter := usdAfter * margin / w.rateAfter
+	wanted := (usd-usdAfter)*margin/w.rate + wantedAfter
+	if wanted <= room {
+		return holding{wanted, usd, false}
+	}
+	after := min(wantedAfter, room)
+	return holding{room, ((room-after)*w.rate + after*w.rateAfter) / margin, true}
 }
 
 func (w window) heldAbove(place int) float64 {
@@ -118,12 +188,16 @@ func (l loginBook) spent() bool {
 	return l.week.read && l.week.left <= 0 || l.short.read && l.short.left <= 0
 }
 
-func readLogin(login LoginLevels, rates Rates, now time.Time) loginBook {
+func readLogin(login LoginLevels, rates Rates, change worthChange, now time.Time) loginBook {
 	book := loginBook{
 		authID: login.AuthID,
 		index:  login.Index,
 		week:   readWindow(login, Window7d, week, rates, now),
 		short:  readWindow(login, Window5h, 5*time.Hour, rates, now),
+	}
+	if weekRate := book.week.rate; book.week.known {
+		book.week = book.week.changingWorth(change, now)
+		book.short = book.short.changingWorth(change.times(book.short.rate/weekRate), now)
 	}
 	if login.FreeResetsKnown && (login.FreeUntil.IsZero() || login.FreeUntil.After(now)) {
 		book.freeResets = max(0, login.FreeResets)
@@ -131,9 +205,9 @@ func readLogin(login LoginLevels, rates Rates, now time.Time) loginBook {
 	return book
 }
 
-func readLogins(levels []LoginLevels, rates Rates, now time.Time) (logins []loginBook) {
+func readLogins(levels []LoginLevels, rates Rates, change worthChange, now time.Time) (logins []loginBook) {
 	for _, login := range levels {
-		logins = append(logins, readLogin(login, rates, now))
+		logins = append(logins, readLogin(login, rates, change, now))
 	}
 	return logins
 }
@@ -143,6 +217,7 @@ func placeHolds(logins []loginBook, guarantees []owed, margin, cushion float64, 
 	for i := range logins {
 		login := &logins[i]
 		login.week.held = make([]float64, len(guarantees))
+		login.week.heldUSD = make([]float64, len(guarantees))
 		login.short.held = make([]float64, len(guarantees))
 		login.week.unmet = make([]bool, len(guarantees))
 		login.short.unmet = make([]bool, len(guarantees))
@@ -169,20 +244,18 @@ func placeHolds(logins []loginBook, guarantees []owed, margin, cushion float64, 
 			if usd < crumbUSD {
 				continue
 			}
-			room, wanted := max(0, login.week.left-login.week.heldAll()), usd*margin/login.week.rate
-			if wanted > room {
-				login.week.held[place], login.week.unmet[place] = room, true
-				usd = room * login.week.rate / margin
-			} else {
-				login.week.held[place] = wanted
-			}
-			rest -= usd
+			held := login.week.hold(usd, login.week.mostNeededAtLessWorth(guarantee, zone), margin)
+			login.week.held[place], login.week.heldUSD[place], login.week.unmet[place] = held.percent, held.usd*margin, held.unmet
+			rest -= held.usd
 
 			if login.short.known {
-				room = max(0, login.short.left-login.short.heldAll())
-				wanted = min(guarantee.leftToday(), usd) * margin / login.short.rate
-				login.short.held[place] = min(room, wanted)
-				login.short.unmet[place] = wanted > room
+				today := min(guarantee.leftToday(), held.usd)
+				atLessWorth := 0.0
+				if login.short.losesWorth() {
+					atLessWorth = today
+				}
+				short := login.short.hold(today, atLessWorth, margin)
+				login.short.held[place], login.short.unmet[place] = short.percent, short.unmet
 			}
 		}
 		short[place] = max(0, rest)
