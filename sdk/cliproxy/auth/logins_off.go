@@ -94,10 +94,7 @@ func (m *Manager) LoginsOffForUnroutable(model string) (off *LoginsOff, routeGoe
 	}
 	model = strings.TrimSpace(model)
 	route, _ := m.modelRoute(thinking.ParseSuffix(model).ModelName)
-	cfg, models := m.runtimeConfigSnapshot(), registry.GetGlobalRegistry()
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	disabled := m.disabledLoginsLocked(cfg, models, model, func(auth *Auth) bool { return allowsProvider(route.Providers, auth) })
+	disabled := m.disabledLogins(model, func(auth *Auth) bool { return allowsProvider(route.Providers, auth) })
 	off = loginsOffOf(disabled.offByHand)
 	switch {
 	case len(route.Fallbacks) == 0:
@@ -105,24 +102,13 @@ func (m *Manager) LoginsOffForUnroutable(model string) (off *LoginsOff, routeGoe
 	case len(disabled.providers) > 0:
 		return off, disabled.providers
 	}
-	return nil, m.providersOfferingModelLocked(cfg, models, model, route.Providers)
+	return nil, disabled.offering
 }
 
 func allowsProvider(allowed []string, auth *Auth) bool {
 	return len(allowed) == 0 || slices.ContainsFunc(allowed, func(provider string) bool {
 		return canonicalSchedulingProvider(provider) == canonicalSchedulingProvider(auth.Provider)
 	})
-}
-
-func (m *Manager) providersOfferingModelLocked(cfg *config.Config, models *registry.ModelRegistry, model string, allowed []string) (providers []string) {
-	for _, auth := range m.auths {
-		provider := canonicalSchedulingProvider(auth.Provider)
-		if isLoginProvider(provider) && !isAuthDisabled(auth) && allowsProvider(allowed, auth) &&
-			!slices.Contains(providers, provider) && m.listsOrIsAboutToListModel(cfg, models, auth, model) {
-			providers = append(providers, provider)
-		}
-	}
-	return providers
 }
 
 func (m *Manager) listsOrIsAboutToListModel(cfg *config.Config, models *registry.ModelRegistry, auth *Auth, model string) bool {
@@ -177,15 +163,12 @@ func loginsOffOf(providers []string) *LoginsOff {
 	return off
 }
 
-type disabledLogins struct{ providers, offByHand []string }
+type disabledLogins struct{ providers, offByHand, offering []string }
 
-func (m *Manager) disabledLogins(model string, considered func(*Auth) bool) disabledLogins {
+func (m *Manager) disabledLogins(model string, considered func(*Auth) bool) (disabled disabledLogins) {
+	cfg, models := m.runtimeConfigSnapshot(), registry.GetGlobalRegistry()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.disabledLoginsLocked(m.runtimeConfigSnapshot(), registry.GetGlobalRegistry(), model, considered)
-}
-
-func (m *Manager) disabledLoginsLocked(cfg *config.Config, models *registry.ModelRegistry, model string, considered func(*Auth) bool) (disabled disabledLogins) {
 	switchedOn, onlyByHand := map[string]bool{}, true
 	for _, auth := range m.auths {
 		provider := canonicalSchedulingProvider(auth.Provider)
@@ -194,18 +177,20 @@ func (m *Manager) disabledLoginsLocked(cfg *config.Config, models *registry.Mode
 		}
 		if !isAuthDisabled(auth) {
 			switchedOn[provider] = true
-			if m.listsOrIsAboutToListModel(cfg, models, auth, model) {
-				return disabledLogins{}
+			if !slices.Contains(disabled.offering, provider) && m.listsOrIsAboutToListModel(cfg, models, auth, model) {
+				disabled.offering = append(disabled.offering, provider)
 			}
 			continue
 		}
-		if !m.couldServe(cfg, auth, model) {
-			continue
+		if m.couldServe(cfg, auth, model) {
+			onlyByHand = onlyByHand && switchedOffByHand(auth)
+			if !slices.Contains(disabled.providers, provider) {
+				disabled.providers = append(disabled.providers, provider)
+			}
 		}
-		onlyByHand = onlyByHand && switchedOffByHand(auth)
-		if !slices.Contains(disabled.providers, provider) {
-			disabled.providers = append(disabled.providers, provider)
-		}
+	}
+	if len(disabled.offering) > 0 {
+		return disabledLogins{offering: disabled.offering}
 	}
 	if onlyByHand {
 		disabled.offByHand = slices.DeleteFunc(slices.Clone(disabled.providers), func(provider string) bool { return switchedOn[provider] })
