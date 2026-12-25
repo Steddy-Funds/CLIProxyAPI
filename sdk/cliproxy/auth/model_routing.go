@@ -60,14 +60,24 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Value(modelRoutingExemptKey{}) != true {
+		noteModelsOfTurn(ctx, req.Model, req.Model)
+	}
 	if m.modelRoutingExempt(ctx, providers, req, opts) {
 		return modelRoutePlan{}, false
+	}
+	goesOn := !slices.Contains(route.ExceptKeys, BudgetKeyFromContext(ctx))
+	if !goesOn {
+		route.Fallbacks = nil
 	}
 
 	var plan modelRoutePlan
 	plan.reserve.low, plan.reserve.recoverAbove = cfg.ModelRouting.QuotaThresholds()
 	plan.reserve.resetSoon = cfg.ModelRouting.ResetSoon()
 	m.addModelToPlan(&plan, req.Model, providers, route.Providers)
+	if !goesOn && len(plan.steps) == 0 {
+		plan.addModel(req.Model, route.Providers, route.Providers)
+	}
 	resolve, _ := ctx.Value(modelRouteResolverKey{}).(func(string) []string)
 	for _, target := range route.Fallbacks {
 		model := target.Model
@@ -85,7 +95,7 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 		m.addModelToPlan(&plan, model, registered, target.Providers)
 	}
 	switchedOn := slices.DeleteFunc(slices.Clone(plan.steps), func(step modelRouteStep) bool {
-		return m.everyLoginOff(ctx, []modelRouteStep{step}, opts) != nil
+		return len(m.disabledLoginsOf(ctx, step, opts).providers) > 0
 	})
 	if len(switchedOn) > 0 {
 		plan.steps = switchedOn
@@ -111,7 +121,7 @@ func (m *Manager) addModelToPlan(plan *modelRoutePlan, model string, registered,
 	before := len(plan.steps)
 	plan.addModel(model, registered, allowlist)
 	if len(plan.steps) == before {
-		plan.addModel(model, m.switchedOffProviders(model, allowlist), allowlist)
+		plan.addModel(model, m.disabledLogins(model, func(auth *Auth) bool { return allowsProvider(allowlist, auth) }).providers, allowlist)
 	}
 }
 
@@ -357,6 +367,7 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			if step.provider == "antigravity" {
 				stepCtx = withAntigravityRequestCredentialTracking(stepCtx, stepReq, stepOpts)
 			}
+			noteModelsOfTurn(ctx, req.Model, step.model)
 			response, err := direct(stepCtx, []string{step.provider}, stepReq, stepOpts)
 			if err == nil {
 				if step != plan.steps[0] || step.model != req.Model {
@@ -418,7 +429,7 @@ func (m *Manager) executeRoutedStream(ctx context.Context, plan modelRoutePlan, 
 		if modelRouteFallbackReason(err) == "" {
 			bootstrap.modelRouteTerminal = true
 		}
-		return streamErrorResult(bootstrap.Headers(), err), nil
+		return streamBootstrapFailure(ctx, bootstrap, err)
 	}
 	return nil, err
 }
@@ -427,5 +438,6 @@ func streamBootstrapFailure(ctx context.Context, bootstrap *streamBootstrapError
 	if activeModelRoute(ctx) != nil {
 		return nil, err
 	}
+	reportStreamFailure(ctx, err)
 	return streamErrorResult(bootstrap.Headers(), err), nil
 }

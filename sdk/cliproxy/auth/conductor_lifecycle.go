@@ -1230,6 +1230,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	provider := strings.TrimSpace(existing.Provider)
 	removedEpoch := existing.RegistrationEpoch
 	delete(m.auths, id)
+	delete(m.givenUp, id)
 	m.modelRouteQuota.forget(id)
 	m.notifyAuthChangeLocked(id)
 	if m.modelPoolOffsets != nil {
@@ -1433,6 +1434,7 @@ func (m *Manager) Load(ctx context.Context) error {
 	for prevID, prevAuth := range previousAuths {
 		if _, exists := m.auths[prevID]; !exists {
 			m.modelRouteQuota.forget(prevID)
+			delete(m.givenUp, prevID)
 			m.authEpochs[prevID]++
 			removedTombstones = append(removedTombstones, removalTombstone{
 				id:    prevID,

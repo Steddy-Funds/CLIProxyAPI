@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 )
@@ -20,6 +21,7 @@ type gateway struct {
 	enabled      bool
 	budgets      *Budgets
 	learning     *Learning
+	feed         *EventFeed
 	used         float64
 }
 
@@ -45,6 +47,8 @@ func (g *gateway) start() {
 	if !g.ledgerIsSlow {
 		g.budgets.flush(context.Background())
 	}
+	g.feed = NewEventFeed(kv, func() time.Time { return g.now })
+	g.budgets.Join(Neighbours{Feed: g.feed})
 	g.learning = StartLearning(g.budgets)
 }
 
@@ -92,7 +96,7 @@ func TestLearnedRatesAreShownAndSurviveARestart(t *testing.T) {
 	g := newGateway(t)
 	g.poll()
 	g.points(15, 30)
-	want := (20*15 + 10*30) / 30.0
+	want := 30.0
 	if !near(g.rate(), want, 0.01) || g.blocks() != 1 {
 		t.Fatalf("rate %v, blocks %d", g.rate(), g.blocks())
 	}
@@ -113,28 +117,60 @@ func TestLearnedRatesAreShownAndSurviveARestart(t *testing.T) {
 	}
 }
 
+func TestAJumpIsInTheStatusAndTheFeed(t *testing.T) {
+	g := newGateway(t)
+	g.poll()
+	g.points(70, 30)
+	g.used = 0
+	g.poll()
+	g.points(30, 30)
+	check := func() ojson.Result { return statusOf(t, g.budgets, "manager").Get("providers.0.error_check") }
+	if check().Get("blocks").Int() != 10 || check().Get("rate_jump").Raw != "null" {
+		t.Fatalf("before: %s", check().Raw)
+	}
+	g.points(20, 15)
+	jump := check().Get("rate_jump")
+	if !near(jump.Get("from_usd").Float(), 29, 1) || !near(jump.Get("to_usd").Float(), 15, 0.01) || jump.Get("since").String() != g.now.Format(time.RFC3339) {
+		t.Fatalf("after: %s", check().Raw)
+	}
+	if err := g.feed.Flush(context.Background(), g.now); err != nil {
+		t.Fatal(err)
+	}
+	for role, want := range map[string]int{RoleManager: 1, RoleReader: 0} {
+		page, err := g.feed.Page("", 10, SeenBy(Caller{Key: "app", Role: role}), g.now)
+		if err != nil || len(page.Events) != want {
+			t.Fatalf("a %s sees %+v %v", role, page, err)
+		}
+		for _, event := range page.Events {
+			if event.Kind != "rate_jump" || event.Provider != "claude" || event.Detail["to_usd"] != jump.Get("to_usd").Float() || event.Detail["since"] != jump.Get("since").String() {
+				t.Fatalf("event %+v, status %s", event, jump.Raw)
+			}
+		}
+	}
+}
+
 func TestNothingIsLearnedBeforeTheLedgerIsRead(t *testing.T) {
 	for name, tc := range map[string]struct {
 		slow, off bool
 		rate      float64
 	}{
-		"the ledger is still being read": {slow: true, rate: 15},
+		"the ledger is still being read": {slow: true, rate: 28},
 		"the store is off":               {off: true, rate: 0},
 	} {
 		g := newGateway(t)
 		g.poll()
-		g.points(5, 15)
+		g.points(5, 28)
 		g.stop()
 		g.ledgerIsSlow, g.storeOff = tc.slow, tc.off
 		g.start()
-		g.points(3, 15)
+		g.points(3, 28)
 		if g.rate() != tc.rate || g.blocks() != 0 {
 			t.Errorf("%s: rate %v, blocks %d", name, g.rate(), g.blocks())
 		}
 		g.storeOff = false
 		g.budgets.flush(context.Background())
-		g.points(2, 15)
-		if check := g.budgets.Neighbours().Rates.Check("claude"); check.Blocks != 1 || check.Good != 1 || g.rate() != 15 {
+		g.points(2, 28)
+		if check := g.budgets.Neighbours().Rates.Check("claude"); check.Blocks != 1 || check.Good != 1 || g.rate() != 28 {
 			t.Errorf("%s, then read: rate %v, check %+v", name, g.rate(), check)
 		}
 	}
@@ -157,7 +193,7 @@ func TestWhileNothingIsCountedNothingIsLearned(t *testing.T) {
 		g.budgets.state.Store(inForce)
 		g.poll()
 		g.points(9, 30)
-		if g.blocks() != 0 || g.rate() != 15 {
+		if g.blocks() != 0 || g.rate() != 28 {
 			t.Errorf("%s: blocks %d, rate %v", name, g.blocks(), g.rate())
 		}
 		g.points(1, 30)

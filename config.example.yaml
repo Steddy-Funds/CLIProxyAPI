@@ -317,6 +317,7 @@ routing:
 #         - model: gpt-example
 #         - model: claude-example
 #           providers: [claude]  # Optional ordered allowlist.
+#       except-keys: [agents]  # Names from key-budgets whose calls get no fallback.
 
 # Shared request/response behavior.
 requests:

@@ -1044,21 +1044,21 @@ func TestHandleAuthUpdates_SameRevisionWaitDoesNotWaitForOtherAuthInBatch(t *tes
 
 	service := &Service{cfg: &config.Config{}, coreManager: manager}
 
-	bStarted := make(chan struct{})
-	bBlock := make(chan struct{})
+	secondStarted := make(chan struct{})
+	holdSecond := make(chan struct{})
 	var started atomic.Int32
 	modelRegistrationTaskHook = func() {
 		if started.Add(1) == 2 {
-			close(bStarted)
-			<-bBlock
+			close(secondStarted)
+			<-holdSecond
 		}
 	}
 	t.Cleanup(func() {
 		modelRegistrationTaskHook = nil
 		select {
-		case <-bBlock:
+		case <-holdSecond:
 		default:
-			close(bBlock)
+			close(holdSecond)
 		}
 	})
 
@@ -1074,23 +1074,31 @@ func TestHandleAuthUpdates_SameRevisionWaitDoesNotWaitForOtherAuthInBatch(t *tes
 	}()
 
 	select {
-	case <-bStarted:
+	case <-secondStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("second auth registration in batch did not start")
 	}
 
-	doneA := make(chan struct{})
+	registered := func(authID string) bool { return len(reg.GetModelsForClient(authID)) > 0 }
+	eventually(t, "the first auth registration in the batch finishes", func() bool {
+		return registered(authAID) || registered(authBID)
+	})
+	first := updateA
+	if registered(authBID) {
+		first = updateB
+	}
+	firstDone := make(chan struct{})
 	go func() {
-		service.handleAuthUpdate(context.Background(), updateA)
-		close(doneA)
+		service.handleAuthUpdate(context.Background(), first)
+		close(firstDone)
 	}()
 	select {
-	case <-doneA:
+	case <-firstDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("auth A hook wait blocked on unrelated auth B registration")
+		t.Fatalf("%s waited for the other auth's registration", first.ID)
 	}
 
-	close(bBlock)
+	close(holdSecond)
 	select {
 	case <-finishedBatch:
 	case <-time.After(2 * time.Second):

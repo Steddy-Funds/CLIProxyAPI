@@ -26,6 +26,7 @@ model-routing:
         - model: gpt-6.3-astra
         - model: claude-opus-5-5
           providers: [claude]
+      except-keys: [agents]
 ```
 
 The first matching route wins. Matching ignores case and a trailing thinking
@@ -47,6 +48,19 @@ Astra can continue to Opus because Neon lists Opus as its next fallback.
 Same-model provider changes keep the client's alias for payload rules and usage
 reporting. After a model change, the fallback ID takes its place so rules for
 the original model do not change the fallback payload.
+
+## Keys without fallbacks
+
+`except-keys` on a route lists client keys by their names in the
+[`key-budgets`](key-budgets.md) block. For a call of such a key the route has no
+fallbacks: it tries the route's own model on its `providers`, and nothing after it. When
+that model can't serve, because its logins are used up, signed out, switched off or
+withheld by a budget, the client gets that reason.
+
+The name is the one the call counts on, so a sub-agent is known by its key's
+`subagents-as` name. On a websocket each turn goes by its own name. `other` stands for every
+key without a name. A call that has no name at all, as without a `key-budgets` block, keeps
+the fallbacks.
 
 ## Provider order
 

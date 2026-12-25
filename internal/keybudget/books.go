@@ -184,7 +184,8 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name s
 			fresh = append(fresh, login)
 		}
 	}
-	b.logins = readLogins(fresh, rates, now)
+	change := changeAhead(name, rates, now)
+	b.logins = readLogins(fresh, rates, change, now)
 	b.known = slices.ContainsFunc(b.logins, func(l loginBook) bool { return l.week.known })
 	b.spent = allRead && len(b.logins) > 0 &&
 		!slices.ContainsFunc(b.logins, func(l loginBook) bool { return !l.spent() })
@@ -197,12 +198,12 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name s
 	b.pace = evenPaceOf(b.logins, policy.BurstHours, now)
 	b.servable = slices.ContainsFunc(b.logins, loginBook.servesAKeyWithoutAGuarantee)
 	if !b.servable {
-		b.servableAt = g.firstResetThatOpensALogin(policy, fresh, rates, name, b.logins, now)
+		b.servableAt = g.firstResetThatOpensALogin(policy, fresh, rates, change, name, b.logins, now)
 	}
 	return b
 }
 
-func (g *Gate) firstResetThatOpensALogin(policy *policy, levels []LoginLevels, rates Rates, name string, logins []loginBook, now time.Time) time.Time {
+func (g *Gate) firstResetThatOpensALogin(policy *policy, levels []LoginLevels, rates Rates, change worthChange, name string, logins []loginBook, now time.Time) time.Time {
 	var resets []time.Time
 	for _, login := range logins {
 		for _, w := range [...]window{login.week, login.short} {
@@ -213,7 +214,7 @@ func (g *Gate) firstResetThatOpensALogin(policy *policy, levels []LoginLevels, r
 	}
 	slices.SortFunc(resets, time.Time.Compare)
 	for _, at := range resets {
-		then := readLogins(levels, rates, at)
+		then := readLogins(levels, rates, change, at)
 		placeHolds(then, g.owedAt(policy, name, at, now), policy.HoldMargin, policy.CushionPercent, at, policy.zone)
 		if slices.ContainsFunc(then, loginBook.servesAKeyWithoutAGuarantee) {
 			return at
@@ -378,7 +379,7 @@ func (g *Gate) notePool(b *book, name string, now time.Time) {
 	pool, need, sized := 0.0, 0.0, b.known
 	for _, login := range b.logins {
 		sized = sized && login.week.known
-		pool += 100 * login.week.rate
+		pool += 100 * login.week.evenRate(now)
 	}
 	for _, guarantee := range b.guarantees {
 		if guarantee.week > 0 {
@@ -465,9 +466,7 @@ func (g *Gate) Describe(status *Status, now time.Time) {
 		key := status.Keys[i].Key
 		counts := refused[key]
 		status.Keys[i].Refused = &counts
-		if policy.enforces() || policy.standing(key).mode == config.KeyBudgetModeSpare {
-			status.Keys[i].LastRefused = g.lastRefused.of(key, now)
-		}
+		status.Keys[i].LastRefused = g.lastRefused.of(key, now)
 	}
 	for i := range status.Providers {
 		shown := &status.Providers[i]
@@ -498,8 +497,8 @@ func (g *Gate) Describe(status *Status, now time.Time) {
 			if !login.week.known {
 				continue
 			}
-			for place, held := range login.week.held {
-				heldUSD[place] += held * login.week.rate
+			for place, held := range login.week.heldUSD {
+				heldUSD[place] += held
 			}
 			for j := range shown.Logins {
 				if shown.Logins[j].Index == login.index {
