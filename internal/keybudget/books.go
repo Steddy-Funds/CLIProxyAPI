@@ -89,8 +89,8 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 
 	g.mu.Lock()
 	ready := p.ready
-	base := time.Time{}
-	if p.pot != nil {
+	base, holdsAPot := time.Time{}, p.pot != nil
+	if holdsAPot {
 		base = p.pot.Base
 	}
 	g.mu.Unlock()
@@ -99,11 +99,15 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	b := g.compute(policy, levels, rates, name, now)
 	b.version = version
 	b.enforcing = policy.Enforce == config.KeyBudgetEnforceOn || ready
-	next, earlierUseRead := now.Truncate(time.Hour).Add(-seenFor), g.earlierUseRead.Load()
+	next, merges := now.Truncate(time.Hour).Add(-seenFor), g.mergesOfEarlierUse()
 	if base.IsZero() || base.After(now) {
 		base = next
 	}
-	uses := g.usesOf(policy, b, name, base, next, now)
+	var uses []potUse
+	if countsForAPot := b.enforcing && (b.known || holdsAPot); countsForAPot {
+		uses = g.usesOf(policy, b, name, base, next, now)
+	}
+	mergedMeanwhile := g.mergesOfEarlierUse() != merges
 
 	g.mu.Lock()
 	if g.policy != policy {
@@ -111,13 +115,17 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 		return b
 	}
 	p.ready = ready
+	if b.enforcing && b.known && p.pot == nil {
+		p.pot = newPot(b.pace, uses, next, now)
+	}
+	if b.enforcing && p.pot != nil && (p.baselineAt != merges || mergedMeanwhile) {
+		p.pot.countFrom(uses, next)
+		p.baselineAt = merges
+	}
 	if b.enforcing && b.known {
-		if p.pot == nil {
-			p.pot = newPot(b.pace, uses, next, now)
-		}
-		if !earlierUseRead || p.countedTooEarly {
-			p.pot.countFrom(uses, next)
-			p.countedTooEarly = !earlierUseRead
+		if p.readLate != nil {
+			p.pot.goOnFrom(p.readLate, b.pace, now)
+			p.readLate = nil
 		}
 		g.settlePot(p, b, uses, name, next, now)
 	}
@@ -150,9 +158,11 @@ func (g *Gate) loadPot(policy *policy, name string, p *provider, now time.Time) 
 	if !found || err != nil || saved.V != potVersion {
 		return
 	}
-	p.ready, p.saved = p.ready || saved.Ready, saved
-	if saved.Pot != nil {
-		p.pot = saved.Pot
+	p.ready, p.saved = p.ready || saved.Ready, saved.copy()
+	if p.pot != nil {
+		p.readLate = saved.Pot
+	} else if p.pot = saved.Pot; p.pot != nil {
+		p.pot.countFromTheStart()
 	}
 }
 
@@ -232,9 +242,6 @@ func (g *Gate) owedAt(policy *policy, name string, at, now time.Time) (guarantee
 }
 
 func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time.Time) []potUse {
-	if !b.enforcing || !b.known {
-		return nil
-	}
 	thisHour := now.Truncate(time.Hour)
 	var uses []potUse
 	for _, key := range policy.Keys {
@@ -271,18 +278,15 @@ func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time
 	return uses
 }
 
-type ledgerThatLoads interface {
-	Loaded() (loaded bool, lost int)
+type ledgerThatReadsEarlierUse interface {
+	MergesOfEarlierUse() int64
 }
 
-func (g *Gate) noteEarlierUse() {
-	if g.earlierUseRead.Load() {
-		return
+func (g *Gate) mergesOfEarlierUse() int64 {
+	if book, reads := g.ledger.(ledgerThatReadsEarlierUse); reads {
+		return book.MergesOfEarlierUse()
 	}
-	if book, reads := g.ledger.(ledgerThatLoads); reads {
-		loaded, _ := book.Loaded()
-		g.earlierUseRead.Store(loaded)
-	}
+	return 0
 }
 
 func newPot(pace evenPace, uses []potUse, base, now time.Time) *pot {
@@ -296,6 +300,12 @@ func (p *pot) countFrom(uses []potUse, base time.Time) {
 	for i := range uses {
 		uses[i].sinceBase = uses[i].sinceNext
 		p.Seen[uses[i].who.name] = uses[i].sinceNext
+	}
+}
+
+func (p *pot) countFromTheStart() {
+	for key := range p.Seen {
+		p.Seen[key] = 0
 	}
 }
 
@@ -325,7 +335,7 @@ func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next,
 
 func (p *provider) toSave(now time.Time) (savedPot, bool) {
 	last := p.saved.Pot
-	if !p.loaded || p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
+	if !p.loaded || p.readLate != nil || p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
 		p.pot.Closed == last.Closed && p.pot.LowSince.Equal(last.LowSince) &&
 			p.pot.Base.Equal(last.Base) && maps.Equal(p.pot.Seen, last.Seen) &&
 			now.Sub(last.At) < potSavedEvery) {
@@ -336,13 +346,16 @@ func (p *provider) toSave(now time.Time) (savedPot, bool) {
 }
 
 func (p *provider) asSaved() savedPot {
-	saved := savedPot{V: potVersion, Ready: p.ready}
-	if p.pot != nil {
-		pot := *p.pot
+	return savedPot{V: potVersion, Ready: p.ready, Pot: p.pot}.copy()
+}
+
+func (s savedPot) copy() savedPot {
+	if s.Pot != nil {
+		pot := *s.Pot
 		pot.Seen = maps.Clone(pot.Seen)
-		saved.Pot = &pot
+		s.Pot = &pot
 	}
-	return saved
+	return s
 }
 
 func (g *Gate) bookBeyond(now time.Time) {

@@ -3,7 +3,9 @@ package keybudget
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -530,33 +532,290 @@ func TestASavedPotNobodyCanReadIsReplaced(t *testing.T) {
 	}
 }
 
-type lateLedger struct {
-	*gateLedger
-	loaded bool
-}
-
-func (l *lateLedger) Loaded() (bool, int) { return l.loaded, 0 }
-
-func TestALedgerThatIsReadLateDoesntEmptyThePot(t *testing.T) {
-	bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
-	late := &lateLedger{gateLedger: bench.ledger}
-	bench.gate = NewGate(&bench.block, Deps{}, Neighbours{Ledger: late, Rates: bench.rates, Store: bench.store})
-	bench.gate.SetControls(bench.controls)
+func startedWithSavedPot(t *testing.T, usd float64) (bench *gateBench, saved float64) {
+	t.Helper()
+	bench = newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
 	bench.read(gateNoon, halfUsed("a", "claude"))
 	bench.gate.Refresh(gateNoon)
-	full := bench.gate.Pot("claude", gateNoon).USD
-
-	bench.ledger.spend("swarm", "claude", 25, gateNoon.Add(-time.Hour))
-	late.loaded = true
+	bench.setPot("claude", usd, gateNoon)
+	bench.gate.SaveBeforeShutdown(gateNoon)
+	bench.ledger.uses = nil
+	bench.restart()
+	bench.read(gateNoon, halfUsed("a", "claude"))
 	bench.gate.Refresh(gateNoon)
-	if usd := bench.gate.Pot("claude", gateNoon).USD; usd != full {
-		t.Errorf("use from before the start took the pot from %v to %v", full, usd)
+	return bench, bench.potUSD()
+}
+
+func (b *gateBench) potUSD() float64 { return b.gate.Pot("claude", gateNoon).USD }
+
+func (b *gateBench) wantPot(t *testing.T, when string, want float64) {
+	t.Helper()
+	if usd := b.potUSD(); !near2(usd, want, 1e-6) {
+		t.Errorf("%s the pot holds $%v, want $%v", when, usd, want)
 	}
+}
+
+func TestUseBeforeTheLedgerIsReadComesOutOfThePot(t *testing.T) {
+	bench, saved := startedWithSavedPot(t, 40)
+	if !near2(saved, 40, 1e-6) {
+		t.Fatalf("starts with $%v", saved)
+	}
+	for _, left := range []float64{30, 20, 10} {
+		bench.ledger.spend("swarm", "claude", 10, gateNoon)
+		bench.gate.Refresh(gateNoon)
+		bench.wantPot(t, "with the ledger unread", left)
+	}
+
+	bench.ledger.mergeEarlierUse("swarm", "claude", 25, gateNoon.Add(-time.Hour))
+	bench.gate.Refresh(gateNoon)
+	bench.wantPot(t, "once half of the earlier use is read", 10)
+	bench.ledger.spend("swarm", "claude", 2, gateNoon)
+	bench.gate.Refresh(gateNoon)
+	bench.wantPot(t, "between two merges", 8)
+	bench.ledger.mergeEarlierUse("swarm", "claude", 25, gateNoon.Add(-2*time.Hour))
+	bench.gate.Refresh(gateNoon)
+	bench.wantPot(t, "once all of it is read", 8)
 	bench.ledger.spend("swarm", "claude", 5, gateNoon)
 	bench.gate.Refresh(gateNoon)
-	if usd := bench.gate.Pot("claude", gateNoon).USD; !near2(usd, full-5, 1e-6) {
-		t.Errorf("5 new dollars took the pot from %v to %v", full, usd)
+	bench.wantPot(t, "after new use", 3)
+}
+
+func TestEarlierUseThatIsReadWhileTheGateAddsUpIsChargedToNobody(t *testing.T) {
+	bench, _ := startedWithSavedPot(t, 40)
+	bench.ledger.beforeNextSum = func() {
+		bench.ledger.mergeEarlierUse("swarm", "claude", 25, gateNoon.Add(-time.Hour))
 	}
+	for range 3 {
+		bench.gate.Refresh(gateNoon)
+	}
+	bench.wantPot(t, "after the merge", 40)
+	bench.ledger.spend("swarm", "claude", 5, gateNoon)
+	bench.gate.Refresh(gateNoon)
+	bench.wantPot(t, "after new use", 35)
+}
+
+func TestAStoreThatFailsNeitherRefusesALimitedKeyNorLiftsThePace(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+	bench.store.broken = errors.New("no answer")
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	const callUSD = 5.0
+	bench.ledger.recent["swarm"] = callUSD
+	call := func(now time.Time) string {
+		view, reason := bench.serves("swarm", "claude", now)
+		if reason == "" {
+			bench.ledger.spend("swarm", "claude", callUSD, now)
+			view.End()
+		}
+		bench.gate.Refresh(now)
+		return reason
+	}
+	if reason := call(gateNoon); reason != "" {
+		t.Fatalf("the first call after a start is refused: %s", reason)
+	}
+	full := bench.gate.Pot("claude", gateNoon).CapUSD
+	served, reason := 1, ""
+	for ; reason == "" && served < 100; served++ {
+		if left := bench.potUSD(); left > 0 && !near2(left, full-float64(served)*callUSD, 1e-6) {
+			t.Errorf("$%v left after %d calls, of $%v", left, served, full)
+		}
+		reason = call(gateNoon)
+	}
+	served--
+	if fit := int(math.Ceil(full / callUSD)); reason != auth.BudgetReasonPace || served != fit {
+		t.Errorf("%d calls were served, and then %q; %d fit the pot", served, reason, fit)
+	}
+
+	_, denied := bench.gate.Admit("swarm", []string{"claude"}, gateNoon)
+	if denied == nil || denied.RetryAt.IsZero() {
+		t.Fatalf("refused without a time: %+v", denied)
+	}
+	opens := denied.RetryAt
+	for now := gateNoon.Add(10 * time.Minute); now.Before(opens); now = now.Add(10 * time.Minute) {
+		bench.read(now, halfUsed("a", "claude"))
+		bench.gate.Refresh(now)
+	}
+	opens = opens.Add(time.Minute)
+	bench.read(opens, halfUsed("a", "claude"))
+	bench.gate.Refresh(opens)
+	if reason = call(opens); reason != "" {
+		t.Errorf("the pot has filled since, and a call is refused: %s", reason)
+	}
+
+	bench.controls.limitsOff = true
+	before := bench.gate.Pot("claude", opens).USD
+	bench.ledger.spend("swarm", "claude", before+7, opens)
+	bench.gate.Refresh(opens)
+	if over := bench.controls.over["swarm"]; !near2(over, 7, 1e-6) {
+		t.Errorf("$%v are booked on the day's dollars, want $7", over)
+	}
+}
+
+func (b *gateBench) restartOnAFailingStore(now time.Time) {
+	b.ledger.uses, b.store.broken = nil, errors.New("no answer")
+	b.restart()
+	b.read(now, halfUsed("a", "claude"))
+	b.gate.Refresh(now)
+}
+
+func (b *gateBench) spendEachHour(usd float64, hours int) (end time.Time) {
+	end = gateNoon
+	for range hours {
+		end = end.Add(time.Hour)
+		b.ledger.spend("swarm", "claude", usd, end)
+		b.read(end, halfUsed("a", "claude"))
+		b.gate.Refresh(end)
+	}
+	return end
+}
+
+func TestAPotThatIsReadLatePaysWhatWasUsedUntilThen(t *testing.T) {
+	for used, left := range map[float64]float64{10: 20, 45: 0} {
+		t.Run(fmt.Sprintf("$%v of the saved $30", used), func(t *testing.T) {
+			bench, _ := startedWithSavedPot(t, 30)
+			bench.restartOnAFailingStore(gateNoon)
+			bench.ledger.spend("swarm", "claude", used, gateNoon)
+			bench.gate.Refresh(gateNoon)
+
+			bench.store.broken = nil
+			later := gateNoon.Add(loadAgainAfter)
+			bench.gate.Refresh(later)
+			pot := bench.gate.Pot("claude", later)
+			want := left
+			if left > 0 {
+				want += pot.PaceUSDPerHour * hours(loadAgainAfter)
+			}
+			if !near2(pot.USD, want, 1e-6) {
+				t.Errorf("the pot holds $%v, want $%v", pot.USD, want)
+			}
+		})
+	}
+}
+
+func TestAPotThatIsReadAfterHoursGivesNothingTwice(t *testing.T) {
+	const outage = 6
+	t.Run("used up, and its refill too", func(t *testing.T) {
+		bench, _ := startedWithSavedPot(t, 30)
+		bench.restartOnAFailingStore(gateNoon)
+		full := bench.gate.Pot("claude", gateNoon)
+		bench.ledger.spend("swarm", "claude", full.CapUSD, gateNoon)
+		bench.gate.Refresh(gateNoon)
+		end := bench.spendEachHour(2*full.PaceUSDPerHour, outage)
+		bench.ledger.spend("swarm", "claude", full.PaceUSDPerHour, end)
+		bench.store.broken = nil
+		end = end.Add(loadAgainAfter)
+		bench.gate.Refresh(end)
+		if pot := bench.gate.Pot("claude", end); pot.USD > 0 {
+			t.Errorf("a pot that was empty holds $%v once the saved one is read", pot.USD)
+		}
+		if _, reason := bench.serves("swarm", "claude", end); reason != auth.BudgetReasonPace {
+			t.Errorf("refused with %q", reason)
+		}
+	})
+	for name, usd := range map[string]float64{"used evenly": 4, "hardly used": 0.01} {
+		t.Run(name, func(t *testing.T) {
+			potAfter := func(storeFails bool) float64 {
+				bench, _ := startedWithSavedPot(t, 30)
+				if storeFails {
+					bench.restartOnAFailingStore(gateNoon)
+				}
+				end := bench.spendEachHour(usd, outage).Add(loadAgainAfter)
+				bench.store.broken = nil
+				bench.gate.Refresh(end)
+				return bench.gate.Pot("claude", end).USD
+			}
+			const paceMovesALittleInSixHours = 1.5
+			if late, inTime := potAfter(true), potAfter(false); !near2(late, inTime, paceMovesALittleInSixHours) {
+				t.Errorf("$%v when it is read late, $%v when it is read at the start", late, inTime)
+			}
+		})
+	}
+	t.Run("nothing is written over it before the levels are known", func(t *testing.T) {
+		bench, _ := startedWithSavedPot(t, 30)
+		bench.restartOnAFailingStore(gateNoon)
+		kept := maps.Clone(bench.store.kept)
+		bench.store.broken = nil
+		staleLevels := gateNoon.Add(3 * time.Hour)
+		bench.gate.Refresh(staleLevels)
+		bench.gate.SaveBeforeShutdown(staleLevels)
+		if !maps.EqualFunc(kept, bench.store.kept, bytes.Equal) {
+			t.Errorf("written: %s", bench.store.kept)
+		}
+	})
+}
+
+func TestAClosedPotThatIsReadLateIsStillClosedAndLowSinceItWas(t *testing.T) {
+	bench, _ := startedWithSavedPot(t, 0)
+	bench.restartOnAFailingStore(gateNoon)
+	bench.store.broken = nil
+	later := gateNoon.Add(loadAgainAfter)
+	bench.gate.Refresh(later)
+
+	pot := bench.gate.Pot("claude", later)
+	if pot.USD <= 0 || !pot.LowSince.Equal(gateNoon) {
+		t.Errorf("$%v and low since %v, want a minute's pace and %v", pot.USD, pot.LowSince, gateNoon)
+	}
+	if _, reason := bench.serves("swarm", "claude", later); reason != auth.BudgetReasonPace {
+		t.Errorf("refused with %q before the pot has filled to where it opens", reason)
+	}
+}
+
+func TestAFullPotThatIsReadLateStillPaysTheLastUse(t *testing.T) {
+	bench, _ := startedWithSavedPot(t, 1e6)
+	bench.restartOnAFailingStore(gateNoon)
+	end := bench.spendEachHour(0, 6)
+	bench.ledger.spend("swarm", "claude", 25, end)
+	bench.gate.Refresh(end)
+	bench.store.broken = nil
+	end = end.Add(loadAgainAfter)
+	bench.gate.Refresh(end)
+	pot := bench.gate.Pot("claude", end)
+	if want := pot.CapUSD - 25 + pot.PaceUSDPerHour*hours(loadAgainAfter); !near2(pot.USD, want, 0.1) {
+		t.Errorf("the pot holds $%v of $%v right after $25 were used, want $%v", pot.USD, pot.CapUSD, want)
+	}
+}
+
+func TestUseBeforeTheFirstLevelIsChargedOnceTheLevelIsKnown(t *testing.T) {
+	const usedEarlier, usedSince = 25.0, 10.0
+	for name, ledgerIsRead := range map[string]bool{"ledger unread": false, "ledger read before the level": true} {
+		t.Run(name, func(t *testing.T) {
+			bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+			bench.read(gateNoon, halfUsed("a", "claude"))
+			bench.gate.Refresh(gateNoon)
+			bench.ledger.spend("swarm", "claude", usedEarlier, gateNoon)
+			bench.gate.Refresh(gateNoon)
+			bench.setPot("claude", 40, gateNoon)
+			bench.gate.SaveBeforeShutdown(gateNoon)
+
+			bench.ledger.uses = nil
+			bench.restart()
+			staleLogin := halfUsed("a", "claude")
+			bench.read(gateNoon.Add(-2*levelLife), staleLogin)
+			bench.gate.Refresh(gateNoon)
+			if ledgerIsRead {
+				bench.ledger.mergeEarlierUse("swarm", "claude", usedEarlier, gateNoon)
+				bench.gate.Refresh(gateNoon)
+			}
+			bench.ledger.spend("swarm", "claude", usedSince, gateNoon)
+			bench.gate.Refresh(gateNoon)
+			if pot := bench.gate.Pot("claude", gateNoon); pot.Known {
+				t.Fatalf("the level is known already: %+v", pot)
+			}
+			bench.read(gateNoon, halfUsed("a", "claude"))
+			bench.gate.Refresh(gateNoon)
+			bench.wantPot(t, "once the level is known", 40-usedSince)
+		})
+	}
+}
+
+func TestAKillAfterARestartKeepsWhatThePotPaid(t *testing.T) {
+	bench, _ := startedWithSavedPot(t, 40)
+	bench.ledger.spend("swarm", "claude", 25, gateNoon)
+	bench.gate.Refresh(gateNoon)
+
+	bench.restart()
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.gate.Refresh(gateNoon)
+	bench.wantPot(t, "after a kill", 15)
 }
 
 func TestFreeResetsNobodyCouldReadCountForNothing(t *testing.T) {

@@ -215,9 +215,15 @@ func TestNothingIsWrittenBeforeEverythingStoredIsRead(t *testing.T) {
 	if err := ledger.flush(ctx, testNow); err == nil || len(client.sets) != 0 {
 		t.Fatalf("wrote %v over what couldn't be read, error %v", client.sets, err)
 	}
+	if merges := ledger.MergesOfEarlierUse(); merges != 0 {
+		t.Errorf("%d merges with nothing read", merges)
+	}
 	client.getErr = nil
 	if err := ledger.flush(ctx, testNow); err != nil {
 		t.Fatal(err)
+	}
+	if merges := ledger.MergesOfEarlierUse(); merges != 1 {
+		t.Errorf("%d merges for one stored hour", merges)
 	}
 	if loaded, lost := ledger.Loaded(); !loaded || lost != 0 || ledger.Sum(Filter{}, testNow).Calls != 6 {
 		t.Errorf("loaded %v, lost %d, %+v", loaded, lost, ledger.Sum(Filter{}, testNow))

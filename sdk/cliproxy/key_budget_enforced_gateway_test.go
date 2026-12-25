@@ -11,23 +11,12 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 )
 
 const (
 	onlyClaudeLogin    = "a…@example.com"
 	enforcedUSDPerCall = 24
 )
-
-type limitsOn struct{ budgets *keybudget.Budgets }
-
-func (c limitsOn) Mode(key string, now time.Time) string {
-	return c.budgets.Neighbours().Controls.Mode(key, now)
-}
-func (limitsOn) LimitsOn(time.Time) bool                      { return true }
-func (limitsOn) ExtraUSD(time.Time) float64                   { return 0 }
-func (limitsOn) Overspent(string, string, float64, time.Time) {}
-func (limitsOn) Spare(string, time.Time) bool                 { return false }
 
 type enforcedGateway struct {
 	*gateway
@@ -39,6 +28,11 @@ type enforcedGateway struct {
 
 func startEnforcedGateway(t *testing.T, enforce, agentMode string, claudeUsed int64) *enforcedGateway {
 	t.Helper()
+	return startEnforcedGatewayOn(t, enforce, agentMode, claudeUsed, func(string) {})
+}
+
+func startEnforcedGatewayOn(t *testing.T, enforce, agentMode string, claudeUsed int64, prepareStore func(path string)) *enforcedGateway {
+	t.Helper()
 	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		t.Skip("SSL_CERT_FILE isn't read here, so the gateway can't trust the fake providers")
 	}
@@ -47,14 +41,20 @@ func startEnforcedGateway(t *testing.T, enforce, agentMode string, claudeUsed in
 	fake.claudeUsed.Store(claudeUsed)
 	upstream, _ := fakeUpstream(t)
 	files := gatewayIn(t, upstream, "")
-	files.env = []string{"SSL_CERT_FILE=" + fake.certFile, limitsOnEnv + "=1"}
+	files.env = []string{"SSL_CERT_FILE=" + fake.certFile}
 	files.addLogin(t, "claude", "anna@example.com", fake.proxyURL, false)
 	e := &enforcedGateway{fake: fake, files: files, upstream: upstream}
 	e.configure(t, enforce, agentMode)
+	prepareStore(filepath.Join(files.dir, "kv.db"))
 	e.gateway = files.start(t)
-	eventually(t, "the file watcher runs", func() bool { return strings.Contains(e.log.String(), "file watcher started") })
-	e.untilLevelIs(claudeUsed)
+	e.untilItWatchesAndKnows(claudeUsed)
 	return e
+}
+
+func (e *enforcedGateway) untilItWatchesAndKnows(claudeUsed int64) {
+	e.t.Helper()
+	eventually(e.t, "the file watcher runs", func() bool { return strings.Contains(e.log.String(), "file watcher started") })
+	e.untilLevelIs(claudeUsed)
 }
 
 func (e *enforcedGateway) configure(t *testing.T, enforce, agentMode string) {
@@ -70,7 +70,9 @@ func (e *enforcedGateway) configure(t *testing.T, enforce, agentMode string) {
   keys:
     - {name: product, mode: free, guarantee: {claude: {usd-per-day: 40}}}
     - {name: agent, mode: %s}
+    - {name: long, mode: spare}
     - {name: manager, mode: control}
+  agent-limits: {max-hours: 2, extra-usd-per-day: 100}
 observability:
   usage:
     history: {enabled: true, dir: %s}
@@ -107,12 +109,17 @@ func (e *enforcedGateway) untilLevelIs(claudeUsed int64) {
 
 func (e *enforcedGateway) refusal(reason string) ojson.Result {
 	e.t.Helper()
+	return e.refusalOf("agent", reason)
+}
+
+func (e *enforcedGateway) refusalOf(key, reason string) ojson.Result {
+	e.t.Helper()
 	before := e.fake.claudeCalls.Load()
-	status, header, body := e.answer("/v1/messages", "client-agent", claudeCall)
+	status, header, body := e.answer("/v1/messages", "client-"+key, claudeCall)
 	if status != http.StatusTooManyRequests || header.Get("X-Should-Retry") != "false" {
 		e.t.Fatalf("%d %v %s\n%s", status, header, body.Raw, e.status("client-manager").Raw)
 	}
-	for field, want := range map[string]string{"type": rateLimitError, "code": "gateway_key_budget", "key": "agent", "reason": reason} {
+	for field, want := range map[string]string{"type": rateLimitError, "code": "gateway_key_budget", "key": key, "reason": reason} {
 		if got := body.Get("error." + field).String(); got != want {
 			e.t.Errorf("%s: %q, want %q in %s", field, got, want, body.Raw)
 		}
@@ -193,7 +200,7 @@ func (e *enforcedGateway) checkLog() {
 		if strings.Contains(line, upstreamsOwnLineNamesTheLoginFile) {
 			continue
 		}
-		for _, never := range []string{"panic", "made-up-token", "anna@", "client-agent"} {
+		for _, never := range []string{"panic", "DATA RACE", "made-up-token", "anna@", "client-agent", "client-manager", "client-product", "client-long"} {
 			if strings.Contains(line, never) {
 				e.t.Errorf("%q is in the log: %s", never, line)
 			}
