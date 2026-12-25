@@ -198,7 +198,7 @@ func (s *Service) handleAuthUpdates(ctx context.Context, updates []watcher.AuthU
 				continue
 			}
 			if existing, ok := s.coreManager.GetByID(id); ok && existing != nil {
-				if update.Auth != nil && isStaleCoreAuth(existing, update.Auth) {
+				if update.Auth != nil && update.Auth.OlderThan(existing) {
 					log.Debugf("skipping stale auth delete for %s: incoming gen=%d, existing gen=%d", id, update.Auth.Generation, existing.Generation)
 					continue
 				}
@@ -467,7 +467,7 @@ func (s *Service) updateCoreAuthForModelRegistration(ctx context.Context, existi
 	if existing == nil {
 		return nil
 	}
-	if isStaleCoreAuth(existing, auth) {
+	if auth.OlderThan(existing) {
 		log.Debugf("skipping stale auth update for %s: incoming gen=%d, existing gen=%d", auth.ID, auth.Generation, existing.Generation)
 		return existing
 	}
@@ -489,7 +489,7 @@ func (s *Service) updateCoreAuthForModelRegistration(ctx context.Context, existi
 			auth.ModelStates = existing.ModelStates
 		}
 	}
-	updated, errUpdate := s.coreManager.Update(ctx, auth)
+	updated, errUpdate := s.coreManager.UpdateUnlessOlder(ctx, auth)
 	if errUpdate != nil {
 		log.Errorf("failed to update auth %s: %v", auth.ID, errUpdate)
 		current, ok := s.coreManager.GetByID(auth.ID)
@@ -613,24 +613,6 @@ func (s *Service) shouldSkipModelRegistration(authID string, expectedGeneration 
 		return true
 	}
 	return current.Disabled != expectedDisabled
-}
-
-// isStaleCoreAuth reports whether an incoming auth update is older than the current
-// state in coreManager, based on registration epoch and generation.
-func isStaleCoreAuth(existing, incoming *coreauth.Auth) bool {
-	if existing == nil || incoming == nil {
-		return false
-	}
-	// If incoming has an explicit registration epoch that is older than existing, it's stale.
-	if incoming.RegistrationEpoch > 0 && incoming.RegistrationEpoch < existing.RegistrationEpoch {
-		return true
-	}
-	// Versioned snapshots with an older generation must not overwrite a newer persist.
-	// Generation 0 is left unversioned (file-watcher synthesizer snapshots).
-	if incoming.Generation > 0 && incoming.Generation < existing.Generation {
-		return true
-	}
-	return false
 }
 
 func (s *Service) completeModelRegistrationForAuth(ctx context.Context, auth *coreauth.Auth) {
