@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -316,17 +317,29 @@ func TestBrokenPartsServeEveryKeyButSpare(t *testing.T) {
 }
 
 func TestChangesThatPanicServeTheLimitedKeyAndLeaveTheHolds(t *testing.T) {
-	bench := newGateBench(gateKey("prod", "free", "claude", 900.0, 0.0), gateKey("swarm", "limited"), gateKey("visitor", "free"), gateKey("long", "spare"))
-	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench := newGateBench(gateKey("prod", "free", "claude", 110.0, 0.0), gateKey("swarm", "limited"), gateKey("visitor", "free"), gateKey("long", "spare"))
+	bench.read(gateNoon, halfUsed("a", "claude"), halfUsed("b", "claude"))
+	bench.setPot("claude", 0, gateNoon)
+	if _, reason := bench.serves("swarm", "claude", gateNoon); reason != auth.BudgetReasonPace {
+		t.Fatalf("the limited key with an empty pot: %q", reason)
+	}
+	held := bench.withheld("visitor", "claude", gateNoon)
+	if len(held) != 1 {
+		t.Fatalf("held for the first key: %v", held)
+	}
 	bench.controls.panics = true
-	if view, reason := bench.serves("swarm", "claude", gateNoon); reason != "" || len(view.Withheld) > 0 {
+	view, reason := bench.serves("swarm", "claude", gateNoon)
+	if reason != "" || len(view.Withheld) != 1 {
 		t.Errorf("the limited key: %q %v", reason, view.Withheld)
 	}
 	if _, reason := bench.serves("long", "claude", gateNoon); reason != auth.BudgetReasonSpare {
 		t.Errorf("the spare key: %q", reason)
 	}
-	if held := bench.withheld("visitor", "claude", gateNoon); len(held) != 1 {
-		t.Errorf("what is held for the first key isn't any more: %v", held)
+	if after := bench.withheld("visitor", "claude", gateNoon); !reflect.DeepEqual(after, held) {
+		t.Errorf("held for the first key: %v, before %v", after, held)
+	}
+	if !bench.gate.HoldsInForce("claude", gateNoon) {
+		t.Error("the holds aren't in force any more")
 	}
 }
 
@@ -393,5 +406,25 @@ func TestALedgerThatIsReadLateDoesntEmptyThePot(t *testing.T) {
 	bench.gate.Refresh(gateNoon)
 	if usd := bench.gate.Pot("claude", gateNoon).USD; !near2(usd, full-5, 1e-6) {
 		t.Errorf("5 new dollars took the pot from %v to %v", full, usd)
+	}
+}
+
+func TestFreeResetsNobodyCouldReadCountForNothing(t *testing.T) {
+	soon, later := halfUsed("soon", "claude"), halfUsed("later", "claude")
+	later.resets = soon.resets.Add(24 * time.Hour)
+	stands := func(free int, unread bool) (pace float64, held [2]float64) {
+		bench := newGateBench(gateKey("prod", "free", "claude", 30.0, 0.0), gateKey("swarm", "limited"))
+		withResets := later
+		withResets.free, withResets.freeUnread = free, unread
+		bench.read(gateNoon, soon, withResets)
+		return bench.gate.Pot("claude", gateNoon).PaceUSDPerHour, [2]float64{bench.heldOn("soon", gateNoon), bench.heldOn("later", gateNoon)}
+	}
+	nonePace, noneHeld := stands(0, false)
+	unreadPace, unreadHeld := stands(3, true)
+	if unreadPace != nonePace || unreadHeld != noneHeld {
+		t.Errorf("unread resets: pace %v, held %v; without resets: pace %v, held %v", unreadPace, unreadHeld, nonePace, noneHeld)
+	}
+	if pace, held := stands(3, false); pace <= nonePace || held == noneHeld {
+		t.Errorf("known resets change nothing: pace %v, held %v", pace, held)
 	}
 }

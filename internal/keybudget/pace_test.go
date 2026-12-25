@@ -181,9 +181,9 @@ func TestTheEvenPaceEndsAtZeroAtTheReset(t *testing.T) {
 	for name, week := range map[string]struct {
 		logins        []gateLogin
 		prodUSDPerDay float64
-			}{
-		"one login":   {oneLogin, 10},
-		"four logins": {fourLogins, 10},
+	}{
+		"one login":                           {oneLogin, 10},
+		"four logins":                         {fourLogins, 10},
 		"one login, its guarantee unused":     {oneLogin, 0},
 		"four logins, their guarantee unused": {fourLogins, 0},
 	} {

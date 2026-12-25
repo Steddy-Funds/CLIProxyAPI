@@ -241,6 +241,7 @@ type gateLogin struct {
 	used         float64
 	resets       time.Time
 	free         int
+	freeUnread   bool
 	rate         float64
 	fiveUsed     float64
 	fiveResets   time.Time
@@ -252,7 +253,7 @@ func (b *gateBench) read(now time.Time, logins ...gateLogin) {
 	for _, l := range logins {
 		login := LoginLevels{
 			AuthID: l.id, Index: "index-" + l.id, Provider: l.provider, Masked: "m…@example.com", ReadAt: now,
-			Levels: []Level{{Window: Window7d, Used: l.used, ResetsAt: l.resets}}, FreeResets: l.free,
+			Levels: []Level{{Window: Window7d, Used: l.used, ResetsAt: l.resets}}, FreeResets: l.free, FreeResetsKnown: !l.freeUnread,
 		}
 		if !l.fiveResets.IsZero() {
 			login.Levels = append(login.Levels, Level{Window: Window5h, Used: l.fiveUsed, ResetsAt: l.fiveResets})

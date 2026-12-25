@@ -124,7 +124,7 @@ func readLogin(login LoginLevels, rates Rates, now time.Time) loginBook {
 		week:   readWindow(login, Window7d, week, rates, now),
 		short:  readWindow(login, Window5h, 5*time.Hour, rates, now),
 	}
-	if login.FreeUntil.IsZero() || login.FreeUntil.After(now) {
+	if login.FreeResetsKnown && (login.FreeUntil.IsZero() || login.FreeUntil.After(now)) {
 		book.freeResets = max(0, login.FreeResets)
 	}
 	return book

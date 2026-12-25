@@ -115,7 +115,7 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 	parts = parts.OrNone()
 	g := &Gate{
 		enabled: deps.Enabled, ledger: parts.Ledger, rates: parts.Rates, store: parts.Store,
-		controls: parts.Controls, feed: parts.Feed,
+		controls: steadyControls{parts.Controls}, feed: parts.Feed,
 		providers: map[string]*provider{}, overPool: map[string]time.Time{},
 	}
 	if g.enabled == nil {
@@ -128,7 +128,7 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 }
 
 func (g *Gate) SetControls(controls Controls) {
-	g.controls = Neighbours{Controls: controls}.OrNone().Controls
+	g.controls = steadyControls{Neighbours{Controls: controls}.OrNone().Controls}
 }
 
 func (g *Gate) SetConfig(block *config.KeyBudgetsConfig) {

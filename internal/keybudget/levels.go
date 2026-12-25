@@ -19,9 +19,11 @@ type LoginLevels struct {
 	Masked     string
 	ReadAt     time.Time
 	Levels     []Level
-	FreeResets int
-	FreeUntil  time.Time
 	RefilledAt time.Time
+
+	FreeResetsKnown bool
+	FreeResets      int
+	FreeUntil       time.Time
 }
 
 type Deps struct {
