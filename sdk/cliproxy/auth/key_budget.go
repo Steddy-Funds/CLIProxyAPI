@@ -102,13 +102,17 @@ func (v *View) denied(auth *Auth) *BudgetDenied {
 	if v == nil || auth == nil {
 		return nil
 	}
-	if denied := v.Withheld[auth.ID]; denied != nil {
+	if len(v.RefusedProviders) == 0 {
+		return v.Withheld[auth.ID]
+	}
+	return v.deniedOn(auth.ID, canonicalSchedulingProvider(executorKeyFromAuth(auth)))
+}
+
+func (v *View) deniedOn(loginID, provider string) *BudgetDenied {
+	if denied := v.Withheld[loginID]; denied != nil {
 		return denied
 	}
-	if len(v.RefusedProviders) == 0 {
-		return nil
-	}
-	return v.RefusedProviders[canonicalSchedulingProvider(executorKeyFromAuth(auth))]
+	return v.RefusedProviders[provider]
 }
 
 const (
@@ -234,6 +238,9 @@ func (m *Manager) admitToBudget(ctx context.Context, providers []string) (contex
 	if denied != nil {
 		return ctx, View{}, denied
 	}
+	if turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn); ok {
+		turn.reserve(view)
+	}
 	return context.WithValue(ctx, budgetViewContextKey{}, &view), view, nil
 }
 
@@ -253,7 +260,7 @@ func (r *budgetRequest) admitOnce(budget KeyBudget, key string, providers []stri
 func askKeyBudget(budget KeyBudget, key string, providers []string) (view View, denied *BudgetDenied) {
 	defer func() {
 		if panicked := recover(); panicked != nil {
-			log.WithField("panic", panicked).Error("key budgets: admission failed, so the request is served")
+			log.WithField("panic", fmt.Sprintf("%T", panicked)).Error("key budgets: admission failed, so the request is served")
 			view, denied = View{}, nil
 		}
 	}()
@@ -282,6 +289,12 @@ func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string
 	if err != nil {
 		return nil, nil, err
 	}
+	heldUntilTheRequestEnds := false
+	defer func() {
+		if !heldUntilTheRequestEnds {
+			view.End()
+		}
+	}()
 	auth, executor, err := m.pickNextLegacy(ctx, provider, model, opts, tried)
 	if err != nil {
 		err = m.budgetDenialOr(ctx, err, []string{provider}, model, opts)
@@ -289,10 +302,9 @@ func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string
 		view.finish(err)
 		return nil, nil, err
 	}
-	if ctx == nil || ctx.Done() == nil {
-		view.End()
-	} else {
+	if ctx != nil && ctx.Done() != nil {
 		context.AfterFunc(ctx, view.End)
+		heldUntilTheRequestEnds = true
 	}
 	return auth, executor, nil
 }
@@ -356,4 +368,19 @@ func (m *Manager) denialOfEveryLogin(ctx context.Context, providers []string, mo
 func canReplayClaudeThread(opts cliproxyexecutor.Options) bool {
 	return opts.SourceFormat == translator.FormatClaude &&
 		ojson.GetBytesNoCopy(opts.OriginalRequest, "thread.previous_message_id").String() != ""
+}
+
+func (m *Manager) LoginEnabled(id string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return !isAuthDisabled(m.auths[id])
+}
+
+func (m *Manager) LoginProvider(id string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if login := m.auths[id]; login != nil {
+		return login.Provider
+	}
+	return ""
 }

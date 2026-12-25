@@ -190,7 +190,7 @@ func (g *Gate) Run(ctx context.Context) {
 func (g *Gate) Refresh(now time.Time) {
 	defer func() {
 		if err := recover(); err != nil {
-			log.WithField("panic", err).Error("key budgets: refresh failed")
+			log.WithField("panic", panicWithoutItsValue(err)).Error("key budgets: refresh failed")
 		}
 	}()
 	g.mu.Lock()
@@ -328,7 +328,7 @@ func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.V
 
 	defer func() {
 		if err := recover(); err != nil {
-			log.WithField("panic", err).Error("key budgets: admission failed")
+			log.WithField("panic", panicWithoutItsValue(err)).Error("key budgets: admission failed")
 			view, denied = auth.View{}, nil
 			if who.mode == config.KeyBudgetModeSpare {
 				denied = refusalOf(who, names[0], auth.BudgetReasonSpare, now.Add(time.Hour), now)
@@ -533,7 +533,7 @@ func (g *Gate) Enforcing(name string, now time.Time) bool {
 func (g *Gate) bookSays(name string, now time.Time, says func(*book) bool) (yes bool) {
 	defer func() {
 		if err := recover(); err != nil {
-			log.WithField("panic", err).Error("key budgets: the provider's book can't be read")
+			log.WithField("panic", panicWithoutItsValue(err)).Error("key budgets: the provider's book can't be read")
 			yes = false
 		}
 	}()
@@ -571,7 +571,7 @@ func (p *provider) state(b *book, now time.Time) PotState {
 func (g *Gate) report(who standing, names []string, err error, now time.Time) {
 	defer func() {
 		if panicked := recover(); panicked != nil {
-			log.WithField("panic", panicked).Error("key budgets: report failed")
+			log.WithField("panic", panicWithoutItsValue(panicked)).Error("key budgets: report failed")
 		}
 	}()
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

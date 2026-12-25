@@ -711,6 +711,28 @@ func TestABudgetThatAllowsEverythingChangesNoPick(t *testing.T) {
 	}
 }
 
+type selectorThatPanics struct{ *FillFirstSelector }
+
+func (selectorThatPanics) Pick(context.Context, string, string, cliproxyexecutor.Options, []*Auth) (*Auth, error) {
+	panic("the selector broke")
+}
+
+func TestASelectionThatPanicsKeepsNoReservation(t *testing.T) {
+	r, budget := newBudgetTest(t)
+	r.manager.SetSelector(selectorThatPanics{&FillFirstSelector{}})
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("nothing panicked, so this proves nothing")
+			}
+		}()
+		_, _ = r.manager.SelectAuth(context.Background(), "claude", budgetModel, cliproxyexecutor.Options{})
+	}()
+	if admitted, ended := budget.admitted.Load(), budget.ended.Load(); admitted != 1 || ended != 1 {
+		t.Errorf("%d reservations, %d ended", admitted, ended)
+	}
+}
+
 func TestABudgetThatPanicsServes(t *testing.T) {
 	for _, path := range budgetPaths() {
 		t.Run(path.name, func(t *testing.T) {

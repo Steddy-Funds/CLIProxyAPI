@@ -7,7 +7,6 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -22,16 +21,8 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 		return nil
 	}
 	deps := keybudget.Deps{
-		Enabled: func(authID string) bool {
-			login, ok := s.coreManager.GetByID(authID)
-			return ok && !login.Disabled && login.Status != coreauth.StatusDisabled
-		},
-		ProviderOf: func(authID string) string {
-			if login, ok := s.coreManager.GetByID(authID); ok {
-				return login.Provider
-			}
-			return ""
-		},
+		Enabled:    s.coreManager.LoginEnabled,
+		ProviderOf: s.coreManager.LoginProvider,
 	}
 	budgets := keybudget.New(deps)
 	s.keyBudgetGate = keybudget.NewGate(nil, deps, budgets.Neighbours())

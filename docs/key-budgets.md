@@ -129,6 +129,10 @@ more), `x-should-retry: false` and, in `error`:
 which Codex shows as a used-up limit. A responses websocket gets it as an error frame, never
 on the upgrade.
 
+With `codex.response-steering`, every turn on an open connection is asked for, too. When only
+that connection's login is held, the connection closes, and the client's next one gets
+another login.
+
 When every login is used up, a key inside its guarantee gets the provider's own error.
 
 ## The endpoint

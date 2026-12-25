@@ -202,6 +202,7 @@ type gateBench struct {
 
 	mu       sync.Mutex
 	disabled map[string]bool
+	brokenBy any
 	gate     *Gate
 }
 
@@ -223,6 +224,9 @@ func (b *gateBench) restart() *gateBench {
 	enabled := func(authID string) bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		if b.brokenBy != nil {
+			panic(b.brokenBy)
+		}
 		return !b.disabled[authID]
 	}
 	b.gate = NewGate(&b.block, Deps{Enabled: enabled}, Neighbours{Ledger: b.ledger, Rates: b.rates, Store: b.store, Feed: b.feed})

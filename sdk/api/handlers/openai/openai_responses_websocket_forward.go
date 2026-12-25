@@ -30,6 +30,7 @@ type responsesWebsocketForwardOptions struct {
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
 	suppressError            func(*interfaces.ErrorMessage) bool
 	onDownstreamCommit       func()
+	onTurnEnd                func()
 	localInterrupt           *responsesLocalInterrupt
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
@@ -391,6 +392,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					} else {
 						turnEnded = true
 					}
+				}
+				if turnEnded && opts.onTurnEnd != nil {
+					opts.onTurnEnd()
 				}
 				markAPIResponseTimestamp(c)
 				if payloadErrMsg != nil {

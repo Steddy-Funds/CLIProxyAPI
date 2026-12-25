@@ -275,6 +275,13 @@ func TestALoginsEmailNeverLeavesTheGate(t *testing.T) {
 	bench.gate.Refresh(gateNoon)
 	bench.rates.panics = false
 	bench.gate.Refresh(gateNoon)
+	bench.brokenBy = errors.New("no login " + email)
+	bench.gate.Refresh(gateNoon)
+	bench.gate.HoldsInForce("claude", gateNoon)
+	if _, reason := bench.serves("me", "claude", gateNoon); reason != "" {
+		t.Errorf("a panic refuses: %q", reason)
+	}
+	bench.brokenBy = nil
 	bench.gate.SaveBeforeShutdown(gateNoon)
 	status := Status{Keys: []KeyStatus{{Key: "me"}, {Key: "swarm"}}, Providers: []ProviderStatus{{Provider: "claude", Logins: []LoginStatus{{Index: "7", Login: "s…@example.com"}}}}}
 	bench.gate.Describe(&status, gateNoon)
@@ -442,6 +449,30 @@ func TestARestartKeepsThePotAndTheRefusals(t *testing.T) {
 	bench.gate.Describe(&status, gateNoon)
 	if status.Keys[0].Refused.Pace != 1 {
 		t.Errorf("refused: %+v", status.Keys[0].Refused)
+	}
+}
+
+func TestCallsThatCostNothingDontCloseThePot(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	const calls = 16
+	bench.setPot("claude", calls*unknownCallUSD, gateNoon)
+	views := make([]auth.View, calls)
+	for i := range views {
+		var reason string
+		if views[i], reason = bench.serves("swarm", "claude", gateNoon); reason != "" {
+			t.Fatalf("call %d: %q", i+1, reason)
+		}
+	}
+	if _, reason := bench.serves("swarm", "claude", gateNoon); reason != auth.BudgetReasonPace {
+		t.Errorf("a call the pot has no room for: %q", reason)
+	}
+	bench.gate.Refresh(gateNoon)
+	for _, view := range views {
+		view.End()
+	}
+	if _, reason := bench.serves("swarm", "claude", gateNoon); reason != "" {
+		t.Errorf("the pot is as full as before, and a call is refused: %q", reason)
 	}
 }
 

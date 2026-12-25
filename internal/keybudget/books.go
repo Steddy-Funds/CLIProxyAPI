@@ -84,7 +84,7 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 		return &book{at: now, version: version}
 	}
 	if loadNow {
-		g.loadPot(name, p, now)
+		g.loadPot(policy, name, p, now)
 	}
 
 	g.mu.Lock()
@@ -131,11 +131,14 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	return b
 }
 
-func (g *Gate) loadPot(name string, p *provider, now time.Time) {
+func (g *Gate) loadPot(policy *policy, name string, p *provider, now time.Time) {
 	var saved savedPot
 	found, err := g.store.Load(potKey(name), &saved)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.policy != policy {
+		return
+	}
 	if err != nil && p.loadAt.IsZero() {
 		log.WithError(err).Warn("key budgets: the pot can't be read, so it starts full")
 	}
@@ -286,7 +289,7 @@ func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next,
 		p.pot.Base = next
 	}
 	p.pot.Seen = seen
-	p.pot.settle(p.left(), b.pace, now)
+	p.pot.settle(b.pace, now)
 }
 
 func (p *provider) toSave(now time.Time) (savedPot, bool) {

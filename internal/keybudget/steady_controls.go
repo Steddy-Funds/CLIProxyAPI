@@ -11,7 +11,7 @@ type steadyControls struct{ asked Controls }
 func answerOr[T any](whenItPanics T, ask func() T) (answer T) {
 	defer func() {
 		if panicked := recover(); panicked != nil {
-			log.WithField("panic", panicked).Error("key budgets: the changes can't be read, so the config file's modes count")
+			log.WithField("panic", panicWithoutItsValue(panicked)).Error("key budgets: the changes can't be read, so the config file's modes count")
 			answer = whenItPanics
 		}
 	}()
