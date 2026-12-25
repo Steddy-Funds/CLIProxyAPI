@@ -17,6 +17,9 @@ func TestMissingNeighboursAreTheOpenSide(t *testing.T) {
 	if n.Pots.Pot("claude", now).Known || n.Ledger.Sum(Filter{}, now).Calls != 0 || n.Rates.Check("claude").Ready {
 		t.Error("a missing part knows something")
 	}
+	if _, _, ahead := n.Rates.ChangeAhead("claude", now); ahead {
+		t.Error("missing rates announce a change")
+	}
 	if n.Store.SaveNow(context.Background(), "seq", 1, 0) == nil {
 		t.Error("a missing store says the value is on disk")
 	}
