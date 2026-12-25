@@ -145,7 +145,7 @@ func TestARouteGoesOnFromLoginsTheGatewayGaveUpOn(t *testing.T) {
 		"one on hold and one that serves": {budgetModel, func(r *modelRouteTest) {
 			r.switchedOff("one", "claude", onHold)
 			r.loginAs("two", "claude", nil)
-		}, nil},
+		}, []string{"claude"}},
 		"one off and one that doesn't have the model": {"claude-opus-5", func(r *modelRouteTest) {
 			r.switchedOff("one", "claude", nil)
 			r.loginAs("two", "claude", nil)
