@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -341,24 +342,28 @@ func (c *ChildKeys) load(ctx context.Context, now time.Time) error {
 }
 
 func storedChildIDs(ctx context.Context, client kvstore.KVClient) (ids []string, err error) {
-	encoded, found, err := client.KVGet(ctx, storePrefix+childIndexKey)
-	if err != nil || !found {
-		return nil, err
-	}
-	if err = decodeValue(encoded, &ids); err != nil {
+	_, err = readChildValue(ctx, client, childIndexKey, &ids)
+	if errors.Is(err, errUnreadableValue) {
 		log.Warnf("key budgets: the list of child keys can't be read, so it starts again: %v", err)
 		return nil, nil
 	}
-	return ids, nil
+	return ids, err
+}
+
+func readChildValue(ctx context.Context, client kvstore.KVClient, key string, into any) (found bool, err error) {
+	encoded, found, err := client.KVGet(ctx, storePrefix+key)
+	if errors.Is(err, kvstore.ErrCorruptedEntry) {
+		return false, fmt.Errorf("%w: %w", errUnreadableValue, err)
+	}
+	if err != nil || !found {
+		return false, err
+	}
+	return true, decodeValue(encoded, into)
 }
 
 func readChild(ctx context.Context, client kvstore.KVClient, id string) (*childRecord, error) {
-	encoded, found, err := client.KVGet(ctx, storePrefix+childStoreKey(id))
-	if err != nil || !found {
-		return nil, err
-	}
 	var stored storedChild
-	if err = decodeValue(encoded, &stored); err != nil {
+	if found, err := readChildValue(ctx, client, childStoreKey(id), &stored); err != nil || !found {
 		return nil, err
 	}
 	hash, ok := ParseKeySHA256(stored.KeySHA256)
@@ -454,6 +459,13 @@ func setChildValue(ctx context.Context, client kvstore.KVClient, key string, val
 	encoded, err := encodeValue(value)
 	if err != nil {
 		return err
+	}
+	err = setValue(ctx, client, key, encoded, ttl)
+	if !errors.Is(err, kvstore.ErrCorruptedEntry) {
+		return err
+	}
+	if _, err = client.KVDel(ctx, storePrefix+key); err != nil {
+		return fmt.Errorf("replace %s: %w", key, err)
 	}
 	return setValue(ctx, client, key, encoded, ttl)
 }

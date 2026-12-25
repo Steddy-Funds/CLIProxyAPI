@@ -18,6 +18,7 @@ import (
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"go.etcd.io/bbolt"
 )
 
 func madeUpChildKey(digit string) string { return ChildKeyPrefix + strings.Repeat(digit, 32) }
@@ -388,6 +389,61 @@ func TestWithoutTheNamesAChildIsNeitherKnownNorUnknown(t *testing.T) {
 	b.boot()
 	if _, refused := b.ask(madeUpChildKey("1")); refused.HTTPStatusCode() != http.StatusServiceUnavailable || refusalCode(refused) != "" {
 		t.Errorf("%v", refused)
+	}
+}
+
+func (b *childBench) damage(key string, raw []byte) {
+	b.t.Helper()
+	store := b.client.KVClient.(*kvstore.BoltStore)
+	path := store.Path()
+	if err := store.Close(); err != nil {
+		b.t.Fatal(err)
+	}
+	file, err := bbolt.Open(path, 0o600, nil)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	if err = errors.Join(file.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket([]byte("cpa_kv")).Put([]byte(storePrefix+key), raw)
+	}), file.Close()); err != nil {
+		b.t.Fatal(err)
+	}
+	reopened, err := kvstore.OpenBoltStore(path, kvstore.WithSyncMode("never"), kvstore.WithNowFunc(func() time.Time { return testNow }))
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.t.Cleanup(func() { _ = reopened.Close() })
+	b.client = &flakyClient{KVClient: reopened}
+}
+
+func TestAnEntryTheStoreItselfCantReadCostsOnlyThatChild(t *testing.T) {
+	for name, raw := range map[string][]byte{"cut short": {1}, "of another version": []byte("\x09\x00\x00\x00\x00\x00\x00\x00\x00{}")} {
+		t.Run(name, func(t *testing.T) {
+			b := newChildBench(t)
+			b.mustPut("a", "1", nil)
+			b.mustPut("b", "2", nil)
+			b.used("b", 1_000_000)
+			before := b.mustPut("b", "2", nil).UsedUSD
+			b.Shutdown(context.Background())
+			b.damage(childStoreKey("a"), raw)
+			b.boot()
+			if ids, answer := b.list(""); !slices.Equal(ids, []string{"b"}) || before == 0 || answer.Keys[0].UsedUSD != before {
+				t.Errorf("%v, %+v, want %v used", ids, answer, before)
+			}
+			b.mustPut("a", "1", nil)
+			b.boot()
+			if ids, _ := b.list(""); !slices.Equal(ids, []string{"a", "b"}) {
+				t.Errorf("after a new PUT: %v", ids)
+			}
+			b.Shutdown(context.Background())
+			b.damage(childIndexKey, raw)
+			b.boot()
+			b.mustPut("a", "1", nil)
+			b.boot()
+			if ids, _ := b.list(""); !slices.Equal(ids, []string{"a"}) {
+				t.Errorf("after a damaged list and a new PUT: %v", ids)
+			}
+		})
 	}
 }
 
