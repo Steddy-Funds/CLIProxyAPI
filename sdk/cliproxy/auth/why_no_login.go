@@ -1,0 +1,145 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+type NoLogin struct {
+	err        error
+	usedUp     bool
+	providers  []string
+	opens, now time.Time
+}
+
+func (e *NoLogin) Error() string {
+	const code = "auth_unavailable: "
+	text := strings.TrimPrefix(e.err.Error(), code)
+	if !e.usedUp {
+		return fmt.Sprintf("%sGateway: every %s login needs a new sign-in: %s", code, providerNames(e.providers), text)
+	}
+	return fmt.Sprintf("%sGateway: every %s login has used up its limit: %s. Opens %s. (reset after %s)",
+		code, providerNames(e.providers), text, e.opens.UTC().Format("2006-01-02 15:04Z"), e.opens.Sub(e.now).Round(time.Second))
+}
+
+func (e *NoLogin) Unwrap() error { return e.err }
+
+func (e *NoLogin) WithAuthError(enriched *Error) error {
+	explained := *e
+	cause := errors.Unwrap(e.err)
+	if carrier, ok := errors.AsType[interface {
+		error
+		WithAuthError(*Error) error
+	}](e.err); ok {
+		explained.err = carrier.WithAuthError(enriched)
+	} else if IsTerminalAuthError(e.err) {
+		explained.err = NewTerminalAuthError(enriched, cause)
+	} else {
+		explained.err = WithCause(enriched, cause)
+	}
+	return &explained
+}
+
+type whyBlocked int
+
+const (
+	notNamed whyBlocked = iota
+	limitUsedUp
+	signInRefused
+)
+
+func whyLoginIsBlocked(ctx context.Context, auth *Auth, model string, now time.Time, opts cliproxyexecutor.Options) (whyBlocked, time.Time) {
+	if auth.AuthKind() == AuthKindAPIKey || !isLoginProvider(canonicalSchedulingProvider(auth.Provider)) {
+		return notNamed, time.Time{}
+	}
+	if hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn && !auth.HasValidAccessToken(now) {
+		return signInRefused, time.Time{}
+	}
+	const evenWithAnExpiredToken = true
+	_, reason, opens := isAuthBlockedForModelWithOptions(ctx, auth, model, now, evenWithAnExpiredToken, opts.Headers)
+	if reason == blockReasonCooldown && opens.After(now) && providerSaysUsedUp(auth, model, now) {
+		return limitUsedUp, opens
+	}
+	return notNamed, time.Time{}
+}
+
+func providerSaysUsedUp(auth *Auth, model string, now time.Time) bool {
+	if !isQuotaCooldownBlock(auth, model, now) {
+		return false
+	}
+	if rejected, _ := claudeUnifiedCooldownForAuth(auth, model, now); rejected {
+		return true
+	}
+	lastError := auth.LastError
+	if state := existingModelState(auth, model); state != nil && state.LastError != nil {
+		lastError = state.LastError
+	}
+	return lastError != nil && errorBodyHasPositiveQuotaClassification(lastError)
+}
+
+func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	unavailable, ok := errors.AsType[*Error](err)
+	if !ok || unavailable.Code != "auth_unavailable" || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+		return err
+	}
+	now := time.Now()
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility.budget = nil
+	pinnedID := pinnedAuthIDFromMetadata(opts.Metadata)
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	models := registry.GetGlobalRegistry()
+
+	var usedUp, refused []string
+	var opens time.Time
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, step := range steps {
+		for _, auth := range m.auths {
+			if isAuthDisabled(auth) || canonicalSchedulingProvider(executorKeyFromAuth(auth)) != step.provider ||
+				(pinnedID != "" && auth.ID != pinnedID) || (excludeZeroWeight && authWeight(auth) <= 0) ||
+				!eligibility.allows(auth, step.model) || !m.authSupportsRouteModel(models, auth, step.model) {
+				continue
+			}
+			why, at := whyLoginIsBlocked(ctx, auth, m.selectionModelForAuth(auth, step.model), now, opts)
+			switch why {
+			case limitUsedUp:
+				usedUp = append(usedUp, step.provider)
+				opens = earlierOf(opens, at)
+			case signInRefused:
+				refused = append(refused, step.provider)
+			default:
+				return err
+			}
+		}
+	}
+	switch {
+	case len(usedUp) > 0:
+		return &NoLogin{err: err, usedUp: true, providers: usedUp, opens: opens, now: now}
+	case len(refused) > 0:
+		return &NoLogin{err: err, providers: refused}
+	}
+	return err
+}
+
+func stepsOf(providers []string, model string) (steps []modelRouteStep) {
+	for _, provider := range providers {
+		if step := (modelRouteStep{model, canonicalSchedulingProvider(provider)}); !slices.Contains(steps, step) {
+			steps = append(steps, step)
+		}
+	}
+	return steps
+}
+
+func earlierOf(a, b time.Time) time.Time {
+	if a.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
+}

@@ -32,18 +32,20 @@ type fakeProviders struct {
 	claudeCalls           atomic.Int64
 	noFreeReset           atomic.Bool
 	codexTellsZeroResets  atomic.Bool
+	claudeSays, codexSays atomic.Int32
+	opensAt               time.Time
 }
 
 func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
 	t.Helper()
-	fake := &fakeProviders{certFile: filepath.Join(t.TempDir(), "fake-providers.pem")}
+	fake := &fakeProviders{certFile: filepath.Join(t.TempDir(), "fake-providers.pem"), opensAt: time.Now().Add(5 * 24 * time.Hour).Truncate(time.Second)}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		DNSNames: []string{"api.anthropic.com", "chatgpt.com"}, IsCA: true, BasicConstraintsValid: true,
+		DNSNames: []string{"api.anthropic.com", "platform.claude.com", "chatgpt.com", "auth.openai.com"}, IsCA: true, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -93,6 +95,19 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	inFiveDays := time.Now().Add(5 * 24 * time.Hour)
 	switch r.URL.Path {
+	case "/v1/messages":
+		if f.refuses(w, f.claudeSays.Load(), true) {
+			return
+		}
+	case "/backend-api/codex/responses", "/backend-api/codex/responses/compact":
+		if f.refuses(w, f.codexSays.Load(), false) {
+			return
+		}
+	}
+	switch r.URL.Path {
+	case "/v1/oauth/token", "/oauth/token":
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}`)
 	case "/api/oauth/usage":
 		f.usageReads.Add(1)
 		freeResets := 1
@@ -115,12 +130,48 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const (
+	aLoginServes = iota
+	aLoginIsUsedUp
+	aLoginIsSignedOut
+	aLoginFails
+)
+
+func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) bool {
+	switch says {
+	case aLoginIsUsedUp:
+		f.sayTheLimitIsUsedUp(w, claude)
+	case aLoginIsSignedOut:
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"Invalid authentication credentials"}}`)
+	case aLoginFails:
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"Internal server error"}}`)
+	}
+	return says != aLoginServes
+}
+
+func (f *fakeProviders) sayTheLimitIsUsedUp(w http.ResponseWriter, claude bool) {
+	seconds := int(time.Until(f.opensAt).Seconds())
+	if !claude {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprintf(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"pro","resets_at":%d,"resets_in_seconds":%d}}`, f.opensAt.Unix(), seconds)
+		return
+	}
+	for name, value := range map[string]string{"status": "rejected", "reset": fmt.Sprint(f.opensAt.Unix()), "representative-claim": "seven_day", "7d-status": "rejected", "7d-reset": fmt.Sprint(f.opensAt.Unix()), "7d-utilization": "1.0"} {
+		w.Header().Set("Anthropic-Ratelimit-Unified-"+name, value)
+	}
+	w.Header().Set("Retry-After", fmt.Sprint(seconds))
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}`)
+}
+
 func (f gatewayFiles) addLogin(t *testing.T, provider, email, proxyURL string, disabled bool) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(f.dir, "auths"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	content := fmt.Sprintf(`{"type":%q,"email":%q,"access_token":"made-up-token","expired":%q,"proxy_url":%q,"priority":9,"disabled":%t}`,
+	content := fmt.Sprintf(`{"type":%q,"email":%q,"access_token":"made-up-token","refresh_token":"made-up-refresh-token","expired":%q,"proxy_url":%q,"priority":9,"disabled":%t}`,
 		provider, email, time.Now().Add(240*time.Hour).Format(time.RFC3339), proxyURL, disabled)
 	if err := os.WriteFile(filepath.Join(f.dir, "auths", provider+"-"+email+".json"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
