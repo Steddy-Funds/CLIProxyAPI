@@ -259,3 +259,37 @@ func TestNoChangeSharesAnEventIDWithAnEnd(t *testing.T) {
 		t.Errorf("both are %s", made.ID)
 	}
 }
+
+func TestAnEndDuringTheSaveOfAnotherChangeWaitsForItsOwn(t *testing.T) {
+	b := newBench(t)
+	b.must(limitsOff(720), noon)
+	b.store.beforeSave = func(string) {
+		b.store.beforeSave = nil
+		b.c.Overspent("swarm", "claude", 300, noon)
+	}
+	b.must(mode("long", "off", 60), noon)
+	if told := b.events.reasons(EventChangeEnded); len(told) != 0 {
+		t.Errorf("told %v, and the disk doesn't hold it", told)
+	}
+	b.c.Tick(noon)
+	b.c.Tick(noon)
+	if told := b.events.reasons(EventChangeEnded); len(told) != 1 {
+		t.Errorf("told %v, not once", told)
+	}
+}
+
+func TestAClosingThatCantBeSavedStillEndsTheSpell(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	b.store.failSave = errors.New("disk full")
+	b.fill(keep, noon.Add(time.Minute))
+	b.store.failSave = nil
+	b.fill(open-1, noon.Add(2*time.Minute))
+	later := noon.Add(3 * time.Minute)
+	if b.c.Spare("claude", later) {
+		t.Error("open again below three hours")
+	}
+	if status := b.status(later); status.LastClosedAt == nil || !status.LastClosedAt.Equal(noon.Add(time.Minute)) {
+		t.Errorf("status: %+v", status)
+	}
+}
