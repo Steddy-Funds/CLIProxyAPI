@@ -8,13 +8,13 @@ import (
 
 type heldTurns struct {
 	*steeredGateway
-	child  *turnCap
-	refuse func(bool)
+	child    *turnCap
+	refusals map[string]func(refused bool)
 }
 
 func forAKeyWithAndWithoutAChild(t *testing.T, steering bool, logins []string, test func(*testing.T, heldTurns)) {
 	t.Helper()
-	refusedByTheBudget := func(g *steeredGateway) func(bool) {
+	byItsBudget := func(g *steeredGateway) func(bool) {
 		return func(refused bool) {
 			if refused {
 				g.budget.withhold(logins...)
@@ -25,16 +25,12 @@ func forAKeyWithAndWithoutAChild(t *testing.T, steering bool, logins []string, t
 	}
 	t.Run("a key without a child", func(t *testing.T) {
 		g := steeredGatewayOf(t, func(h *OpenAIResponsesAPIHandler) { h.Cfg.CodexResponseSteering = steering }, logins...)
-		test(t, heldTurns{g, nil, refusedByTheBudget(g)})
+		test(t, heldTurns{g, nil, map[string]func(bool){"its budget": byItsBudget(g)}})
 	})
-	t.Run("a child, refused by its cap", func(t *testing.T) {
-		child := &turnCap{}
-		test(t, heldTurns{gatewayOfAChild(t, steering, child, &childAccess{}, logins...), child, child.setSpent})
-	})
-	t.Run("a child, refused by its parent's budget", func(t *testing.T) {
+	t.Run("a child", func(t *testing.T) {
 		child := &turnCap{}
 		g := gatewayOfAChild(t, steering, child, &childAccess{}, logins...)
-		test(t, heldTurns{g, child, refusedByTheBudget(g)})
+		test(t, heldTurns{g, child, map[string]func(bool){"its cap": child.setSpent, "its parent's budget": byItsBudget(g)}})
 	})
 }
 
@@ -72,11 +68,13 @@ func TestWhatAClientSendsDuringATurnNeverEndsThatTurn(t *testing.T) {
 		g.send(conn, "main")
 		g.wantNext(conn, "response.created")
 
-		g.refuse(true)
-		g.send(conn, "main")
-		g.wantNext(conn, "error")
-		g.want(t, "after a refused turn", 1)
-		g.refuse(false)
+		for by, refuse := range g.refusals {
+			refuse(true)
+			g.send(conn, "main")
+			g.wantNext(conn, "error")
+			g.want(t, "after a turn refused by "+by, 1)
+			refuse(false)
+		}
 		for _, wrong := range []string{"no JSON", `{"type":"made.up"}`} {
 			g.sendRaw(conn, wrong)
 			g.wantNext(conn, "error")
@@ -123,7 +121,7 @@ func TestASteerIsUnderWayUntilTheResponseItLeadsToEnds(t *testing.T) {
 
 func TestASteerThatFailsIsNoLongerUnderWay(t *testing.T) {
 	forAKeyWithAndWithoutAChild(t, true, []string{"steered-fails"}, func(t *testing.T, g heldTurns) {
-		g.steeredGateway.refuse = map[int]string{2: `{"type":"response.steer.failed","steer":{"id":"s1","previous_response_id":"r1","input":[]},"error":{"code":"response_not_found","message":"made up"}}`}
+		g.refuse = map[int]string{2: `{"type":"response.steer.failed","steer":{"id":"s1","previous_response_id":"r1","input":[]},"error":{"code":"response_not_found","message":"made up"}}`}
 		conn := g.connect()
 		g.send(conn, "main")
 		g.wantNext(conn, "response.created")
@@ -138,10 +136,14 @@ func TestASteerThatFailsIsNoLongerUnderWay(t *testing.T) {
 
 func TestATurnTheProviderRefusesIsNoLongerUnderWay(t *testing.T) {
 	forAKeyWithAndWithoutAChild(t, true, []string{"steered-refused"}, func(t *testing.T, g heldTurns) {
-		g.steeredGateway.refuse = map[int]string{2: `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"made up"}}`}
+		g.refuse = map[int]string{2: `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"made up"}}`}
 		conn := g.connect()
-		g.wantTurn(conn, "main")
 		g.send(conn, "main")
+		g.wantNext(conn, "response.created")
+		g.send(conn, "main")
+		g.waitFor(t, "a turn sent early", 2)
+		g.finish <- struct{}{}
+		g.wantNext(conn, "response.completed")
 		g.wantNext(conn, "error")
 		g.want(t, "after the provider refused it", 0)
 		g.wantTurn(conn, "main")
@@ -152,7 +154,7 @@ func TestATurnThatMovesToAnotherLoginIsStillUnderWay(t *testing.T) {
 	forAKeyWithAndWithoutAChild(t, false, []string{"moves-a", "moves-b"}, func(t *testing.T, g heldTurns) {
 		conn := g.connect()
 		g.wantTurn(conn, "main")
-		g.steeredGateway.refuse = map[int]string{2: `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"made up","resets_in_seconds":600}}`}
+		g.refuse = map[int]string{2: `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"made up","resets_in_seconds":600}}`}
 		g.send(conn, "main")
 		g.wantNext(conn, "response.created")
 		g.want(t, "on the other login", 1)
@@ -162,6 +164,23 @@ func TestATurnThatMovesToAnotherLoginIsStillUnderWay(t *testing.T) {
 		g.finish <- struct{}{}
 		g.wantNext(conn, "response.completed")
 		g.want(t, "after it", 0)
+	})
+}
+
+func TestAFirstTurnThatMovesToAnotherLoginIsUnderWayOnce(t *testing.T) {
+	forAKeyWithAndWithoutAChild(t, true, []string{"first-moves-a", "first-moves-b"}, func(t *testing.T, g heldTurns) {
+		g.refuse = map[int]string{1: `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"made up","resets_in_seconds":600}}`}
+		conn := g.connect()
+		g.send(conn, "main")
+		g.wantNext(conn, "response.created")
+		g.want(t, "on the other login", 1)
+		if sent := strings.Fields(g.sentWith()); len(sent) != 2 || sent[1] == sent[0] {
+			t.Errorf("turns sent upstream: %v", sent)
+		}
+		g.finish <- struct{}{}
+		g.wantNext(conn, "response.completed")
+		g.want(t, "after it", 0)
+		g.wantTurn(conn, "main")
 	})
 }
 

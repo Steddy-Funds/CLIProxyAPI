@@ -71,11 +71,11 @@ func (t *admittedTurn) end() {
 func (t *connectionTurns) admitted(turn *admittedTurn) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.latest = turn
 	if t.closed {
 		turn.end()
 		return
 	}
+	t.latest = turn
 	t.sent()
 	t.notSent = turn
 }
@@ -174,9 +174,15 @@ func (t *connectionTurns) endedOnTheWayToTheClient() {
 	}
 }
 
-func (t *connectionTurns) reservationOfTheLatest() View {
+func (t *connectionTurns) reservationOfTheTurnThatFails() View {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	switch {
+	case t.toldByTheExecutor && len(t.running) > 0:
+		return t.running[len(t.running)-1].reserved()
+	case t.toldByTheExecutor && len(t.waiting) > 0:
+		return t.waiting[0].reserved()
+	}
 	return t.latest.reserved()
 }
 

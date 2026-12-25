@@ -2,11 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestEachTurnOfAConnectionEndsItsOwnCallAndReservation(t *testing.T) {
@@ -130,5 +134,81 @@ func TestAConnectionWithoutAChildRunsItsResponsesOnItsOwnContext(t *testing.T) {
 	turns.Sent()
 	if turn := turns.Started(t.Context()); turn != t.Context() {
 		t.Error("the response of a key without a child doesn't run on the connection's context")
+	}
+}
+
+type budgetThatRefusesOne struct {
+	listeningBudget
+	refused, login string
+}
+
+func (b *budgetThatRefusesOne) Admit(key, model string, providers []string, now time.Time) (View, *BudgetDenied) {
+	view, _ := b.listeningBudget.Admit(key, model, providers, now)
+	if key == b.refused {
+		view.Withheld = map[string]*BudgetDenied{b.login: {Key: key, Provider: "codex", Reason: BudgetReasonHold, RetryAt: now.Add(time.Hour)}}
+	}
+	return view, nil
+}
+
+func TestATurnWithoutAReservationNeverTakesOverTheFailureReport(t *testing.T) {
+	const model = "gpt-stream-refused"
+	for name, state := range map[string]struct {
+		nextTurnBy  string
+		loginIsGone bool
+	}{
+		"a refused turn":                {nextTurnBy: "second"},
+		"a turn once the login is gone": {nextTurnBy: "third", loginIsGone: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			login := strings.ReplaceAll(t.Name(), "/", "-")
+			test, budget := newModelRouteTest(t, "a-model-nobody-asks-for", "another-model-nobody-asks-for"), &budgetThatRefusesOne{refused: "second", login: login}
+			test.manager.SetKeyBudget(budget)
+			test.add(&Auth{ID: login, Provider: "codex", Status: StatusActive}, model)
+			connection, hangUp := context.WithCancel(WithBudgetKey(context.Background(), "first"))
+			defer hangUp()
+			connection, turn := WithBudgetTurn(connection)
+			turn.RunsOn(login)
+			running, view, err := test.manager.admitToBudget(connection, []string{"codex"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			running = test.manager.reportingStreamFailures(running, view, stepsOf([]string{"codex"}, model), cliproxyexecutor.Options{})
+			if state.loginIsGone {
+				turn.RunsOn("a login that is gone")
+			}
+			if err = test.manager.AdmitNextTurn(WithBudgetKey(connection, state.nextTurnBy), turn); (err == nil) != state.loginIsGone {
+				t.Fatalf("the next turn got %v", err)
+			}
+			budget.heard = nil
+			reportStreamFailure(running, errors.New("the stream broke off"))
+			if !slices.Equal(budget.heard, []string{"first usedUp=false"}) {
+				t.Errorf("the budget hears %q", budget.heard)
+			}
+		})
+	}
+}
+
+func TestAFailureBelongsToTheTurnThatRunsElseToTheFirstThatWaits(t *testing.T) {
+	turns := &connectionTurns{}
+	for _, name := range []string{"first", "second", "third"} {
+		turn := &admittedTurn{}
+		turn.reserve(View{Withheld: map[string]*BudgetDenied{name: nil}})
+		turns.admitted(turn)
+	}
+	for _, step := range []struct {
+		when  string
+		do    func()
+		fails string
+	}{
+		{"nothing started, no executor tells", func() {}, "third"},
+		{"the first runs", func() { turns.Started(t.Context()) }, "first"},
+		{"the first ended", turns.Ended, "second"},
+		{"the second runs", func() { turns.Started(t.Context()) }, "second"},
+		{"the third, not sent, is answered by the gateway", turns.AnsweredHere, "second"},
+	} {
+		step.do()
+		if _, ok := turns.reservationOfTheTurnThatFails().Withheld[step.fails]; !ok {
+			t.Errorf("%s: want the %s turn's reservation, got %v", step.when, step.fails, turns.reservationOfTheTurnThatFails().Withheld)
+		}
 	}
 }
