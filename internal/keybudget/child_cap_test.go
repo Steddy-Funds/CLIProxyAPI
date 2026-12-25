@@ -157,7 +157,7 @@ func TestACallWaitsForABookingOnlySoLong(t *testing.T) {
 		b.wantServed("a new child")()
 		started := time.Now()
 		b.wantServed("a booking that never comes")()
-		if waited := time.Since(started); waited != longestWaitForABooking {
+		if waited := time.Since(started); waited != time.Second {
 			t.Errorf("waited %s", waited)
 		}
 		b.wantRefused("what was never booked still counts")
@@ -192,5 +192,23 @@ func TestOneChildsCallsAreNotAnothers(t *testing.T) {
 	b.wantRefused("its second call")
 	if _, denied := b.cap.AdmitChild(t.Context(), "child-2", "agents", []string{"claude"}, testNow); denied != nil {
 		t.Errorf("the other child: %v", denied)
+	}
+}
+
+type costByProvider struct {
+	Ledger
+	usd map[string]float64
+}
+
+func (l costByProvider) Recent(_, provider string, _ time.Time) float64 { return l.usd[provider] }
+
+func TestACallThatMayRunOnSeveralProvidersCountsAsTheDearest(t *testing.T) {
+	for _, providers := range [][]string{{"claude", "codex"}, {"codex", "claude"}} {
+		b := newCapBench(t, new(5.0))
+		b.cap = NewChildCap(b.children, costByProvider{usd: map[string]float64{"claude": 1, "codex": 5}}, func(reached func()) { reached() })
+		if _, denied := b.admit(providers...); denied != nil {
+			t.Fatal(denied)
+		}
+		b.wantRefused("a call that may cost all of the cap is under way")
 	}
 }

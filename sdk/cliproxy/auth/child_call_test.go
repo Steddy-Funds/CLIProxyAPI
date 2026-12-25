@@ -223,4 +223,10 @@ func TestTheNextTurnOfAnOpenConnectionIsACallOfItsOwn(t *testing.T) {
 	}
 	turn.close()
 	child.wantUnderWay(t, "after the connection closed", 0)
+
+	late, _ := WithChildCall(first, "child-1")
+	if err := r.manager.AdmitNextTurn(late, turn); err != nil {
+		t.Fatal(err)
+	}
+	child.wantUnderWay(t, "a turn admitted while the connection closed", 0)
 }
