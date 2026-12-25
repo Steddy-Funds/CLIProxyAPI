@@ -80,7 +80,12 @@ the logins have taught is wrong from that moment on. Name the moment, with its z
   rates-since: {claude: 2027-01-04T00:00Z}
 ```
 
-Until then nothing changes. From then on nothing learned earlier counts, neither for
+Until then each login keeps the worth it has learned. For a provider with a start value,
+which is Claude, what is held back and the pace already count with the lower worth after
+the moment, so they pass it without a jump. A login that is worth less than the start
+value counts at what it has now until then.
+
+From then on nothing learned earlier counts, neither for
 `usd_per_percent` nor in the error check, a block that was open is dropped, and each login
 starts as it would without a history. The check counts from zero, and a provider that
 enforces goes on enforcing meanwhile. For Codex, which has no start value, that means no

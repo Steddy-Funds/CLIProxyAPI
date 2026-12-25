@@ -28,6 +28,9 @@ type simulatedWeek struct {
 
 	meterDoublesAt time.Time
 	believed       belief
+
+	learnsOnTheRealBook bool
+	showsWholePercents  bool
 }
 
 type simulatedHour struct {
@@ -68,7 +71,20 @@ func (s simulatedWeek) serve(bench *gateBench, logins []gateLogin, key string, u
 	}
 	logins[chosen].used = min(100, logins[chosen].used+usd/s.usdPerPercent(now))
 	bench.ledger.spend(key, "claude", usd, now)
+	if bench.learning != nil {
+		bench.learning.ledger.book(logins[chosen].index(), usd, now)
+	}
 	return true
+}
+
+func (s simulatedWeek) shown(logins []gateLogin) []gateLogin {
+	shown := slices.Clone(logins)
+	for i := range shown {
+		if s.showsWholePercents {
+			shown[i].used = math.Floor(shown[i].used)
+		}
+	}
+	return shown
 }
 
 func (s simulatedWeek) run() simulatedResult {
@@ -76,6 +92,9 @@ func (s simulatedWeek) run() simulatedResult {
 	bench := newGateBench(gateKey("prod", "free", "claude", s.usdPerDay, s.usdPerWeek), gateKey("swarm", "limited"), gateKey("greedy", "free"))
 	bench.ledger.recent["swarm"] = callUSD
 	logins := slices.Clone(s.logins)
+	if s.learnsOnTheRealBook {
+		bench.learnOnTheRealBook(s.meterDoublesAt, s.start, logins...)
+	}
 	result := simulatedResult{shortByDay: map[string]float64{}}
 	used := 0.0
 	heldBefore, paceBefore, hour := math.NaN(), math.NaN(), simulatedHour{at: s.start}
@@ -86,12 +105,16 @@ func (s simulatedWeek) run() simulatedResult {
 				logins[i].used, logins[i].resets, wasReset = 0, logins[i].resets.Add(week), true
 			}
 		}
-		usd, announced := s.believed(now)
-		for i := range logins {
-			logins[i].rate = usd
+		if s.learnsOnTheRealBook {
+			bench.learning.now = now
+		} else {
+			usd, announced := s.believed(now)
+			for i := range logins {
+				logins[i].rate = usd
+			}
+			bench.rates.changes["claude"] = announced
 		}
-		bench.rates.changes["claude"] = announced
-		bench.read(now, logins...)
+		bench.read(now, s.shown(logins)...)
 
 		book := bench.gate.read("claude", now)
 		held := 0.0
@@ -108,6 +131,9 @@ func (s simulatedWeek) run() simulatedResult {
 			result.biggestPaceJump, result.biggestPaceJumpAt = jump, now
 		}
 		heldBefore, paceBefore = held, book.pace.usdPerHour
+		if s.learnsOnTheRealBook {
+			bench.learning.observe(s.shown(logins)...)
+		}
 
 		today := now.In(bench.gate.policy.zone).Format(time.DateOnly)
 		due := s.usdPerDay * simulatedStep.Hours() / 24
@@ -147,6 +173,27 @@ func (r simulatedResult) swarmUSD(from, until time.Time) (usd float64) {
 func (r simulatedResult) swarmAroundTheChange(change time.Time) (afterPerBefore float64) {
 	const aBurstAndTheHourItEndsIn = 13 * time.Hour
 	return r.swarmUSD(change, change.Add(aBurstAndTheHourItEndsIn)) / r.swarmUSD(change.Add(-aBurstAndTheHourItEndsIn), change)
+}
+
+func (r simulatedResult) keepsWhatIsOwed(t *testing.T) {
+	t.Helper()
+	if len(r.shortByDay) > 0 || len(r.emptyWhenOwed) > 0 {
+		t.Errorf("short %v, empty while owed at %v", r.shortByDay, r.emptyWhenOwed)
+	}
+}
+
+func (r simulatedResult) passesEvenly(t *testing.T, change time.Time) {
+	t.Helper()
+	r.keepsWhatIsOwed(t)
+	if r.biggestHoldJump > 0.1 {
+		t.Errorf("the hold jumps by %v%% at %v", r.biggestHoldJump, r.biggestHoldJumpAt)
+	}
+	if r.biggestPaceJump > 0.2 {
+		t.Errorf("the pace jumps by %v at %v", r.biggestPaceJump, r.biggestPaceJumpAt)
+	}
+	if after := r.swarmAroundTheChange(change); math.Abs(after-1) > 0.25 {
+		t.Errorf("after the change the swarm gets %v times what it got before", after)
+	}
 }
 
 func knownAhead(change, until time.Time) belief {
@@ -206,18 +253,7 @@ func TestAWeekInWhichAPercentLosesHalfItsWorth(t *testing.T) {
 			t.Logf("known ahead: biggest step of the hold %.2f%%, swarm after/before %.2f, short %v; known once it's there: %.2f%% at %v, %.2f, short %v",
 				prepared.biggestHoldJump, prepared.swarmAroundTheChange(change), prepared.shortByDay,
 				surprised.biggestHoldJump, surprised.biggestHoldJumpAt, surprised.swarmAroundTheChange(change), surprised.shortByDay)
-			if len(prepared.shortByDay) > 0 || len(prepared.emptyWhenOwed) > 0 {
-				t.Errorf("short %v, empty while owed at %v", prepared.shortByDay, prepared.emptyWhenOwed)
-			}
-			if prepared.biggestHoldJump > 0.1 {
-				t.Errorf("the hold jumps by %v%% at %v", prepared.biggestHoldJump, prepared.biggestHoldJumpAt)
-			}
-			if prepared.biggestPaceJump > 0.2 {
-				t.Errorf("the pace jumps by %v at %v", prepared.biggestPaceJump, prepared.biggestPaceJumpAt)
-			}
-			if after := prepared.swarmAroundTheChange(change); math.Abs(after-1) > 0.25 {
-				t.Errorf("after the change the swarm gets %v times what it got before", after)
-			}
+			prepared.passesEvenly(t, change)
 			if !surprised.biggestHoldJumpAt.Equal(change) || surprised.swarmAroundTheChange(change) > 0.7 {
 				t.Errorf("without knowing ahead nothing goes wrong, so this week shows nothing: %+v", surprised)
 			}
@@ -355,12 +391,16 @@ func TestTheHoldAndThePaceAcrossAChange(t *testing.T) {
 	}
 }
 
-func TestALoginThatGainsWorthIsHeldAtItsWorthNow(t *testing.T) {
-	const onASmallerPlan, share, untilTheReset, leftToday = 7.0, 0.1, 24.0 * 3, 24.0
+func TestALoginThatWouldGainWorthStaysAtItsWorthNow(t *testing.T) {
+	const onASmallerPlan, share, untilTheReset, untilTheResetHours, leftToday = 7.0, 0.1, 24.0 * 3, 72, 24.0
 	change := atUTC(t, "2027-01-04T00:00:00Z")
 	bench, now, _ := beforeAChange(t, 19*time.Hour, gateLogin{
 		rate: onASmallerPlan, used: 20, resets: atUTC(t, "2027-01-06T05:00:00Z"), fiveUsed: 10, fiveResets: change.Add(time.Hour), fiveRate: onASmallerPlan * share,
 	})
+	pace := bench.gate.Pot("claude", now).PaceUSDPerHour
+	if want := (80 - 1.5*untilTheReset/onASmallerPlan - 2) * onASmallerPlan / untilTheResetHours; !near2(pace, want, 1e-9) {
+		t.Errorf("pace %v, want %v", pace, want)
+	}
 	login := bench.gate.read("claude", now).logins[0]
 	if got, want := login.week.heldAll(), 1.5*untilTheReset/onASmallerPlan; !near2(got, want, 1e-9) {
 		t.Errorf("held %v%% of the week, want %v%%", got, want)
