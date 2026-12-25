@@ -241,7 +241,7 @@ observability:
 	eventually(t, "the first poll's levels are shown", g.levelIs("claude", anna, "20"), shown)
 	eventually(t, "the rates know the first poll", func() bool { return g.login("claude", anna).Get("usd_per_percent").Type == ojson.Number }, shown)
 	g.expect("a Claude login before its first block", g.login("claude", anna), map[string]string{
-		"enabled": "true", "usd_per_percent": "15", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null",
+		"enabled": "true", "usd_per_percent": "15", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null", "redeem_blocked": `"no_organization_id"`,
 	})
 	g.expect("a disabled login", g.login("claude", bert), map[string]string{
 		"enabled": "false", "used_percent": "null", "free_resets": "null",
