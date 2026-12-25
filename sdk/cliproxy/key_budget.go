@@ -7,6 +7,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -37,11 +38,6 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 	return budgets
 }
 
-func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
-	s.keyBudgets.SetLevels(levels)
-	s.keyBudgetGate.SetLevels(levels)
-}
-
 func (s *Service) startKeyBudgetGate() {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stopKeyBudgetGate = cancel
@@ -57,12 +53,57 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 	if cfg.Home.Enabled {
 		block = nil
 	}
+	counted := s.keyBudgets.Counting()
 	s.keyBudgets.Apply(block)
 	s.keyBudgetGate.SetConfig(s.keyBudgets.Block())
+	if s.keyBudgets.Counting() != counted {
+		s.keyBudgetRates.CountingSwitched()
+	}
 	if block != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
 		s.usageMgr().RegisterNamed(keyBudgetsUsagePlugin, s.keyBudgets)
 		s.startKeyBudgetGate()
 	}
+}
+
+func (s *Service) startKeyBudgetRates() {
+	if s.keyBudgets == nil {
+		return
+	}
+	s.keyBudgetRates = keybudget.StartLearning(s.keyBudgets)
+	s.keyBudgetGate.SetRates(s.keyBudgets.Neighbours().Rates)
+	s.coreManager.AddHook(loginSwitches{learning: s.keyBudgetRates})
+	s.flushBeforeKeyBudgetLedger("what the rates learned last", s.keyBudgetRates.Finish)
+}
+
+func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
+	s.keyBudgets.SetLevels(levels)
+	s.keyBudgetRates.Learn(levels)
+	s.keyBudgetGate.SetLevels(levels)
+}
+
+type loginSwitches struct {
+	coreauth.NoopHook
+	learning *keybudget.Learning
+}
+
+func (loginSwitches) NeedsOriginalRequestOnResult() bool { return false }
+
+func (h loginSwitches) OnAuthRegistered(ctx context.Context, login *coreauth.Auth) {
+	if login != nil {
+		wasGoneUntilNow := false
+		h.learning.LoginSwitched(login.EnsureIndex(), wasGoneUntilNow)
+	}
+	h.OnAuthUpdated(ctx, login)
+}
+
+func (h loginSwitches) OnAuthUpdated(_ context.Context, login *coreauth.Auth) {
+	if login != nil {
+		h.learning.LoginSwitched(login.EnsureIndex(), loginIsOn(login))
+	}
+}
+
+func loginIsOn(login *coreauth.Auth) bool {
+	return !login.Disabled && login.Status != coreauth.StatusDisabled
 }
 
 type keyBudgetPart struct {

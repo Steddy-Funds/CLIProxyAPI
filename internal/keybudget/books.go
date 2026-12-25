@@ -76,7 +76,7 @@ func meterPerListed(spend Spend) float64 {
 
 func (g *Gate) writeLocked(name string, now time.Time) *book {
 	g.mu.Lock()
-	policy, levels, version := g.policy, g.levels, g.version
+	policy, levels, rates, version := g.policy, g.levels, g.rates, g.version
 	p := g.provider(name)
 	loadNow := !p.loaded && !now.Before(p.loadAt)
 	g.mu.Unlock()
@@ -94,9 +94,9 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 		base = p.pot.Base
 	}
 	g.mu.Unlock()
-	ready = ready || g.rates.Check(name).Ready
+	ready = ready || rates.Check(name).Ready
 
-	b := g.compute(policy, levels, name, now)
+	b := g.compute(policy, levels, rates, name, now)
 	b.version = version
 	b.enforcing = policy.Enforce == config.KeyBudgetEnforceOn || ready
 	next, earlierUseRead := now.Truncate(time.Hour).Add(-seenFor), g.earlierUseRead.Load()
@@ -156,7 +156,7 @@ func (g *Gate) loadPot(policy *policy, name string, p *provider, now time.Time) 
 	}
 }
 
-func (g *Gate) compute(policy *policy, levels []LoginLevels, name string, now time.Time) *book {
+func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name string, now time.Time) *book {
 	b := &book{at: now, callUSD: map[string]float64{}}
 	allRead := true
 	for _, login := range levels {
@@ -170,7 +170,7 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, name string, now ti
 		case now.Sub(login.ReadAt) > levelLife:
 			allRead = false
 		default:
-			b.logins = append(b.logins, readLogin(login, g.rates, now))
+			b.logins = append(b.logins, readLogin(login, rates, now))
 		}
 	}
 	b.known = slices.ContainsFunc(b.logins, func(l loginBook) bool { return l.week.known })

@@ -29,7 +29,7 @@ key-budgets:
 | `timezone` | whose midnight starts "today" | `America/New_York` |
 | `names-file` | which key has which name | `/run/gateway/key-names.json` |
 | `cache-read-weight` | the share of a cache read's price that counts toward a login's limits, 0 to 1. It changes nothing in the dollars shown | `1` |
-| `hold-margin` | what is owed is held this many times over, since the dollars in a percent are an estimate | `1.5` |
+| `hold-margin` | how far off the ledger's dollars may be, as a factor: what is owed is held this many times over, and a block of the error check passes within it | `1.5` |
 | `cushion-percent` | percent kept on top of a hold, which only keys with a guarantee may use | `2` |
 | `burst-hours` | how many hours of pace the pot of the `limited` keys can save up | `12` |
 | `prices` | your own prices for a model, in dollars per million tokens, and `web-search` in dollars per search | the shipped list |
@@ -155,8 +155,18 @@ key and every login, with the login's email masked. Without the block the answer
 - `providers[].logins[]`: `held_percent` and `cushion_percent`.
 - `levels_read_at`: the oldest last reading among the enabled logins that report a limit
   for the whole login. `levels_stale` is true when it is over an hour old.
+- `providers[].logins[]`, for a `control` key: the week's `used_percent`, the free resets, and
+  `usd_per_percent`, what one percent of the login's week is worth. It is learned over seven
+  days from the ledger's dollars and the login's own meter. Claude starts at $15, Codex at
+  `null` until its first 10 percent.
+- `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
+  dollars predicted within `hold-margin`. 9 of them have to pass.
+- `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
+  login was used elsewhere. They teach no rate, and count in the check.
 - `problems`: what is wrong with the ledger, the block, the names or the prices.
-- `null` means not computed yet, never 0.
+- `null` means not known, never 0.
+
+The levels, rates and check come from the [usage history](usage-history.md) and need it on.
 
 `calls` counts the proxy's usage records, not the client's requests. Each upstream attempt
 is one, so a retry adds one, and so does the use an image tool reports by itself. A failed

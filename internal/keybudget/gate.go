@@ -32,7 +32,6 @@ const (
 type Gate struct {
 	enabled  func(authID string) bool
 	ledger   Ledger
-	rates    Rates
 	store    Store
 	controls Controls
 	feed     Feed
@@ -44,6 +43,7 @@ type Gate struct {
 
 	mu        sync.Mutex
 	policy    *policy
+	rates     Rates
 	levels    []LoginLevels
 	version   uint64
 	providers map[string]*provider
@@ -131,6 +131,13 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 
 func (g *Gate) SetControls(controls Controls) {
 	g.controls = steadyControls{Neighbours{Controls: controls}.OrNone().Controls}
+}
+
+func (g *Gate) SetRates(rates Rates) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.rates = Neighbours{Rates: rates}.OrNone().Rates
+	g.version++
 }
 
 func (g *Gate) SetConfig(block *config.KeyBudgetsConfig) {
