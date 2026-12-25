@@ -92,6 +92,9 @@ func agyModelOf(info *registry.ModelInfo) (agyModel, bool) {
 		return agyModel{}, false
 	}
 	id := strings.ToLower(info.ID)
+	if strings.Contains(id, "/") || strings.HasPrefix(id, "gpt-") || strings.Contains(id, "-image") {
+		return agyModel{}, false
+	}
 	if strings.Contains(id, "-orchestrator") {
 		return agyModel{info: info, family: id, group: agyOrchestratorGroup}, true
 	}
