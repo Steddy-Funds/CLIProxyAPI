@@ -432,6 +432,7 @@ func (b *Book) Load(ctx context.Context, now time.Time) error {
 
 func (b *Book) load(ctx context.Context, now time.Time) error {
 	b.forget(hourOf(now) - keepHours*hourSeconds)
+	b.packBefore(hourOf(now))
 	if b.loaded {
 		return nil
 	}
@@ -525,7 +526,6 @@ func (b *Book) flush(ctx context.Context, now time.Time) error {
 	if err := b.load(ctx, now); err != nil {
 		return err
 	}
-	b.packBefore(hourOf(now))
 	client, err := b.store.current()
 	if err != nil {
 		return err

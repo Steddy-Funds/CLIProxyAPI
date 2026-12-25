@@ -60,8 +60,7 @@ func readList(input string) (list []byte, err error) {
 		}
 		return list, nil
 	}
-	client := &http.Client{Timeout: time.Minute}
-	resp, err := client.Get(listURL)
+	resp, err := http.Get(listURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch list: %w", err)
 	}
