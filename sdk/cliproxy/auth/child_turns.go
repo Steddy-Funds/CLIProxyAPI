@@ -10,7 +10,8 @@ import (
 
 type childTurns struct {
 	mu                sync.Mutex
-	running, waiting  []*ChildCall
+	notSent           *ChildCall
+	waiting, running  []*ChildCall
 	toldByTheExecutor bool
 	closed            bool
 }
@@ -33,20 +34,57 @@ func (t *childTurns) admitted(call *ChildCall) {
 		call.End()
 		return
 	}
-	t.waiting = append(t.waiting, call)
+	t.sent()
+	t.notSent = call
 }
 
-func (t *childTurns) Started() {
+func (t *childTurns) Sent() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sent()
+}
+
+func (t *childTurns) sent() {
+	if t.notSent != nil {
+		t.waiting, t.notSent = append(t.waiting, t.notSent), nil
+	}
+}
+
+func (t *childTurns) AnsweredHere() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.notSent.End()
+	t.notSent = nil
+}
+
+func (t *childTurns) Started(connection context.Context) (turn context.Context) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.toldByTheExecutor = true
 	endAll(t.running)
-	taken := slices.IndexFunc(t.waiting, func(call *ChildCall) bool { return !call.steers })
-	if taken < 0 {
-		taken = len(t.waiting) - 1
+	taken := t.leadToTheNextResponse()
+	t.running, t.waiting = t.waiting[:taken:taken], t.waiting[taken:]
+	if taken == 0 {
+		return connection
 	}
-	t.running, t.waiting = t.waiting[:taken+1:taken+1], t.waiting[taken+1:]
+	return context.WithValue(connection, childCallContextKey{}, t.running[taken-1])
 }
+
+func (t *childTurns) leadToTheNextResponse() (calls int) {
+	if create := slices.IndexFunc(t.waiting, isACreate); create >= 0 {
+		return create + 1
+	}
+	if notAccepted := slices.IndexFunc(t.waiting, isNotAccepted); notAccepted > 0 {
+		return notAccepted
+	} else if notAccepted == 0 {
+		return 1
+	}
+	return len(t.waiting)
+}
+
+func isACreate(call *ChildCall) bool     { return !call.steers }
+func isASteer(call *ChildCall) bool      { return call.steers }
+func isNotAccepted(call *ChildCall) bool { return call.steers && !call.accepted }
 
 func (t *childTurns) Ended() {
 	t.mu.Lock()
@@ -58,19 +96,25 @@ func (t *childTurns) Ended() {
 func (t *childTurns) Refused() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.endOneWaiting(slices.IndexFunc(t.waiting, func(call *ChildCall) bool { return !call.steers }))
+	t.endOneWaiting(slices.IndexFunc(t.waiting, isACreate))
+}
+
+func (t *childTurns) SteerAccepted() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if at := slices.IndexFunc(t.waiting, isNotAccepted); at >= 0 {
+		t.waiting[at].accepted = true
+	}
 }
 
 func (t *childTurns) SteerFailed() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.endOneWaiting(slices.IndexFunc(t.waiting, func(call *ChildCall) bool { return call.steers }))
-}
-
-func (t *childTurns) AnsweredHere() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.endOneWaiting(len(t.waiting) - 1)
+	failed := slices.IndexFunc(t.waiting, isNotAccepted)
+	if failed < 0 {
+		failed = slices.IndexFunc(t.waiting, isASteer)
+	}
+	t.endOneWaiting(failed)
 }
 
 func (t *childTurns) endOneWaiting(at int) {
@@ -98,7 +142,8 @@ func (t *childTurns) close() {
 func (t *childTurns) endEvery() {
 	endAll(t.running)
 	endAll(t.waiting)
-	t.running, t.waiting = nil, nil
+	t.notSent.End()
+	t.running, t.waiting, t.notSent = nil, nil, nil
 }
 
 func endAll(calls []*ChildCall) {

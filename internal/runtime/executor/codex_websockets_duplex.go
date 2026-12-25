@@ -67,6 +67,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	// inherit the preceding response settings, just as they do upstream.
 	var metadataMu sync.Mutex
 	turns := cliproxyexecutor.WebsocketTurnsFrom(ctx)
+	turns.Sent()
 	pending := []*codexWebsocketPrepared{initial}
 	// Serialize explicit creates against steering continuations. A response.created
 	// alone does not identify whether upstream created it automatically.
@@ -165,13 +166,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	}
 	go func() {
 		defer close(writerDone)
-		admittedNotSent := false
-		answerHere := func() {
-			if admittedNotSent {
-				admittedNotSent = false
-				turns.AnsweredHere()
-			}
-		}
 		failWithClassification := func(err error, preserveClassification bool) {
 			select {
 			case writeErrors <- writerFailure{err: err, preserveClassification: preserveClassification}:
@@ -181,7 +175,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		}
 		fail := func(err error) { failWithClassification(err, false) }
 		emitDuplexError := func(status int, errType, code, param, message, eventID string) bool {
-			answerHere()
+			turns.AnsweredHere()
 			errBody := map[string]string{
 				"type":    errType,
 				"message": message,
@@ -232,7 +226,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			boundModel = req.Model
 		}
 		authorizePayload := func(payload []byte, forceBoundModel bool) (allowed bool, keepOpen bool) {
-			admittedNotSent = false
 			authPayload := payload
 			explicitModel := strings.TrimSpace(ojson.GetBytesNoCopy(authPayload, "model").String())
 			if boundModel != "" && json.Valid(authPayload) && (forceBoundModel || explicitModel == "" || explicitModel == req.Model) {
@@ -254,7 +247,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					return false, false
 				}
 			}
-			admittedNotSent = true
 			return true, true
 		}
 		finalBeforeHeaders := func(current, intercepted http.Header, clear []string) http.Header {
@@ -302,7 +294,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			return out
 		}
 		rejectTerminated := func(resp cliproxyexecutor.RequestAfterAuthInterceptResponse) bool {
-			answerHere()
+			turns.AnsweredHere()
 			status := resp.StatusCode
 			if status < 400 || status > 599 {
 				status = http.StatusForbidden
@@ -541,7 +533,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					return emitDuplexError(status, errType, "", "", errCompact.Error(), eventID)
 				}
-				answerHere()
+				turns.AnsweredHere()
 				chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(turnBaseModel, compactionResp.Payload)
 				if errChunks != nil {
 					return emitDuplexError(http.StatusBadGateway, "server_error", "", "", errChunks.Error(), eventID)
@@ -637,6 +629,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			}
 			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
 			pending = append(pending, prepared)
+			turns.Sent()
 			consumedPayload = nil // pending owns it now, including a possibly partial write
 			metadataMu.Unlock()
 			if prepared.optimizeMultiAgentV2 || prepared.multiAgentV2Conflict {
@@ -707,7 +700,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				payload := message.Payload
 				consumedPayload = payload
-				admittedNotSent = false
 				if !json.Valid(payload) {
 					if !reject("invalid websocket request JSON") {
 						return
@@ -799,6 +791,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					metadataMu.Lock()
 					unacknowledgedSteers = append(unacknowledgedSteers, codexSteerSubmission{parent: parent, eventID: steerEventID})
+					turns.Sent()
 					consumedPayload = nil
 					if settings != nil {
 						steeringSettings[parent] = settings
@@ -1047,12 +1040,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				responseActive = true
 				releaseSteeringSettings(parent)
 				metadataMu.Unlock()
-				turns.Started()
+				turnCtx := turns.Started(followupCtx)
 				wakeWriter()
 				if !establishing {
 					errReplacedUnfinished := newCodexIncompleteStreamError()
 					reporter.PublishFailure(ctx, errReplacedUnfinished)
-					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+					reporter = helps.NewExecutorUsageReporter(turnCtx, e, req.Model, auth)
 					reporter.Upstream.ObserveWebsocket(initial.wsURL)
 					reporter.SetCodexWebsocketMetadata(current.clientBody)
 					if automatic {
@@ -1089,6 +1082,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				switch eventType {
 				case "response.steer.accepted":
 					acceptedSteers[id] = codexAcceptedSteer{parent: parent, eventID: consumeSubmission().eventID}
+					turns.SteerAccepted()
 				case "response.steer.failed":
 					if _, accepted := acceptedSteers[id]; accepted {
 						removeAcceptedSteer(id)
@@ -1205,6 +1199,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			}
 			if !isInitialResponse && (eventType == "response.failed" || eventType == "error") {
 				if eventReporter != reporter {
+					eventReporter.LeavesTheReportToOthers()
 					turns.Refused()
 				} else {
 					turns.Ended()

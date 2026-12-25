@@ -98,11 +98,13 @@ func refuseTheNextResponse(downstream *websocket.Conn, errRefused error) error {
 	return &websocket.CloseError{Code: websocket.ClosePolicyViolation, Text: "the thread's key is refused"}
 }
 
-func endMediaOfARefusedChild(session mediaRelaySession) {
-	if session == nil {
-		return
+func (h *Handler) endMediaOfARefusedChild(media mediaRelaySession, responses *callUsage) {
+	const reason = "child_key_refused"
+	if media != nil {
+		if errClose := media.CloseWithReason(reason); errClose != nil {
+			log.WithError(errClose).Debug("codex live media: close the session of a refused child key")
+		}
 	}
-	if errClose := session.CloseWithReason("child_key_refused"); errClose != nil {
-		log.WithError(errClose).Debug("codex live media: close the session of a refused child key")
-	}
+	responses.end()
+	h.sessions.completeUnlessJoined(responses, reason)
 }

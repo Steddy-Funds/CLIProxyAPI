@@ -130,6 +130,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	}
 
 	reporter := helps.NewUsageReporter(ctx, "codex", selectionModel, selected)
+	defer reporter.LeavesTheReportToOthers()
 	upstream, handshakeResponse, errDial := dialUpstream(selected)
 	if errDial != nil {
 		status := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)

@@ -151,10 +151,14 @@ func (b *Budgets) PutChildKey(ctx context.Context, principal string, child Child
 	}
 	now := b.now()
 	child.Parent, child.Label = parent, hideKeys(child.Label, b.clientKeys.Load())
+	evenIfTheCallerHangsUp, cancel := context.WithTimeout(context.WithoutCancel(ctx), savingTimeout)
+	defer cancel()
+	if err := b.children.Load(evenIfTheCallerHangsUp, now); err != nil {
+		b.report(ProblemChildKeysNotLoaded, childKeysNotLoaded, err, now)
+		return ChildKeyAnswer{}, refuse(CodeNotReady, "The child keys can't be read yet.")
+	}
 	used, err := b.children.Put(child, keySHA256, now)
 	if err == nil {
-		evenIfTheCallerHangsUp, cancel := context.WithTimeout(context.WithoutCancel(ctx), savingTimeout)
-		defer cancel()
 		err = b.children.SaveNow(evenIfTheCallerHangsUp, child.ID, now)
 	}
 	switch {
@@ -212,10 +216,14 @@ func (b *Budgets) loadChildKeys(ctx context.Context) {
 
 func (b *Budgets) flushChildKeys(ctx context.Context, now time.Time) {
 	if !b.children.inUse() {
+		b.problems.clear(ProblemChildKeysNotLoaded)
 		return
 	}
+	stopping := ctx
+	ctx, cancel := context.WithTimeout(ctx, savingTimeout)
+	defer cancel()
 	errLoad := b.children.Load(ctx, now)
-	if ctx.Err() != nil {
+	if stopping.Err() != nil {
 		return
 	}
 	b.report(ProblemChildKeysNotLoaded, childKeysNotLoaded, errLoad, now)

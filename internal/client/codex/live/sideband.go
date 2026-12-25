@@ -191,6 +191,23 @@ func (s *sessionStore) complete(session liveSession, reason string) {
 	endLiveSession(entry.session, reason)
 }
 
+func (s *sessionStore) completeUnlessJoined(usage *callUsage, reason string) {
+	if s == nil {
+		return
+	}
+	var ended []liveSession
+	s.mu.Lock()
+	for _, entry := range s.sessions {
+		if entry.session.usage == usage && !entry.claimed {
+			ended = append(ended, entry.session)
+		}
+	}
+	s.mu.Unlock()
+	for _, session := range ended {
+		s.complete(session, reason)
+	}
+}
+
 func (s *sessionStore) closeAll(reason string) {
 	if s == nil {
 		return
@@ -454,6 +471,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	}
 
 	reporter := helps.NewUsageReporter(ctx, "codex", session.model, selected)
+	defer reporter.LeavesTheReportToOthers()
 	upstream, handshakeResponse, errDial := dialUpstream(selected)
 	if errDial != nil {
 		handshakeStatus := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)
@@ -483,7 +501,6 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	}
 
 	reporter.LeavesTheReportToOthers()
-	session.usage.goesOnWithTheCallOf(ctx)
 
 	closeUpstream := websocketCloseFunc("upstream", upstream)
 	if selection != nil {
@@ -518,6 +535,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 		session.resources.add(closeUpstream, closeDownstream)
 	}
 	consumeSession = true
+	session.usage.goesOnWithTheCallOf(ctx)
 
 	if errRelay := relayWebsockets(downstream, upstream, session.usage.observe); errRelay != nil && !isNormalWebsocketClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, runtimeConfig, "relay", errRelay)

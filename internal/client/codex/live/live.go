@@ -326,7 +326,7 @@ func (h *Handler) Handle(c *gin.Context) {
 
 			observeUpstream: func(event []byte) {
 				if errRefused := responses.observe(event); errRefused != nil {
-					go endMediaOfARefusedChild(mediaSession)
+					go h.endMediaOfARefusedChild(mediaSession, responses)
 				}
 			},
 		})
@@ -380,6 +380,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		return
 	}
 	reporter := helps.NewUsageReporter(ctx, "codex", model, selected)
+	defer reporter.LeavesTheReportToOthers()
 	resp, errRequest := performRequest(selected)
 	if errRequest != nil {
 		reporter.PublishFailure(ctx, errRequest)

@@ -219,6 +219,45 @@ func TestASessionThatEndsHoldsNoCall(t *testing.T) {
 
 func TestMediaOfARefusedChildIsClosed(t *testing.T) {
 	budget := &childWithRoomFor{calls: 2, denial: auth.NewChildKeySpent(3, 2, false)}
+	handler, media, observe := mediaOfAChild(t, budget)
+	budget.want(t, "the call is made", 1, 0)
+
+	observe([]byte(realtimeResponseCreated))
+	budget.want(t, "the first response", 2, 1)
+	if media.closed.Load() {
+		t.Error("closed during a response the cap has room for")
+	}
+	observe([]byte(realtimeResponseDone))
+	wantTheMediaGone(t, handler, media)
+	budget.want(t, "refused", 2, 0)
+}
+
+func TestMediaClosedDuringAResponseHoldsNoCall(t *testing.T) {
+	budget := &childWithRoomFor{calls: 2, denial: auth.NewChildKeySpent(3, 2, false)}
+	handler, media, observe := mediaOfAChild(t, budget)
+	observe([]byte(realtimeResponseCreated))
+	observe([]byte(realtimeSecondCreated))
+	wantTheMediaGone(t, handler, media)
+	budget.want(t, "refused during a response", 2, 0)
+}
+
+func TestARefusedChildsSidebandIsLeftToSayWhy(t *testing.T) {
+	budget := &childWithRoomFor{calls: 1, denial: auth.NewChildKeySpent(3, 2, false)}
+	handler, media, observe := mediaOfAChild(t, budget)
+	if _, claim := handler.sessions.claim(childsCall); claim != sessionClaimAcquired {
+		t.Fatalf("claim: %v", claim)
+	}
+	observe([]byte(realtimeResponseCreated))
+	eventually(t, "the media goes on past the cap", media.closed.Load)
+	if _, stored := handler.sessions.peek(childsCall); !stored {
+		t.Error("the session went before its sideband said why")
+	}
+}
+
+const childsCall = "call-123"
+
+func mediaOfAChild(t *testing.T, budget *childWithRoomFor) (*Handler, *fakeMediaSession, func(event []byte)) {
+	t.Helper()
 	manager := auth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(&captureExecutor{statusCode: http.StatusCreated, responseBody: io.NopCloser(strings.NewReader("v=0\r\no=upstream-answer\r\n"))})
 	registerCredential(t, manager, &auth.Auth{ID: "a-login", Provider: "codex", Status: auth.StatusActive, Metadata: map[string]any{"access_token": "test-token"}})
@@ -234,18 +273,45 @@ func TestMediaOfARefusedChildIsClosed(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(multipartBody(boundary, "v=0\r\no=desktop-offer\r\n", `{"model":"gpt-live-1-codex"}`)))
 	request.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
 	router.ServeHTTP(httptest.NewRecorder(), request)
-	budget.want(t, "the call is made", 1, 0)
-
-	relay.route.observeUpstream([]byte(realtimeResponseCreated))
-	budget.want(t, "the first response", 2, 1)
-	if media.closed.Load() {
-		t.Error("closed during a response the cap has room for")
+	if _, stored := handler.sessions.peek(childsCall); !stored {
+		t.Fatal("the call isn't stored")
 	}
-	relay.route.observeUpstream([]byte(realtimeResponseDone))
-	for deadline := time.Now().Add(5 * time.Second); !media.closed.Load(); time.Sleep(time.Millisecond) {
+	return handler, media, relay.route.observeUpstream
+}
+
+func wantTheMediaGone(t *testing.T, handler *Handler, media *fakeMediaSession) {
+	t.Helper()
+	eventually(t, "the media or its session goes on past the cap", func() bool {
+		_, stored := handler.sessions.peek(childsCall)
+		return !stored && media.closed.Load()
+	})
+}
+
+func eventually(t *testing.T, otherwise string, reached func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !reached(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("the media goes on past the cap")
+			t.Fatal(otherwise)
 		}
 	}
-	budget.want(t, "refused", 2, 0)
+}
+
+func TestASidebandThatNeverOpensLeavesNoCallBehind(t *testing.T) {
+	budget := &childWithRoomFor{calls: 2, denial: auth.NewChildKeySpent(3, 2, false)}
+	r := openRealtimeOfAChild(t, "/v1/live/call-1", budget, func(r *realtimeOfAChild) {
+		ctx, call := auth.WithChildCall(context.Background(), "child-1")
+		call.End()
+		responses := newCallUsage(ctx, defaultLiveModel, r.login).heldToTheChildsCap(r.handler.authManager)
+		r.handler.sessions.put("call-1", liveSession{authID: r.login.ID, model: defaultLiveModel, usage: responses})
+		router := gin.New()
+		router.Use(asAChild)
+		router.GET("/v1/live/:call_id", r.handler.HandleSideband)
+		plainRequest := httptest.NewRequest(http.MethodGet, "/v1/live/call-1", nil)
+		router.ServeHTTP(httptest.NewRecorder(), plainRequest)
+		budget.want(t, "the upgrade failed", 1, 0)
+	})
+	budget.want(t, "connected again", 2, 1)
+	r.wantAResponse(t)
+	r.wantRefusedAndClosed(t, "child_key_spent")
+	budget.want(t, "closed", 2, 0)
 }

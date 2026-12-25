@@ -25,9 +25,10 @@ func (m *Manager) SetChildBudget(budget ChildBudget) {
 }
 
 type ChildCall struct {
-	id      string
-	steers  bool
-	reports openReports
+	id       string
+	steers   bool
+	accepted bool
+	reports  openReports
 
 	mu     sync.Mutex
 	asked  bool

@@ -3,11 +3,13 @@ package executor
 import "context"
 
 type WebsocketTurns interface {
-	Started()
+	Sent()
+	AnsweredHere()
+	Started(connection context.Context) (turn context.Context)
 	Ended()
 	Refused()
+	SteerAccepted()
 	SteerFailed()
-	AnsweredHere()
 }
 
 type websocketTurnsKey struct{}
@@ -25,8 +27,11 @@ func WebsocketTurnsFrom(ctx context.Context) WebsocketTurns {
 
 type nobodyFollowsTheTurns struct{}
 
-func (nobodyFollowsTheTurns) Started()      {}
-func (nobodyFollowsTheTurns) Ended()        {}
-func (nobodyFollowsTheTurns) Refused()      {}
-func (nobodyFollowsTheTurns) SteerFailed()  {}
-func (nobodyFollowsTheTurns) AnsweredHere() {}
+func (nobodyFollowsTheTurns) Sent()          {}
+func (nobodyFollowsTheTurns) AnsweredHere()  {}
+func (nobodyFollowsTheTurns) Ended()         {}
+func (nobodyFollowsTheTurns) Refused()       {}
+func (nobodyFollowsTheTurns) SteerAccepted() {}
+func (nobodyFollowsTheTurns) SteerFailed()   {}
+
+func (nobodyFollowsTheTurns) Started(connection context.Context) context.Context { return connection }
