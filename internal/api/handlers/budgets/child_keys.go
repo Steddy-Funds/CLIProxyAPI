@@ -27,8 +27,8 @@ type childKeyRequest struct {
 
 func (h *Handler) Routes(authenticated gin.IRoutes) {
 	authenticated.GET("/budgets", h.Status)
-	authenticated.GET("/budgets/keys", neverCached, RefuseChildKeys, h.ChildKeys)
-	authenticated.PUT("/budgets/keys/:id", neverCached, RefuseChildKeys, h.PutChildKey)
+	authenticated.GET("/budgets/keys", h.ChildKeys)
+	authenticated.PUT("/budgets/keys/:id", h.PutChildKey)
 }
 
 func RefuseChildKeys(c *gin.Context) {

@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -136,5 +137,55 @@ func TestEveryTurnOfAChildsConnectionIsHeldToItsCap(t *testing.T) {
 		if sent := g.sentWith(); sent != "steered-child steered-child steered-child" {
 			t.Errorf("steering %t, turns sent upstream: %s", steering, sent)
 		}
+	}
+}
+
+func TestOnlyARealErrorOnAChildsSteeredConnectionWritesAnErrorLog(t *testing.T) {
+	for name, test := range map[string]struct {
+		fromTheProvider string
+		logs            int
+	}{
+		"refused turns alone":                          {"", 0},
+		"refused turns and an error of the provider's": {`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"child_key_spent","message":"a provider's own words"}}`, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			child, access := &turnCap{}, &childAccess{}
+			g := gatewayOfAChild(t, true, child, access, "steered-child-logs")
+			g.refuse = map[int]string{2: test.fromTheProvider}
+			conn := g.connect()
+			g.wantTurn(conn, "main")
+			create := `{"type":"response.create","model":"` + steeredModel + `","input":[]}`
+			wantRefused := func(frame, code string) {
+				t.Helper()
+				g.sendRaw(conn, frame)
+				if answer := g.next(conn); answer.Get("error.code").String() != code {
+					t.Fatalf("want %s, got %s", code, answer.Raw)
+				}
+			}
+			child.setSpent(true)
+			for range 2 {
+				wantRefused(create, "child_key_spent")
+				wantRefused(`{"type":"response.steer","previous_response_id":"r1","input":[]}`, "child_key_spent")
+			}
+			for _, denied := range []*coreauth.ChildKeyDenied{coreauth.NewChildKeyEnded(), coreauth.NewChildKeyUnknown()} {
+				access.refuseWith(denied)
+				wantRefused(create, denied.ErrorCode())
+			}
+			access.refuseWith(nil)
+			child.setSpent(false)
+			if test.fromTheProvider == "" {
+				g.wantTurn(conn, "main")
+			} else {
+				g.sendRaw(conn, create)
+				if answer := g.next(conn); answer.Get("type").String() != "error" {
+					t.Fatalf("the provider's error: %s", answer.Raw)
+				}
+			}
+			_ = conn.Close()
+			<-g.ended
+			if logs, err := filepath.Glob(filepath.Join(g.logs, "error-*.log")); err != nil || len(logs) != test.logs {
+				t.Errorf("%d error logs, want %d: %v", len(logs), test.logs, err)
+			}
+		})
 	}
 }

@@ -31,6 +31,7 @@ type responsesWebsocketForwardOptions struct {
 	suppressError            func(*interfaces.ErrorMessage) bool
 	onDownstreamCommit       func()
 	onTurnEnd                func()
+	childRefusals            *refusedChildTurns
 	localInterrupt           *responsesLocalInterrupt
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
@@ -335,18 +336,19 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				// same socket and must still consult the replay guard.
 				if eventType == wsEventTypeError {
 					errMsg := responsesWebsocketErrorMessageFromPayload(payloads[i])
+					errToLog := opts.childRefusals.errorToLog(payloads[i], errMsg)
 					duplex := opts.duplexStream != nil && opts.duplexStream()
 					isDuplexTerminalQuota := errMsg != nil && isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) && hasDuplexPairedTerminalError()
 					preserveErrorEvent := responseStarted && duplex && !isDuplexTerminalQuota
 					if preserveErrorEvent {
 						turnEnded = true
 						if errMsg != nil && h != nil {
-							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
+							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errToLog)
 						}
 					} else {
 						payloadErrMsg = errMsg
 						if h != nil {
-							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
+							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errToLog)
 						}
 						if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
 							if isResponsesWebsocketQuotaOrCooldownError(payloadErrMsg.Error) {
