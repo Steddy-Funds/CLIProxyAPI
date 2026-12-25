@@ -555,6 +555,20 @@ func TestAnEndThatWasntWrittenIsToldOnce(t *testing.T) {
 	}
 }
 
+func TestAPollFromTheSameSecondDoesntHideARefill(t *testing.T) {
+	b := newRedeemBench(t)
+	before := b.levels()
+	b.at(testNow.Add(400 * time.Millisecond))
+	b.refused()
+	b.wantRedeemed("a nitro key found nothing", "a")
+	b.at(testNow.Add(600 * time.Millisecond))
+	b.redeemer.SetLevels(before)
+	b.redeemer.tasks.Wait()
+	if latest := b.published[len(b.published)-1]; latest[0].Levels[0].Used != 0 || latest[1].Levels[0].Used != 97 {
+		t.Errorf("after a poll that began before the redemption: %+v", latest)
+	}
+}
+
 func TestAnOlderPollDoesntHideARefill(t *testing.T) {
 	b := newRedeemBench(t)
 	before := b.levels()
@@ -620,6 +634,20 @@ func TestAStoreThatFailsMeansNoRedemption(t *testing.T) {
 		b.wantRedeemed("a failing read")
 		if got, known := b.redeemer.Redemptions(testNow); known {
 			t.Errorf("counts %d redemptions nobody could read", got)
+		}
+	})
+	t.Run("from another version", func(t *testing.T) {
+		b := newRedeemBench(t)
+		b.stop()
+		if err := b.store().SaveNow(context.Background(), redeemKey("2026-12-20"), savedRedemptions{V: recordsVersion + 1}, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		b.restart()
+		b.poll()
+		b.refused()
+		b.wantRedeemed("records nobody here can read")
+		if got, known := b.redeemer.Redemptions(testNow); known {
+			t.Errorf("counts %d redemptions of another version", got)
 		}
 	})
 	t.Run("without one", func(t *testing.T) {

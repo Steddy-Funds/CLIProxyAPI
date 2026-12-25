@@ -136,7 +136,7 @@ type redeemBench struct {
 	url      string
 	kv       *flakyClient
 	feed     *gateFeed
-	logs     *bytes.Buffer
+	logs     *lockedLog
 	redeemer *Redeemer
 	budgets  *Budgets
 
@@ -153,28 +153,34 @@ type redeemBench struct {
 	block        *config.KeyBudgetsConfig
 }
 
-type lockedWriter struct {
+type lockedLog struct {
 	mu  sync.Mutex
-	out *bytes.Buffer
+	out bytes.Buffer
 }
 
-func (w *lockedWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.out.Write(p)
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.out.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.out.String()
 }
 
 func newRedeemBench(t *testing.T) *redeemBench {
 	t.Helper()
 	b := &redeemBench{
-		t: t, now: testNow, enforcing: true, disabled: map[string]bool{}, modes: map[string]string{}, kv: openStore(t), feed: &gateFeed{}, logs: &bytes.Buffer{},
+		t: t, now: testNow, enforcing: true, disabled: map[string]bool{}, modes: map[string]string{}, kv: openStore(t), feed: &gateFeed{}, logs: &lockedLog{},
 		fake: &fakeClaude{logins: map[string]*fakeLogin{
 			"a": {used: 100, resets: testNow.Add(120 * time.Hour), grant: "grant-a", organization: "org-a"},
 			"b": {used: 97, resets: testNow.Add(72 * time.Hour), grant: "grant-b", organization: "org-b"},
 		}},
 	}
 	out, level := log.StandardLogger().Out, log.GetLevel()
-	log.SetOutput(&lockedWriter{out: b.logs})
+	log.SetOutput(b.logs)
 	log.SetLevel(log.DebugLevel)
 	t.Cleanup(func() {
 		log.SetOutput(out)
