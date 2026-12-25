@@ -188,17 +188,29 @@ func TestARouteGoesPastModelsWhoseLoginsAreSwitchedOff(t *testing.T) {
 }
 
 func TestARouteGoesOnWhileItsFirstLoginIsJustBackOn(t *testing.T) {
-	r := newModelRouteTest(t, budgetModel, codexModel)
-	r.loginAs("one", "claude", nil)
-	r.loginAs("two", "codex", nil)
-	registry.GetGlobalRegistry().UnregisterClient("one")
-	off, goesOnFrom := r.manager.LoginsOffForUnroutable(budgetModel)
-	if off != nil || !slices.Equal(goesOnFrom, []string{"claude"}) {
-		t.Fatalf("%v %v", off, goesOnFrom)
-	}
-	_, err := r.manager.Execute(context.Background(), goesOnFrom, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
-	if err != nil || r.lastLogin() != "two" {
-		t.Errorf("%v %v", r.calls, err)
+	for name, state := range map[string]struct {
+		listsItsModels bool
+		servedBy       string
+	}{
+		"its models aren't listed yet":                     {false, "two"},
+		"its models were listed since the call found none": {true, "one"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newModelRouteTest(t, budgetModel, codexModel)
+			r.loginAs("one", "claude", nil)
+			r.loginAs("two", "codex", nil)
+			if !state.listsItsModels {
+				registry.GetGlobalRegistry().UnregisterClient("one")
+			}
+			off, goesOnFrom := r.manager.LoginsOffForUnroutable(budgetModel)
+			if off != nil || !slices.Equal(goesOnFrom, []string{"claude"}) {
+				t.Fatalf("%v %v", off, goesOnFrom)
+			}
+			_, err := r.manager.Execute(context.Background(), goesOnFrom, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
+			if err != nil || r.lastLogin() != state.servedBy {
+				t.Errorf("%v %v", r.calls, err)
+			}
+		})
 	}
 }
 
