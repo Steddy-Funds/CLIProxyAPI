@@ -35,6 +35,7 @@ type callUsage struct {
 	open     map[string]*helps.UsageReporter
 	recorded map[string]struct{}
 	ended    bool
+	calls    *childResponses
 }
 
 func newCallUsage(ctx context.Context, model string, selected *auth.Auth) *callUsage {
@@ -52,32 +53,32 @@ func detachedUsageContext(ctx context.Context, c *gin.Context) context.Context {
 	return context.WithValue(context.WithoutCancel(ctx), "gin", ginContextOutlivingRequest)
 }
 
-func (u *callUsage) observe(event []byte) {
+func (u *callUsage) observe(event []byte) (refused error) {
 	if u == nil || (!bytes.Contains(event, responseDoneMarker) && !bytes.Contains(event, responseCreatedMarker)) {
-		return
+		return nil
 	}
 	event = bytes.Clone(event)
 	root := ojson.ParseBytes(event)
 	eventType := root.Get("type").String()
 	if eventType != "response.created" && eventType != "response.done" {
-		return
+		return nil
 	}
 	responseID := root.Get("response.id").String()
 
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if _, done := u.recorded[responseID]; done && responseID != "" {
-		return
+		return u.calls.refusal()
 	}
 	reporter := u.open[responseID]
 	if eventType == "response.created" {
 		if reporter == nil && !u.ended {
-			u.open[responseID] = helps.NewUsageReporter(u.ctx, "codex", u.model, u.selected)
+			u.open[responseID] = helps.NewUsageReporter(u.calls.started(u.ctx, responseID), "codex", u.model, u.selected)
 		}
-		return
+		return u.calls.refusal()
 	}
 	if reporter == nil {
-		reporter = helps.NewUsageReporter(u.ctx, "codex", u.model, u.selected)
+		reporter = helps.NewUsageReporter(u.calls.started(u.ctx, responseID), "codex", u.model, u.selected)
 	}
 	delete(u.open, responseID)
 	u.recorded[responseID] = struct{}{}
@@ -85,9 +86,11 @@ func (u *callUsage) observe(event []byte) {
 	detail, _ := helps.ParseCodexUsage(event)
 	if root.Get("response.status").String() == "failed" {
 		reporter.PublishFailureWithDetail(u.ctx, detail, realtimeResponseError(root))
-		return
+	} else {
+		reporter.Publish(u.ctx, detail)
 	}
-	reporter.Publish(u.ctx, detail)
+	u.calls.done(u.ctx, responseID)
+	return u.calls.refusal()
 }
 
 func (u *callUsage) end() bool {
@@ -102,6 +105,7 @@ func (u *callUsage) end() bool {
 		delete(u.open, responseID)
 		u.recorded[responseID] = struct{}{}
 	}
+	u.calls.end()
 	return len(u.recorded) > 0
 }
 
@@ -139,7 +143,7 @@ func (o *observedEvent) Write(chunk []byte) (int, error) {
 	return o.Buffer.Write(chunk)
 }
 
-func copyObservedWebsocket(destination, source *websocket.Conn, observe func([]byte)) error {
+func copyObservedWebsocket(destination, source *websocket.Conn, observe func([]byte) error) error {
 	var event observedEvent
 	for {
 		messageType, reader, errReader := source.NextReader()
@@ -158,9 +162,12 @@ func copyObservedWebsocket(destination, source *websocket.Conn, observe func([]b
 		if errForward != nil {
 			readRestForUsage(observed)
 		}
-		observe(event.Bytes())
+		errRefused := observe(event.Bytes())
 		if errForward != nil {
 			return errForward
+		}
+		if errRefused != nil {
+			return refuseTheNextResponse(destination, errRefused)
 		}
 	}
 }

@@ -16,7 +16,13 @@ type ChildBudget interface {
 
 type childBudgetHolder struct{ budget ChildBudget }
 
-func (m *Manager) SetChildBudget(budget ChildBudget) { m.childBudget.Store(&childBudgetHolder{budget}) }
+func (m *Manager) SetChildBudget(budget ChildBudget) {
+	if budget == nil {
+		m.childBudget.Store(nil)
+		return
+	}
+	m.childBudget.Store(&childBudgetHolder{budget})
+}
 
 type ChildCall struct {
 	id      string
@@ -58,6 +64,8 @@ func childCallFrom(ctx context.Context) *ChildCall {
 	call, _ := ctx.Value(childCallContextKey{}).(*ChildCall)
 	return call
 }
+
+func EndChildCall(ctx context.Context) { childCallFrom(ctx).End() }
 
 func (c *ChildCall) End() {
 	if c == nil {
@@ -108,6 +116,11 @@ func (m *Manager) admitChild(ctx context.Context, providers []string) error {
 		return denied
 	}
 	return nil
+}
+
+func (m *Manager) AdmitChildsNextCall(ctx context.Context, provider string) (next context.Context, err error) {
+	next, _ = WithChildCall(ctx, ChildFromContext(ctx))
+	return next, m.admitChild(next, []string{provider})
 }
 
 func canonicalProviders(providers []string) []string {

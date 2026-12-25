@@ -3,6 +3,8 @@ package keybudget
 import (
 	"context"
 	"crypto/sha256"
+	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -263,4 +265,53 @@ func TestTheNextCallWaitsForEveryCallThatEnded(t *testing.T) {
 		}()
 		b.wantRefused("the slow report is in")
 	})
+}
+
+func TestAChildWhoseKeyEndedIsRefusedAlsoBelowItsCap(t *testing.T) {
+	for want, change := range map[string]func(b *capBench, child *Child){
+		"child_key_ended":   func(_ *capBench, child *Child) { child.Ended = true },
+		"child_key_unknown": func(b *capBench, _ *Child) { b.children.SetParents(nil) },
+	} {
+		b := newCapBench(t, nil)
+		child := Child{ID: "child-1", Parent: "agents", ExpiresAt: testNow.Add(time.Hour)}
+		change(b, &child)
+		if _, err := b.children.Put(child, sha256.Sum256([]byte("child-1")), testNow); err != nil {
+			t.Fatal(err)
+		}
+		if _, denied := b.admit("claude"); denied == nil || denied.ErrorCode() != want {
+			t.Errorf("%v, want %s", denied, want)
+		}
+		if b.refused() != 0 || len(b.cap.underWay) != 0 {
+			t.Errorf("%s: %d refusals counted, %d children with calls under way", want, b.refused(), len(b.cap.underWay))
+		}
+	}
+	b := newCapBench(t, nil)
+	if _, denied := b.cap.AdmitChild(t.Context(), "child-1", "agents", nil, testNow.Add(time.Hour)); denied == nil || denied.ErrorCode() != "child_key_ended" {
+		t.Errorf("an expired key: %v", denied)
+	}
+}
+
+func TestOnlyARefusalForRunningCallsNamesThem(t *testing.T) {
+	b := newCapBench(t, new(0.8))
+	for range 8 {
+		b.spend(0.1)
+	}
+	_, atTheCap := b.admit("claude")
+	b = newCapBench(t, new(0.2))
+	b.wantServed("the first")
+	_, whileItRuns := b.admit("claude")
+	for denied, namesThem := range map[*auth.ChildKeyDenied]bool{atTheCap: false, whileItRuns: true} {
+		if denied == nil || strings.Contains(denied.Error(), "running calls") != namesThem {
+			t.Errorf("%v, want its running calls named: %v", denied, namesThem)
+		}
+	}
+}
+
+func TestAChildWithAnImmenseCapIsServed(t *testing.T) {
+	for _, capUSD := range []float64{9_007_199_254_740_991, math.MaxFloat64} {
+		b := newCapBench(t, &capUSD)
+		b.spend(5)
+		b.wantServed("far below the cap")
+		b.wantServed("a second one beside it")
+	}
 }

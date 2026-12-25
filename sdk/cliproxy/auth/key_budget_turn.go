@@ -20,7 +20,7 @@ type BudgetTurn struct {
 	loginID string
 	view    View
 	closed  bool
-	calls  childTurns
+	calls   childTurns
 
 	askedModel, servedModel string
 }

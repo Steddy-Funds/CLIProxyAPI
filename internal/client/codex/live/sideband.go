@@ -482,6 +482,9 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 		}
 	}
 
+	reporter.LeavesTheReportToOthers()
+	session.usage.goesOnWithTheCallOf(ctx)
+
 	closeUpstream := websocketCloseFunc("upstream", upstream)
 	if selection != nil {
 		if errBind := selection.Bind(closeUpstream); errBind != nil {
@@ -639,7 +642,7 @@ func websocketCloseFunc(name string, conn *websocket.Conn) func() error {
 	}
 }
 
-func relayWebsockets(downstream, upstream *websocket.Conn, observeUpstream func([]byte)) error {
+func relayWebsockets(downstream, upstream *websocket.Conn, observeUpstream func([]byte) error) error {
 	results := make(chan error, 2)
 	go func() { results <- copyWebsocket(upstream, downstream) }()
 	go func() { results <- copyObservedWebsocket(downstream, upstream, observeUpstream) }()

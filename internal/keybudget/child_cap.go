@@ -36,6 +36,12 @@ func NewChildCap(children Children, ledger Ledger, afterBooked func(reached func
 
 func (c *ChildCap) AdmitChild(ctx context.Context, childID, parent string, providers []string, now time.Time) (end func(), denied *auth.ChildKeyDenied) {
 	c.waitUntilEndedCallsAreBooked(ctx, childID)
+	switch c.children.State(childID, now) {
+	case ChildUnknown:
+		return nil, auth.NewChildKeyUnknown()
+	case ChildEnded:
+		return nil, auth.NewChildKeyEnded()
+	}
 	expected := c.expectedMicros(parent, providers, now)
 
 	c.mu.Lock()
@@ -47,12 +53,13 @@ func (c *ChildCap) AdmitChild(ctx context.Context, childID, parent string, provi
 	usedUSD, capUSD := c.children.Spent(childID)
 	if capUSD != nil && microsOf(usedUSD)+calls.micros >= microsOf(*capUSD) {
 		c.children.Refused(childID, now)
-		return nil, auth.NewChildKeySpent(usedUSD, *capUSD)
+		runningCallsMayUseTheRest := microsOf(usedUSD) < microsOf(*capUSD)
+		return nil, auth.NewChildKeySpent(usedUSD, *capUSD, runningCallsMayUseTheRest)
 	}
 	c.underWay[childID] = calls
 	calls.count++
 	calls.micros += expected
-	return func() { c.end(ctx, childID, calls, expected) }, nil
+	return sync.OnceFunc(func() { c.end(ctx, childID, calls, expected) }), nil
 }
 
 func (c *ChildCap) end(ctx context.Context, childID string, calls *childCalls, expected int64) {
@@ -113,4 +120,10 @@ func (c *ChildCap) expectedMicros(parent string, providers []string, now time.Ti
 	return microsOf(usd)
 }
 
-func microsOf(usd float64) int64 { return int64(math.Round(usd * 1e6)) }
+func microsOf(usd float64) int64 {
+	micros := math.Round(usd * 1e6)
+	if micros >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(micros)
+}

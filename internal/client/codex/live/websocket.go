@@ -190,7 +190,9 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		return
 	}
 	closeHandshakeBody(handshakeResponse, "direct websocket handshake")
-	responses := newCallUsage(ctx, selectionModel, selected)
+	reporter.LeavesTheReportToOthers()
+	responses := newCallUsage(ctx, selectionModel, selected).heldToTheChildsCap(h.authManager)
+	responses.goesOnWithTheCallOf(ctx)
 	errSessionEnd := errRealtimeNotRelayed
 	defer func() {
 		if !responses.end() {

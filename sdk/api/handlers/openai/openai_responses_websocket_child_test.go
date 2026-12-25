@@ -25,7 +25,7 @@ func (c *turnCap) AdmitChild(context.Context, string, string, []string, time.Tim
 	defer c.mu.Unlock()
 	c.asked++
 	if c.spent {
-		return nil, coreauth.NewChildKeySpent(3, 2)
+		return nil, coreauth.NewChildKeySpent(3, 2, false)
 	}
 	c.underWay++
 	return func() {
