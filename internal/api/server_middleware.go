@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/safemode"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
@@ -500,6 +501,14 @@ type settleFunc func(c *gin.Context) bool
 
 func (f settleFunc) run(c *gin.Context) bool { return f == nil || f(c) }
 
+const childCallKey = "childCall"
+
+func endChildCall(c *gin.Context) {
+	if call, ok := c.Get(childCallKey); ok {
+		call.(*coreauth.ChildCall).End()
+	}
+}
+
 func (s *Server) settleBudgetKey(c *gin.Context) bool {
 	settled := s.keyBudgets.Settle(c.GetString("userApiKey"), c.Request.Header, nil)
 	if settled.Control && !budgets.Allowed(c.FullPath()) {
@@ -509,6 +518,11 @@ func (s *Server) settleBudgetKey(c *gin.Context) bool {
 	}
 	if settled.Key != "" {
 		c.Request = c.Request.WithContext(coreauth.WithBudgetKey(c.Request.Context(), settled.Key))
+	}
+	if childID := c.GetStringMapString("accessMetadata")[keybudget.ChildKeyMetadata]; childID != "" {
+		ctx, call := coreauth.WithChildCall(c.Request.Context(), childID)
+		c.Request = c.Request.WithContext(ctx)
+		c.Set(childCallKey, call)
 	}
 	return true
 }
@@ -520,6 +534,9 @@ func (s *Server) settleWebsocketTurn(ctx context.Context, principal string, head
 	}
 	if settled.Key != "" && settled.Key != coreauth.BudgetKeyFromContext(ctx) {
 		ctx = coreauth.WithBudgetKey(ctx, settled.Key)
+	}
+	if childID := coreauth.ChildFromContext(ctx); childID != "" {
+		ctx, _ = coreauth.WithChildCall(ctx, childID)
 	}
 	return ctx, nil
 }
@@ -540,6 +557,7 @@ func closeUnconsumedRequestOnAbort(c *gin.Context) {
 
 func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool, settle settleFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		defer endChildCall(c)
 		if manager == nil {
 			if !settle.run(c) {
 				return
@@ -577,6 +595,10 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool, settle
 		}
 
 		closeUnconsumedRequestOnAbort(c)
+		if _, written := coreauth.WriteGatewayRefusal(c.Writer, c.Request, err); written {
+			c.Abort()
+			return
+		}
 		statusCode := err.HTTPStatusCode()
 		if statusCode >= http.StatusInternalServerError {
 			log.Errorf("authentication middleware error: %v", err)

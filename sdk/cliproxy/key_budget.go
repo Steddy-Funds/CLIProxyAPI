@@ -61,6 +61,8 @@ func (s *Service) startKeyBudgetGate() {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.stopKeyBudgetGate = cancel
 	s.coreManager.SetKeyBudget(s.keyBudgetGate)
+	parts := s.keyBudgets.Neighbours()
+	s.coreManager.SetChildBudget(keybudget.NewChildCap(parts.Children, parts.Ledger, s.usageMgr().AfterPublished))
 	go s.keyBudgetGate.Run(ctx)
 	go s.keyBudgetControl.Run(ctx, time.Now)
 	go s.keyBudgetFeed.Run(ctx)

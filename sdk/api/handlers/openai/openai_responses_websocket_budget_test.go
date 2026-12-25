@@ -85,6 +85,11 @@ const (
 
 func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 	t.Helper()
+	return steeredGatewayOf(t, func(*OpenAIResponsesAPIHandler) {}, logins...)
+}
+
+func steeredGatewayOf(t *testing.T, prepare func(*OpenAIResponsesAPIHandler), logins ...string) *steeredGateway {
+	t.Helper()
 	g := &steeredGateway{t: t, budget: &turnBudget{}, model: steeredModel, finish: make(chan struct{}, 16)}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -137,6 +142,7 @@ func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 	h.SettleBudgetKey = func(ctx context.Context, _ string, _ http.Header, frame []byte) (context.Context, error) {
 		return coreauth.WithBudgetKey(ctx, ojson.GetBytes(frame, "client_metadata.name").String()), nil
 	}
+	prepare(h)
 	router := gin.New()
 	router.GET("/v1/responses", func(c *gin.Context) {
 		c.Request = c.Request.WithContext(coreauth.WithBudgetKey(c.Request.Context(), "main"))
