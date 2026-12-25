@@ -382,8 +382,8 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 
 	if len(providers) == 0 {
 		if h != nil {
-			if off, routeGoesOn := h.AuthManager.LoginsOffForUnroutable(resolvedModelName); routeGoesOn {
-				return off.Providers, resolvedModelName, nil
+			if off, routeGoesOnFrom := h.AuthManager.LoginsOffForUnroutable(resolvedModelName); len(routeGoesOnFrom) > 0 {
+				return routeGoesOnFrom, resolvedModelName, nil
 			} else if off != nil {
 				return nil, "", &interfaces.ErrorMessage{StatusCode: off.StatusCode(), Error: off}
 			}

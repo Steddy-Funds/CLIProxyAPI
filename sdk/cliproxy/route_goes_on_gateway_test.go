@@ -102,7 +102,11 @@ func TestEveryModelOnTheRouteSwitchedOff(t *testing.T) {
 	t.Parallel()
 	eachBudgetsBlock(t, func(t *testing.T, budgets bool) {
 		upstream, _ := fakeUpstream(t)
-		g := routedGateway(t, upstream, budgets, "claude", "codex").startServing(t, "house-model")
+		files := routedGateway(t, upstream, budgets, "claude", "codex")
+		if budgets {
+			files.edit(t, "{name: agent, mode: free, ", "{name: agent, mode: spare, ")
+		}
+		g := files.startServing(t, "house-model")
 		check := func(call pathCall, wantStatus int, errorType string) {
 			t.Helper()
 			status, header, body := g.answer(call.path, "client-agent", call.body)
@@ -164,4 +168,20 @@ func TestNoCallFailsWhileTheRoutesFirstLoginIsSwitchedOffAndOn(t *testing.T) {
 	}
 	g.switchInTheDashboard(password, "claude-anna@example.com.json", false)
 	eventually(t, "Claude is first again", servedByClaude, g.log.String)
+	switched := make(chan struct{})
+	go func() {
+		defer close(switched)
+		for range 5 {
+			g.switchInTheDashboard(password, "claude-anna@example.com.json", true)
+			g.switchInTheDashboard(password, "claude-anna@example.com.json", false)
+		}
+	}()
+	for switching := true; switching; {
+		servedByClaude()
+		select {
+		case <-switched:
+			switching = false
+		default:
+		}
+	}
 }

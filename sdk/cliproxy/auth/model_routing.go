@@ -84,6 +84,12 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 		}
 		m.addModelToPlan(&plan, model, registered, target.Providers)
 	}
+	switchedOn := slices.DeleteFunc(slices.Clone(plan.steps), func(step modelRouteStep) bool {
+		return m.everyLoginOff(ctx, []modelRouteStep{step}, opts) != nil
+	})
+	if len(switchedOn) > 0 {
+		plan.steps = switchedOn
+	}
 	return plan, len(plan.steps) != 0
 }
 

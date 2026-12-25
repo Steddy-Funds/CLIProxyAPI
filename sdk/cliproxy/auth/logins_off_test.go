@@ -110,15 +110,19 @@ func TestLoginsOffIsSaidOnlyWhenEveryLoginIsSwitchedOffByHand(t *testing.T) {
 				prepare(r)
 			}
 			var got []string
-			refusal, routeGoesOn := r.manager.LoginsOffForUnroutable(test.model)
+			refusal, goesOnFrom := r.manager.LoginsOffForUnroutable(test.model)
 			if refusal != nil {
 				got = refusal.Providers
 			}
 			if !slices.Equal(got, test.want) {
 				t.Errorf("switched off: %v, want %v", got, test.want)
 			}
-			if want := len(test.want) > 0 && len(test.fallbacks) > 0; routeGoesOn != want {
-				t.Errorf("the route goes on: %t, want %t", routeGoesOn, want)
+			var wantFrom []string
+			if len(test.fallbacks) > 0 {
+				wantFrom = test.want
+			}
+			if !slices.Equal(goesOnFrom, wantFrom) {
+				t.Errorf("the route goes on from %v, want %v", goesOnFrom, wantFrom)
 			}
 		})
 	}
@@ -183,6 +187,71 @@ func TestARouteGoesPastModelsWhoseLoginsAreSwitchedOff(t *testing.T) {
 	}
 }
 
+func TestARouteGoesOnWhileItsFirstLoginIsJustBackOn(t *testing.T) {
+	r := newModelRouteTest(t, budgetModel, codexModel)
+	r.loginAs("one", "claude", nil)
+	r.loginAs("two", "codex", nil)
+	registry.GetGlobalRegistry().UnregisterClient("one")
+	off, goesOnFrom := r.manager.LoginsOffForUnroutable(budgetModel)
+	if off != nil || !slices.Equal(goesOnFrom, []string{"claude"}) {
+		t.Fatalf("%v %v", off, goesOnFrom)
+	}
+	_, err := r.manager.Execute(context.Background(), goesOnFrom, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
+	if err != nil || r.lastLogin() != "two" {
+		t.Errorf("%v %v", r.calls, err)
+	}
+}
+
+func TestTheBudgetIsNotAskedAboutSwitchedOffLogins(t *testing.T) {
+	request := cliproxyexecutor.Request{Model: budgetModel}
+	calls := map[string]func(*modelRouteTest, cliproxyexecutor.Options) error{
+		"execute": func(r *modelRouteTest, opts cliproxyexecutor.Options) error {
+			_, err := executeOnClaude(r, request, opts)
+			return err
+		},
+		"stream": func(r *modelRouteTest, opts cliproxyexecutor.Options) error {
+			_, err := streamOnClaude(r, request, opts)
+			return err
+		},
+	}
+	pinned := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: "one"}}
+	for name, test := range map[string]struct {
+		claudeOff, codexOff bool
+		opts                cliproxyexecutor.Options
+		off                 []string
+		asked               [][]string
+	}{
+		"both are off":                           {claudeOff: true, codexOff: true, off: []string{"claude", "codex"}},
+		"both are off, and the route is skipped": {claudeOff: true, codexOff: true, opts: pinned, off: []string{"claude"}},
+		"the first is off":                       {claudeOff: true, asked: [][]string{{"codex"}}},
+		"the second is off":                      {codexOff: true, asked: [][]string{{"claude"}}},
+		"both are on":                            {asked: [][]string{{"claude", "codex"}}},
+	} {
+		for how, call := range calls {
+			t.Run(name+", "+how, func(t *testing.T) {
+				r := newModelRouteTest(t, budgetModel, codexModel)
+				add := map[bool]func(string, string, func(*Auth)){true: r.switchedOff, false: r.loginAs}
+				add[test.claudeOff]("one", "claude", nil)
+				add[test.codexOff]("two", "codex", nil)
+				budget := &managerBudget{whole: true}
+				r.manager.SetKeyBudget(budget)
+				err := call(r, test.opts)
+				r.wantCalls()
+				if !slices.EqualFunc(budget.asked, test.asked, slices.Equal[[]string]) {
+					t.Errorf("asked about %v, want %v", budget.asked, test.asked)
+				}
+				var off []string
+				if refusal, ok := errors.AsType[*LoginsOff](err); ok {
+					off = refusal.Providers
+				}
+				if _, denied := errors.AsType[*BudgetDenied](err); denied == (test.off != nil) || !slices.Equal(off, test.off) {
+					t.Errorf("%v, want %v switched off", err, test.off)
+				}
+			})
+		}
+	}
+}
+
 func TestLoginsOffNamesTheProvidersAndNoLogin(t *testing.T) {
 	for want, providers := range map[string][]string{
 		"every Claude login":                        {"claude"},
@@ -217,6 +286,9 @@ func TestADirectSelectionSaysThatEveryLoginIsOff(t *testing.T) {
 			r := newModelRouteTest(t, "unrouted")
 			r.switchedOff("one", "codex", nil)
 			test.setup(r)
+			if test.off {
+				r.manager.SetKeyBudget(&managerBudget{whole: true})
+			}
 			_, err := r.manager.SelectAuthByKind(context.Background(), "codex", test.model, AuthKindOAuth, cliproxyexecutor.Options{})
 			if err == nil {
 				t.Fatal("a login was selected")

@@ -472,20 +472,21 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 // Execute performs a non-streaming execution, optionally following a configured model route.
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
-	if routed {
-		providers = plan.providers()
+	steps := plan.steps
+	if !routed {
+		steps = stepsOf(providers, req.Model)
 	}
-	ctx, budget, err := m.admitToBudget(ctx, providers)
+	ctx, budget, err := m.admitStepsToBudget(ctx, steps, opts)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 	defer func() { budget.finish(err) }()
 	if routed {
 		resp, err = m.executeRouted(ctx, plan, req, opts)
-		return resp, m.whyNoLogin(ctx, err, plan.steps, opts)
+		return resp, m.whyNoLogin(ctx, err, steps, opts)
 	}
 	resp, err = m.executeDirect(ctx, providers, req, opts)
-	return resp, m.whyNoLogin(ctx, err, stepsOf(providers, req.Model), opts)
+	return resp, m.whyNoLogin(ctx, err, steps, opts)
 }
 
 func (m *Manager) executeDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -794,20 +795,21 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 // ExecuteStream can follow a configured model route until a stream is committed.
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
 	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
-	if routed {
-		providers = plan.providers()
+	steps := plan.steps
+	if !routed {
+		steps = stepsOf(providers, req.Model)
 	}
-	ctx, budget, err := m.admitToBudget(ctx, providers)
+	ctx, budget, err := m.admitStepsToBudget(ctx, steps, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { result = budget.finishWithStream(ctx, result, err) }()
 	if routed {
 		result, err = m.executeRoutedStream(ctx, plan, req, opts)
-		return result, m.whyNoLogin(ctx, err, plan.steps, opts)
+		return result, m.whyNoLogin(ctx, err, steps, opts)
 	}
 	result, err = m.executeStreamDirect(ctx, providers, req, opts)
-	return result, m.whyNoLogin(ctx, err, stepsOf(providers, req.Model), opts)
+	return result, m.whyNoLogin(ctx, err, steps, opts)
 }
 
 func (m *Manager) executeStreamDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
