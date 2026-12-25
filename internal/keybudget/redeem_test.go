@@ -202,6 +202,15 @@ func TestTheFreshReadDecides(t *testing.T) {
 		bench.refused()
 		bench.wantRedeemed("b serves")
 	})
+	t.Run("a week at 94% is no empty week, also when the 5 hours are out", func(t *testing.T) {
+		bench := newRedeemBench(t)
+		a := bench.fake.logins["a"]
+		a.used = 94
+		a.usage = strings.TrimSuffix(a.usageBody(), "}") + `,"five_hour":{"utilization":100,"resets_at":"` + hours(2).Format(time.RFC3339) + `"}}`
+		bench.fake.logins["b"].grant = ""
+		bench.refused()
+		bench.wantRedeemed("a is back within hours")
+	})
 	t.Run("a login that is out by its 5 hours has them again", func(t *testing.T) {
 		bench := newRedeemBench(t)
 		bench.poll(only("b", func(login *LoginLevels) {
@@ -253,6 +262,16 @@ func TestWhatChangesDuringTheLookCounts(t *testing.T) {
 			b.wantRedeemed(name)
 		})
 	}
+	t.Run("the grant ran out", func(t *testing.T) {
+		b := newRedeemBench(t)
+		b.fake.logins["a"].grantEnds, b.fake.logins["b"].grant = testNow.Add(5*time.Second), ""
+		b.fake.readsAs = func(http.ResponseWriter, string) bool {
+			b.at(testNow.Add(10 * time.Second))
+			return false
+		}
+		b.refused()
+		b.wantRedeemed("the grant ran out")
+	})
 }
 
 func TestAGrantIsUsedOnlyWhenItsEveryFieldAllowsIt(t *testing.T) {
@@ -434,6 +453,77 @@ func TestARestartAfterTheCallLearnsItsEndFromThePoll(t *testing.T) {
 	b.poll()
 	b.wantTold("after the restart", RedeemedAttempted, RedeemedWorked)
 	b.wantRedeemed("after the restart", "a")
+	b.at(testNow.Add(2 * time.Minute))
+	b.poll()
+	if got := b.clearedLogins(); !slices.Equal(got, []string{"auth-a"}) {
+		t.Errorf("cleared %v, want the refilled login once", got)
+	}
+}
+
+func TestAnEndThatWasntWrittenIsToldOnce(t *testing.T) {
+	b := newRedeemBench(t)
+	b.fake.answers = func(w http.ResponseWriter, r *http.Request, login *fakeLogin) {
+		b.failWrites(errors.New("the store is silent"))
+		b.fake.resets(w, r, login)
+	}
+	b.refused()
+	b.at(testNow.Add(5 * time.Minute))
+	b.poll()
+	b.wantRedeemed("the store broke during the call", "a")
+	b.wantTold("while its end isn't written", RedeemedAttempted)
+	if got := b.clearedLogins(); !slices.Equal(got, []string{"auth-a"}) {
+		t.Errorf("cleared %v, want the refilled login once", got)
+	}
+	b.restart()
+	b.failWrites(nil)
+	b.fake.logins["a"].used = 90
+	b.at(testNow.Add(3 * time.Hour))
+	b.poll()
+	b.at(testNow.Add(4 * time.Hour))
+	b.poll()
+	b.wantTold("once it is written", RedeemedAttempted, RedeemedWorked)
+	if got := b.endsTold(); got != 1 {
+		t.Errorf("%d ends told, want one", got)
+	}
+}
+
+func TestAnOlderPollDoesntHideARefill(t *testing.T) {
+	b := newRedeemBench(t)
+	before := b.levels()
+	b.at(testNow.Add(2 * time.Second))
+	b.refused()
+	b.wantRedeemed("a nitro key found nothing", "a")
+	b.redeemer.SetLevels(before)
+	b.redeemer.tasks.Wait()
+	latest := b.published[len(b.published)-1]
+	if latest[0].Levels[0].Used != 0 || latest[1].Levels[0].Used != 97 {
+		t.Errorf("after a poll from before the redemption: %+v", latest)
+	}
+	b.poll(only("a", func(login *LoginLevels) { login.ReadAt, login.Levels = time.Time{}, nil }))
+	if latest = b.published[len(b.published)-1]; len(latest[0].Levels) != 0 {
+		t.Errorf("a login nobody could read shows %+v", latest[0])
+	}
+	b.poll()
+	b.at(testNow.Add(-time.Hour))
+	b.poll()
+	if latest = b.published[len(b.published)-1]; !latest[0].ReadAt.Equal(b.clock()) {
+		t.Errorf("a clock set back keeps a reading from %v", latest[0].ReadAt)
+	}
+}
+
+func TestATestCantCallARealAddress(t *testing.T) {
+	calls := 0
+	login := RedeemableLogin{Organization: "org-1", Do: func(context.Context, *http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("this never leaves")
+	}}
+	real := newClaudeResets("https://api.example.com")
+	if _, err := real.read(context.Background(), login, testNow); !errors.Is(err, errNotInATest) {
+		t.Errorf("a read: %v", err)
+	}
+	if end := real.redeem(context.Background(), login, "grant-1", "request-1"); end != "" || calls != 0 {
+		t.Errorf("a redemption ended %q after %d calls", end, calls)
+	}
 }
 
 func TestAStoreThatFailsMeansNoRedemption(t *testing.T) {
@@ -729,9 +819,10 @@ func TestARefillByHandIsClearedOnce(t *testing.T) {
 func TestTheStatusNamesTheLoginThatCantBeRedeemed(t *testing.T) {
 	b := newRedeemBench(t)
 	b.fake.logins["a"].organization = ""
-	b.poll(only("b", func(login *LoginLevels) { login.ReadAt = testNow.Add(-2 * time.Hour) }))
+	b.at(testNow.Add(2 * time.Hour))
+	b.poll(only("b", func(login *LoginLevels) { login.ReadAt = testNow }))
 	status := Status{Providers: []ProviderStatus{{Logins: []LoginStatus{{Index: "index-a"}, {Index: "index-b"}, {Index: "index-c"}}}}}
-	b.redeemer.Describe(&status, testNow)
+	b.redeemer.Describe(&status, b.clock())
 	encoded, err := json.Marshal(status.Providers[0].Logins)
 	if err != nil {
 		t.Fatal(err)

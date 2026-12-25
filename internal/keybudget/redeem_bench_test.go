@@ -192,6 +192,7 @@ func newRedeemBench(t *testing.T) *redeemBench {
 	b.restart()
 	t.Cleanup(b.stop)
 	b.poll()
+	b.published = nil
 	return b
 }
 
@@ -356,6 +357,24 @@ func (b *redeemBench) told() []string {
 		}
 	}
 	return told
+}
+
+func (b *redeemBench) endsTold() int {
+	b.feed.mu.Lock()
+	defer b.feed.mu.Unlock()
+	ends := 0
+	for _, event := range b.feed.events {
+		if event.Kind == EventRedemption && event.Reason != RedeemedAttempted {
+			ends++
+		}
+	}
+	return ends
+}
+
+func (b *redeemBench) failWrites(err error) {
+	b.kv.mu.Lock()
+	defer b.kv.mu.Unlock()
+	b.kv.setErr = err
 }
 
 func (b *redeemBench) wantTold(when string, reasons ...string) {
