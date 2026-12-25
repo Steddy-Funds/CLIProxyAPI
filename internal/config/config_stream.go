@@ -80,6 +80,7 @@ func validateConfigYAMLShape(root *yaml.Node) error {
 	if err := validateConfigAliasGraph(root); err != nil {
 		return err
 	}
+	root = withoutKeyBudgets(root)
 	var shape any
 	if !hasEncodedConfigKey(root) {
 		return root.Decode(&shape)
@@ -142,6 +143,7 @@ func validateConfigAliasGraph(root *yaml.Node) error {
 		nodes, bytes, depth int
 	}
 	seen := make(map[*yaml.Node]cost)
+	keyBudgets := keyBudgetNodes(root)
 	var addedNodes, addedBytes int
 	var visit func(*yaml.Node, int) (cost, error)
 	visit = func(node *yaml.Node, depth int) (cost, error) {
@@ -198,7 +200,7 @@ func validateConfigAliasGraph(root *yaml.Node) error {
 				if resolved := derefConfigNode(key); resolved.Kind == yaml.ScalarNode {
 					id = keyIdentity{kind: resolved.Kind, value: configScalarString(resolved)}
 				}
-				if previous, exists := keys[id]; exists {
+				if previous, exists := keys[id]; exists && !keyBudgets[node] {
 					return cost{}, fmt.Errorf("mapping key on line %d already defined at line %d", key.Line, previous)
 				}
 				keys[id] = key.Line

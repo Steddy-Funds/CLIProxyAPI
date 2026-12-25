@@ -44,6 +44,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.UsageHistory != newCfg.UsageHistory {
 		changes = append(changes, fmt.Sprintf("usage-history: %+v -> %+v", oldCfg.UsageHistory, newCfg.UsageHistory))
 	}
+	if !oldCfg.KeyBudgets.SameSettings(newCfg.KeyBudgets) {
+		changes = append(changes, "key-budgets: changed")
+	}
 	if oldCfg.KVStore.Disabled != newCfg.KVStore.Disabled {
 		changes = append(changes, fmt.Sprintf("kv-store.disabled: %t -> %t", oldCfg.KVStore.Disabled, newCfg.KVStore.Disabled))
 	}

@@ -408,6 +408,7 @@ func (e *AIStudioExecutor) consumeStream(
 		}
 		claudeInputTokens := helps.NewClaudeInputTokenState(opts.SourceFormat, body.toFormat, responseFormat, originalRequest)
 		var streamUsage helps.StreamUsageBuffer
+		reporter.TrackStreamUsage(&streamUsage)
 		streamUsage.SetRequestPayload(body.payload)
 		var relayFrames helps.RelaySSEBuffer
 		observeRelayPayloadsForUsage := func(payloads [][]byte) {

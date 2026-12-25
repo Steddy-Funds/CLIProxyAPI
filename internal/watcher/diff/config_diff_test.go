@@ -1065,3 +1065,16 @@ func TestBuildConfigChangeDetails_MetaConnectionPool(t *testing.T) {
 	expectContains(t, changes, `meta.connection-pool.idle-conn-timeout: "90s" -> "120s"`)
 	expectContains(t, changes, "meta.connection-pool.max-idle-conns-per-host: 2 -> 4")
 }
+
+func TestBuildConfigChangeDetailsKeyBudgets(t *testing.T) {
+	old := &config.Config{KeyBudgets: &config.KeyBudgetsConfig{Keys: []config.KeyBudgetKey{{Name: "swarm", Mode: "free"}}}}
+	changed := &config.Config{KeyBudgets: &config.KeyBudgetsConfig{Keys: []config.KeyBudgetKey{{Name: "swarm", Mode: "nitro"}}}}
+	for _, newCfg := range []*config.Config{changed, {}} {
+		if got := BuildConfigChangeDetails(old, newCfg); len(got) != 1 || got[0] != "key-budgets: changed" {
+			t.Errorf("changes = %q", got)
+		}
+	}
+	if got := BuildConfigChangeDetails(old, old.CloneForRuntime()); len(got) != 0 {
+		t.Errorf("no change, but %q", got)
+	}
+}

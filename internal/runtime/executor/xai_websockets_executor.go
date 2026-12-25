@@ -934,7 +934,14 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		}
 
 		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		reporter.TrackStreamUsage(&streamUsage)
+		upstreamCompleted := false
+		defer func() {
+			if terminateErr != nil && !upstreamCompleted {
+				reporter.PublishFailure(ctx, terminateErr)
+			}
+			reporter.PublishStreamEnd(ctx, true)
+		}()
 
 		// Validation ends the upstream attempt before downstream delivery or session reuse.
 		invalidatePatchAttempt := func() {
@@ -1029,7 +1036,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			}
 
 			for _, payload := range xaiNormalizeReasoningSummaryDataEvents(payload) {
-				if rawEventType := ojson.GetBytesNoCopy(payload, "type").String(); rawEventType == "response.output_item.done" || rawEventType == "response.completed" || rawEventType == "response.incomplete" || rawEventType == "response.done" {
+				if rawEventType := ojson.GetBytesNoCopy(payload, "type").String(); rawEventType == "response.output_item.done" || rawEventType == "response.completed" || rawEventType == "response.incomplete" || rawEventType == "response.failed" || rawEventType == "response.done" {
 					streamUsage.ObserveResponsesStream(payload)
 				}
 				prepared.applyPatch.RememberDispatcherEvent(payload)
@@ -1075,6 +1082,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 					case "response.output_item.done":
 						xaiCollectOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
 					case "response.completed":
+						upstreamCompleted = true
 						logXAIWebsocketTerminalResponse(executionSessionID, authID, wsURL, eventType, payload)
 						payload = xaiPatchCompletedOutput(payload, outputItemsByIndex, outputItemsFallback)
 						payload = xaiNormalizeReasoningSummaryData(payload)
@@ -1084,6 +1092,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 							recordedTranscript = true
 						}
 					case "response.done":
+						upstreamCompleted = true
 						logXAIWebsocketTerminalResponse(executionSessionID, authID, wsURL, eventType, payload)
 						if !warmupRequest && idMapper != nil && idMapper.state != nil && !recordedTranscript {
 							idMapper.state.recordTranscriptTurn(transcriptInput, payload, transcriptReset)

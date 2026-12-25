@@ -502,6 +502,9 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 	}) {
 		return false
 	}
+	if len(path) > 0 && path[0] == keyBudgetsSection {
+		return false
+	}
 	if isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) {
 		return false
 	}

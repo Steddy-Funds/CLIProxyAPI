@@ -1632,3 +1632,24 @@ plugins:
 #     switch-project: true
 #     switch-preview-model: true
 # antigravity-credits moved to oauth.providers.antigravity.antigravity-credits.
+
+# Count what every client key uses, in tokens and in dollars at API list price, and show it at
+# GET /v1/budgets. Without this block nothing is counted. See docs/key-budgets.md.
+# key-budgets:
+#   enforce: "off"
+#   timezone: "America/New_York"
+#   # {"version": 1, "names": {"<sha256 of a client key, lowercase hex>": "app"}}
+#   names-file: "/run/gateway/key-names.json"
+#   # The first key must be free or nitro.
+#   keys:
+#     - name: app
+#       mode: free
+#     - name: agent
+#       mode: free
+#       # What this key's sub-agents use counts on that key.
+#       subagents-as: swarm
+#     - name: swarm
+#       mode: free
+#     # May call nothing but /v1/budgets, and sees every key there.
+#     - name: budget-reader
+#       mode: control

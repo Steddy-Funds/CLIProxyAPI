@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagehistory"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher"
@@ -92,6 +93,11 @@ type Service struct {
 
 	// usageHistory records every login's usage limits. It is off without config.
 	usageHistory *usagehistory.Recorder
+
+	keyBudgets         *keybudget.Budgets
+	keyBudgetsCounting atomic.Bool
+	keyBudgetParts     []keyBudgetPart
+	keyBudgetRates     *keybudget.Learning
 
 	// kvStoreManaged tracks whether this service instance owns local KVStore lifecycle.
 	kvStoreManaged atomic.Bool

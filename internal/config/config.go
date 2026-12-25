@@ -140,6 +140,8 @@ type Config struct {
 	// ModelRouting optionally orders providers and fallback models before credential selection.
 	ModelRouting ModelRoutingConfig `yaml:"model-routing" json:"model-routing,omitzero"`
 
+	KeyBudgets *KeyBudgetsConfig `yaml:"key-budgets,omitempty" json:"-"`
+
 	// WebsocketAuth enables or disables authentication for the WebSocket API.
 	WebsocketAuth bool `yaml:"ws-auth" json:"ws-auth"`
 

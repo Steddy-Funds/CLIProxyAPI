@@ -402,16 +402,26 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 			log.Errorf("response body close error: %v", errClose)
 		}
 	}()
+	var streamUsage helps.StreamUsageBuffer
+	reporter.TrackStreamUsage(&streamUsage)
+	observeCutOffStream := func(partial []byte) {
+		if upstreamStream {
+			for line := range bytes.SplitSeq(partial, []byte("\n")) {
+				streamUsage.ObserveClaudeStream(line)
+			}
+		}
+	}
 	data, err := io.ReadAll(decodedBody)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if err != nil {
+		observeCutOffStream(data)
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, err)
 	}
-	var streamUsage helps.StreamUsageBuffer
 	threadMessageID := ""
 	if upstreamStream {
 		if errValidate := validateClaudeStreamingResponse(data); errValidate != nil {
+			observeCutOffStream(data)
 			helps.RecordAPIResponseError(ctx, e.cfg, errValidate)
 			return resp, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errValidate)
 		}
@@ -462,6 +472,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		commitClaudeContinuity(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))
 		e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
 		reporter.ObserveResponseModel(data)
+		streamUsage.Observe(helps.ParseClaudeUsage(data), true)
 		var errRestore error
 		data, errRestore = restoreClaudeOAuthToolNamesFromResponse(data, oauthToolNamesReverseMap)
 		if errRestore != nil {
@@ -500,7 +511,9 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
 	if upstreamStream {
-		streamUsage.Publish(ctx, reporter)
+		if !streamUsage.Publish(ctx, reporter) {
+			reporter.EnsurePublished(ctx)
+		}
 	} else {
 		reporter.Publish(ctx, helps.ParseClaudeUsage(data))
 	}

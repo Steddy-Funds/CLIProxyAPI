@@ -534,6 +534,20 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 	if result == nil {
 		return "", nil
 	}
+	namesRequest := c != nil && c.Request != nil && updateRequestContext
+	if h.SettleBudgetKey != nil {
+		callCtx := sourceReq.Context()
+		if namesRequest {
+			callCtx = c.Request.Context()
+		}
+		settledCtx, errSettle := h.SettleBudgetKey(callCtx, result.Principal, sourceReq.Header, payload)
+		if errSettle != nil {
+			return "", &interfaces.ErrorMessage{StatusCode: http.StatusForbidden, Error: errSettle}
+		}
+		if namesRequest && settledCtx != callCtx {
+			c.Request = c.Request.WithContext(settledCtx)
+		}
+	}
 	if c != nil && updateRequestContext {
 		c.Set("userApiKey", result.Principal)
 		c.Set(handlers.WebsocketCallerScopeKey, session.CallerScope(result.Principal))
