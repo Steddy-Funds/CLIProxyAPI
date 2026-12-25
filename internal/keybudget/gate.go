@@ -518,21 +518,25 @@ func (g *Gate) reserve(p *provider, b *book, who standing, name string) func() {
 
 func (g *Gate) Release(view auth.View) { view.End() }
 
-func (g *Gate) HoldsInForce(name string, now time.Time) (inForce bool) {
+func (g *Gate) HoldsInForce(name string, now time.Time) bool {
+	return g.bookSays(name, now, func(b *book) bool { return b.enforcing && b.known && len(b.guarantees) > 0 })
+}
+
+func (g *Gate) Enforcing(name string, now time.Time) bool {
+	return g.bookSays(name, now, func(b *book) bool { return b.enforcing })
+}
+
+func (g *Gate) bookSays(name string, now time.Time, says func(*book) bool) (yes bool) {
 	defer func() {
 		if err := recover(); err != nil {
-			log.WithField("panic", err).Error("key budgets: holds unknown")
-			inForce = false
+			log.WithField("panic", err).Error("key budgets: the provider's book can't be read")
+			yes = false
 		}
 	}()
 	g.mu.Lock()
 	enforces := g.policy.enforces()
 	g.mu.Unlock()
-	if !enforces {
-		return false
-	}
-	b := g.read(providerName(name), now)
-	return b.enforcing && b.known && len(b.guarantees) > 0
+	return enforces && says(g.read(providerName(name), now))
 }
 
 func (g *Gate) Pot(name string, now time.Time) PotState {

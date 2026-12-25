@@ -316,6 +316,44 @@ func TestBrokenPartsServeEveryKeyButSpare(t *testing.T) {
 	}
 }
 
+func TestEnforcingAsksForNoGuarantee(t *testing.T) {
+	for name, test := range map[string]struct {
+		enforce              string
+		noBlock, ready, want bool
+	}{
+		"no block":                          {noBlock: true, ready: true},
+		"off":                               {enforce: config.KeyBudgetEnforceOff, ready: true},
+		"on":                                {enforce: config.KeyBudgetEnforceOn, want: true},
+		"when ready, before the check":      {enforce: config.KeyBudgetEnforceWhenReady},
+		"when ready, once the check passed": {enforce: config.KeyBudgetEnforceWhenReady, ready: true, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bench := newGateBench(gateKey("swarm", "limited"))
+			bench.block.Enforce = test.enforce
+			bench.rates.ready = map[string]bool{"claude": test.ready}
+			block := &bench.block
+			if test.noBlock {
+				block = nil
+			}
+			bench.gate.SetConfig(block)
+			bench.read(gateNoon, halfUsed("a", "claude"))
+			if got := bench.gate.Enforcing("claude", gateNoon); got != test.want {
+				t.Errorf("enforcing: %t, want %t", got, test.want)
+			}
+			if bench.gate.Enforcing("codex", gateNoon) != (test.enforce == config.KeyBudgetEnforceOn) {
+				t.Error("codex follows claude's check")
+			}
+			if bench.gate.HoldsInForce("claude", gateNoon) {
+				t.Error("holds without a guarantee")
+			}
+			bench.ledger.panics = true
+			if later := gateNoon.Add(time.Hour); bench.gate.Enforcing("claude", later) {
+				t.Error("enforcing on a book that can't be read")
+			}
+		})
+	}
+}
+
 func TestChangesThatPanicServeTheLimitedKeyAndLeaveTheHolds(t *testing.T) {
 	bench := newGateBench(gateKey("prod", "free", "claude", 110.0, 0.0), gateKey("swarm", "limited"), gateKey("visitor", "free"), gateKey("long", "spare"))
 	bench.read(gateNoon, halfUsed("a", "claude"), halfUsed("b", "claude"))
