@@ -22,7 +22,7 @@ const keyBudgetsGood = `key-budgets:
       mode: free
       guarantee:
         claude: {usd-per-day: 30, usd-per-week: 90}
-    - {name: swarm, mode: limited}
+    - {name: swarm, mode: limited, may-have-children: true}
     - {name: person, mode: free, subagents-as: swarm}
 `
 
@@ -54,7 +54,8 @@ func TestKeyBudgetsDefaults(t *testing.T) {
 		block.CacheReadWeight != 1 || block.NamesFile != DefaultKeyBudgetNamesFile {
 		t.Errorf("defaults: %+v", block)
 	}
-	if len(block.Keys) != 3 || block.Keys[0].Guarantee["claude"].USDPerWeek != 90 || block.Keys[2].SubagentsAs != "swarm" {
+	if len(block.Keys) != 3 || block.Keys[0].Guarantee["claude"].USDPerWeek != 90 || block.Keys[2].SubagentsAs != "swarm" ||
+		block.Keys[0].MayHaveChildren || !block.Keys[1].MayHaveChildren {
 		t.Errorf("keys: %+v", block.Keys)
 	}
 	if price := block.Prices["example-model"]; price.Output == nil || *price.Output != 15 || price.CacheRead != nil {
@@ -112,6 +113,9 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 		"subagents itself":       "{keys: [{name: product, mode: free, subagents-as: product}]}",
 		"subagents chained":      "{" + first + ", {name: a, mode: free, subagents-as: b}, {name: b, mode: free, subagents-as: product}]}",
 		"subagents control":      "{" + first + ", {name: a, mode: free, subagents-as: b}, {name: b, mode: control}]}",
+		"control has children":   "{" + first + ", {name: a, mode: control, may-have-children: true}]}",
+		"unnamed keys' children": "{" + first + ", {name: other, mode: free, may-have-children: true}]}",
+		"children neither way":   "{keys: [{name: product, mode: free, may-have-children: " + secret + "}]}",
 		"control has subagents":  "{" + first + ", {name: a, mode: control, subagents-as: product}]}",
 	} {
 		t.Run(name, func(t *testing.T) {

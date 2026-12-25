@@ -141,6 +141,7 @@ func (s *Service) Run(ctx context.Context) error {
 	// handlers no longer depend on legacy clients; pass nil slice initially
 	s.usageHistory = s.newUsageHistory()
 	s.keyBudgets = s.newKeyBudgets()
+	s.accessManager.SetFirst(s.keyBudgets.ChildAccess())
 	s.applyKeyBudgetsConfig(cfg)
 	s.startKeyBudgetRates()
 	serverOptions := append([]api.ServerOption{api.WithUsageHistory(s.usageHistory), api.WithKeyBudgets(s.keyBudgets), api.WithKeyBudgetChanges(s.keyBudgetControl, s.keyBudgetFeed)}, s.serverOptions...)

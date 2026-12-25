@@ -260,6 +260,7 @@ type Manager struct {
 	hook                      *hookChain
 	resultPolicy              atomic.Pointer[resultPolicyHolder]
 	keyBudget                 atomic.Pointer[keyBudgetHolder]
+	childBudget               atomic.Pointer[childBudgetHolder]
 	refilledAt                map[string]time.Time
 	mu                        sync.RWMutex
 	selectorMu                sync.Mutex

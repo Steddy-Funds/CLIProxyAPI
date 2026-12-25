@@ -844,6 +844,7 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 		if key := coreauth.BudgetKeyFromContext(requestCtx); key != "" {
 			newCtx = coreauth.WithBudgetKey(newCtx, key)
 		}
+		newCtx = coreauth.WithChildCallOf(newCtx, requestCtx)
 		if model, named := coreauth.BudgetModelFromContext(requestCtx); named {
 			newCtx = coreauth.WithBudgetModel(newCtx, model)
 		}

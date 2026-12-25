@@ -24,7 +24,7 @@ func (b *Budgets) HandleUsage(ctx context.Context, record usage.Record) {
 		}
 	}
 	tokens, prompt := tokensOf(record)
-	b.ledger.Add(EntryKey{
+	entry := EntryKey{
 		Hour:     hourOf(b.now()),
 		Key:      key,
 		Provider: strings.ToLower(strings.TrimSpace(provider)),
@@ -32,7 +32,16 @@ func (b *Budgets) HandleUsage(ctx context.Context, record usage.Record) {
 		Model:    strings.TrimSpace(record.Model),
 		Band:     Band(prompt),
 		Tier:     tierOf(record),
-	}, tokens)
+	}
+	b.ledger.Add(entry, tokens)
+	if child := auth.ChildFromContext(ctx); child != "" {
+		usd, priced := b.ledger.ListPrice(entry, tokens)
+		use := ChildUse{Tokens: tokens, USD: usd}
+		if !priced && tokens.used() {
+			use.UnpricedModel = entry.Model
+		}
+		b.children.Book(child, use, b.now())
+	}
 }
 
 func tokensOf(record usage.Record) (tokens Tokens, prompt int64) {

@@ -28,6 +28,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"gopkg.in/yaml.v3"
 )
 
@@ -281,6 +282,11 @@ func (r *realClis) readBlock(t *testing.T, enforce string, prices map[string]any
 		t.Fatal(err)
 	}
 	block["enforce"], block["names-file"] = enforce, r.files.names
+	for _, key := range block["keys"].([]any) {
+		if named := key.(map[string]any); named["mode"] == "free" {
+			named["may-have-children"] = true
+		}
+	}
 	if prices != nil {
 		block["prices"] = prices
 	}
@@ -383,15 +389,29 @@ func (r *realClis) usd(key string) float64 {
 
 func (r *realClis) charge(key, provider string) {
 	r.t.Helper()
+	if code, answer := r.tryToCharge(key, provider); code != http.StatusOK {
+		r.t.Fatalf("%s on %s: %d %s", key, provider, code, answer)
+	}
+}
+
+func (r *realClis) tryToCharge(key, provider string) (code int, answer string) {
+	r.t.Helper()
 	path, body := "/v1/messages", claudeCall
 	if provider == "codex" {
 		path, body = "/v1/responses", codexCall
 	}
 	before := r.usd(key)
-	if code, answer := r.call(http.MethodPost, path, "client-"+key, body, nil); code != http.StatusOK {
-		r.t.Fatalf("%s on %s: %d %s", key, provider, code, answer)
+	if code, answer = r.call(http.MethodPost, path, "client-"+key, body, nil); code != http.StatusOK {
+		return code, answer
 	}
 	eventually(r.t, "charged", func() bool { return r.usd(key) >= before+23 }, func() string { return r.budgets().Raw })
+	return code, answer
+}
+
+func usedItsPace(key string, code int, answer string) bool {
+	refusal := ojson.Get(answer, "error")
+	return code == http.StatusTooManyRequests && refusal.Get("code").String() == "gateway_key_budget" &&
+		refusal.Get("key").String() == key && refusal.Get("reason").String() == coreauth.BudgetReasonPace
 }
 
 func (r *realClis) waitForPots() {
@@ -418,7 +438,14 @@ func (r *realClis) emptyThePot(provider string) {
 		if calls > 40 {
 			r.t.Fatal(r.of(provider).Raw)
 		}
-		r.charge(r.firstOf("limited").Name, provider)
+		key := r.firstOf("limited").Name
+		code, answer := r.tryToCharge(key, provider)
+		if usedItsPace(key, code, answer) {
+			return
+		}
+		if code != http.StatusOK {
+			r.t.Fatalf("%s on %s: %d %s", key, provider, code, answer)
+		}
 		time.Sleep(200 * time.Millisecond)
 	}
 }
@@ -526,17 +553,22 @@ var (
 
 func (r *realClis) run(t *testing.T, cli, key, what string) (said string, requests []string, served bool) {
 	t.Helper()
+	return r.runWith(t, cli, "client-"+key, what)
+}
+
+func (r *realClis) runWith(t *testing.T, cli, key, what string) (said string, requests []string, served bool) {
+	t.Helper()
 	atOnce <- struct{}{}
 	defer func() { <-atOnce }()
 	f, home := r.front(t), t.TempDir()
 	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "LANG=C.UTF-8", "TERM=dumb"}
 	args := []string{"claude", "-p", prompts[what], "--model", "claude-opus-5-5", "--allowedTools", "Bash,Agent,Task"}
 	if cli == "claude" {
-		env = append(env, "CLAUDE_CONFIG_DIR="+home, "ANTHROPIC_BASE_URL="+f.url, "ANTHROPIC_AUTH_TOKEN=client-"+key, "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1", "DISABLE_ERROR_REPORTING=1")
+		env = append(env, "CLAUDE_CONFIG_DIR="+home, "ANTHROPIC_BASE_URL="+f.url, "ANTHROPIC_AUTH_TOKEN="+key, "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1", "DISABLE_ERROR_REPORTING=1")
 	} else {
 		env = append(env, "CODEX_HOME="+home)
 		mustWrite(t, filepath.Join(home, "config.toml"), fmt.Sprintf("model = \"gpt-6.2-sol\"\nmodel_provider = \"gw\"\n[model_providers.gw]\nname = \"gw\"\nbase_url = \"%s/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nsupports_websockets = %t\n[analytics]\nenabled = false\n", f.url, cli == "codex-ws"))
-		mustWrite(t, filepath.Join(home, "auth.json"), `{"OPENAI_API_KEY":"client-`+key+`"}`)
+		mustWrite(t, filepath.Join(home, "auth.json"), `{"OPENAI_API_KEY":"`+key+`"}`)
 		args = []string{"codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", prompts[what]}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -667,5 +699,49 @@ func TestRealClaudeCodeWhoseHelperIsOnAnotherKey(t *testing.T) {
 			t.Logf("booked: %s +%.0f, %s +%.0f", main.Name, r.usd(main.Name)-mainBefore, main.SubagentsAs, r.usd(main.SubagentsAs)-helperBefore)
 			t.Logf("the client says:\n%s", said)
 		})
+	}
+}
+
+func TestRealClisStopAtASpentChildKey(t *testing.T) {
+	t.Parallel()
+	for _, codexWebsockets := range []bool{false, true} {
+		r := startForRealClis(t, "off", "", aCallCosts24Dollars, aLoginServes, codexWebsockets)
+		parent := r.firstOf("free").Name
+		for _, cli := range clis {
+			t.Run(fmt.Sprintf("provider websockets %t/%s", codexWebsockets, cli), func(t *testing.T) {
+				t.Parallel()
+				id, prewarmsUpstream := cli+"-1", 0
+				if codexWebsockets && cli == "codex-ws" {
+					prewarmsUpstream = 1
+				}
+				callsOfOneRun := 1 + prewarmsUpstream
+				key := childKeyOf(id)
+				if status, answer := r.putChildAs("client-"+parent, id, key, childTerms{cap: fmt.Sprint(24 * callsOfOneRun)}); status != http.StatusOK {
+					t.Fatalf("%d %s", status, answer.Raw)
+				}
+				child := func() ojson.Result {
+					_, listed := r.call(http.MethodGet, "/v1/budgets/keys", "client-"+parent, "", nil)
+					return ojson.Get(listed, `keys.#(id=="`+id+`")`)
+				}
+				if said, _, served := r.runWith(t, cli, key, "hello"); !served {
+					t.Fatalf("a child with room isn't served:\n%s", said)
+				}
+				before := child()
+				said, requests, served := r.runWith(t, cli, key, "hello")
+				t.Logf("the client says:\n%s", said)
+				asked := slices.DeleteFunc(slices.Clone(requests), func(request string) bool {
+					return !strings.HasPrefix(request, "POST ") && request != "WS > response.create"
+				})
+				if refused := child().Get("refused").Int() - before.Get("refused").Int(); served || len(asked) != 1 || refused != int64(callsOfOneRun) {
+					t.Errorf("served %t, %d refusals, requests: %s", served, refused, strings.Join(requests, " | "))
+				}
+				if !strings.Contains(said, "Thread budget: this thread has used $") || !strings.Contains(said, fmt.Sprintf(" of its $%d.00", 24*callsOfOneRun)) {
+					t.Error("the client doesn't show why")
+				}
+				if noticed := r.budgets().Get(`keys.#(key=="` + parent + `").last_refused`).Raw; noticed != "[]" {
+					t.Errorf("the parent's last_refused: %s", noticed)
+				}
+			})
+		}
 	}
 }

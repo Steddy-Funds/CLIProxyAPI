@@ -85,6 +85,8 @@ type KeyBudgetKey struct {
 	Mode        string                        `yaml:"mode"`
 	Guarantee   map[string]KeyBudgetGuarantee `yaml:"guarantee"`
 	SubagentsAs string                        `yaml:"subagents-as"`
+
+	MayHaveChildren bool `yaml:"may-have-children"`
 }
 
 type KeyBudgetGuarantee struct {
@@ -244,6 +246,9 @@ func (c *KeyBudgetsConfig) validateKeys() error {
 		if key.Mode == KeyBudgetModeControl && key.SubagentsAs != "" {
 			return fmt.Errorf("%s is control, so its sub-agents make no calls either and subagents-as can't be set", at)
 		}
+		if key.MayHaveChildren && (key.Mode == KeyBudgetModeControl || key.Name == KeyBudgetOtherKey) {
+			return fmt.Errorf("%s.may-have-children can't be set for a control key or for %s", at, KeyBudgetOtherKey)
+		}
 		if i == 0 && key.Mode != KeyBudgetModeFree && key.Mode != KeyBudgetModeNitro {
 			return errors.New("the first key of key-budgets must be free or nitro")
 		}
@@ -317,8 +322,11 @@ func checkKeyBudgetNode(node *yaml.Node, typ reflect.Type, path string) error {
 		}
 	default:
 		if node.Kind != yaml.ScalarNode || node.Decode(reflect.New(typ).Interface()) != nil {
-			if typ.Kind() == reflect.String {
+			switch typ.Kind() {
+			case reflect.String:
 				return wrong("text")
+			case reflect.Bool:
+				return wrong("true or false")
 			}
 			return wrong("a number")
 		}

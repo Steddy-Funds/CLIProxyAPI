@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/wstunnel"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/gemini"
@@ -99,7 +100,7 @@ func (s *Server) setupRoutes() {
 		v1.POST("/alpha/search", s.codexAlphaSearch)
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
-		v1.GET("/budgets", budgets.NewHandler(s.keyBudgets).Status)
+		budgets.NewHandler(s.keyBudgets).Routes(v1)
 		s.keyBudgetChanges.Routes(v1)
 	}
 
@@ -114,12 +115,12 @@ func (s *Server) setupRoutes() {
 	s.engine.POST("/v1/realtime", realtimeAuth, s.codexLiveHandler.Handle)
 	s.engine.POST("/v1/realtime/calls", realtimeAuth, s.codexLiveHandler.Handle)
 	s.engine.GET("/v1/realtime/calls/:call_id", realtimeAuth, s.codexLiveHandler.HandleSideband)
-	s.engine.POST("/v1/realtime/client_secrets", standardAuth, s.codexLiveHandler.CreateClientSecret)
-	s.engine.POST("/v1/realtime/sessions", standardAuth, s.codexLiveHandler.CreateLegacySession)
+	s.engine.POST("/v1/realtime/client_secrets", standardAuth, budgets.RefuseChildKeys, s.codexLiveHandler.CreateClientSecret)
+	s.engine.POST("/v1/realtime/sessions", standardAuth, budgets.RefuseChildKeys, s.codexLiveHandler.CreateLegacySession)
 	s.engine.POST("/v1/realtime/transcription_sessions", standardAuth, s.codexLiveHandler.HandleTranscriptionSession)
 	s.engine.GET("/v1/realtime/translations", realtimeAuth, s.codexLiveHandler.HandleTranslation)
 	s.engine.POST("/v1/realtime/translations", realtimeAuth, s.codexLiveHandler.HandleTranslation)
-	s.engine.POST("/v1/realtime/translations/client_secrets", standardAuth, s.codexLiveHandler.HandleTranslation)
+	s.engine.POST("/v1/realtime/translations/client_secrets", standardAuth, budgets.RefuseChildKeys, s.codexLiveHandler.HandleTranslation)
 	s.engine.POST("/v1/realtime/calls/:call_id/hangup", standardAuth, s.codexLiveHandler.HandleHangup)
 	s.engine.POST("/v1/realtime/calls/:call_id/accept", standardAuth, s.codexLiveHandler.HandleSIPControl)
 	s.engine.POST("/v1/realtime/calls/:call_id/reject", standardAuth, s.codexLiveHandler.HandleSIPControl)
@@ -677,12 +678,28 @@ func (s *Server) AttachWebsocketRoute(path string, handler http.Handler) {
 		c.Abort()
 	}
 
-	s.engine.GET(trimmed, conditionalAuth, finalHandler)
+	s.engine.GET(trimmed, conditionalAuth, budgets.RefuseChildKeys, finalHandler)
+}
+
+func refuseChildKeyOnTunnel(c *gin.Context, errAccess *sdkaccess.AuthError) {
+	closeUnconsumedRequestOnAbort(c)
+	var refusal error = auth.NewChildKeyNotAllowed()
+	if errAccess != nil {
+		refusal = errAccess
+	}
+	if _, written := auth.WriteGatewayRefusal(c.Writer, c.Request, refusal); !written {
+		c.JSON(errAccess.HTTPStatusCode(), gin.H{"error": errAccess.Message})
+	}
+	c.Abort()
 }
 
 func (s *Server) handleWebsocketTunnel(c *gin.Context) {
 	if s == nil || s.tunnelHub == nil {
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "tunnel hub unavailable"})
+		return
+	}
+	if _, errAccess, isChildKey := s.accessManager.DecidedFirst(c.Request.Context(), c.Request); isChildKey {
+		refuseChildKeyOnTunnel(c, errAccess)
 		return
 	}
 	for _, key := range wstunnel.RequestKeys(c.Request) {

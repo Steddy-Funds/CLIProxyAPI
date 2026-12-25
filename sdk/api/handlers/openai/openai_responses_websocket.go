@@ -527,6 +527,9 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 		if msg == "" {
 			msg = authErr.Error()
 		}
+		if denied, ok := errors.AsType[*coreauth.ChildKeyDenied](authErr); ok {
+			return "", &interfaces.ErrorMessage{StatusCode: denied.StatusCode(), Error: denied}
+		}
 		return "", &interfaces.ErrorMessage{
 			StatusCode: authErr.HTTPStatusCode(),
 			Error:      errors.New(msg),
@@ -1495,6 +1498,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					requestJSON = failoverDoc.Bytes()
 					requestJSON, toolCacheTurn = prepareResponsesWebsocketFallbackTurn(downstreamSessionKey, requestJSON)
 					nextLastRequest = requestJSON
+					budgetTurn.End()
 					continue
 				}
 				if pinnedAuthAttempted && shouldReleaseResponsesWebsocketPinnedAuth(forwardErrMsg) {

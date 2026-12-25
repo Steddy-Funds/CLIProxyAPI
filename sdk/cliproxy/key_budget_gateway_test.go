@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gofrs/flock"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
@@ -155,17 +156,38 @@ type gatewayFiles struct {
 }
 
 const (
-	firstGatewayPort       = 20000
-	gatewayPorts           = 10000
-	portsOfOneTestsProcess = 500
+	firstGatewayPort   = 20000
+	gatewayPortBlocks  = 20
+	portsOfOneBlock    = 500
+	noBlockIsFree      = -1
+	portBlockLockNames = "cliproxyapi-gateway-tests-ports-%d.lock"
 )
 
-var gatewayPortsTaken atomic.Int64
+var (
+	portBlockOfThisProcess *flock.Flock
+	gatewayPortsTaken      atomic.Int64
+)
+
+var lockAPortBlock = sync.OnceValue(func() int {
+	for i := range gatewayPortBlocks {
+		block := (os.Getpid() + i) % gatewayPortBlocks
+		lock := flock.New(filepath.Join(os.TempDir(), fmt.Sprintf(portBlockLockNames, block)))
+		if locked, err := lock.TryLock(); err == nil && locked {
+			portBlockOfThisProcess = lock
+			return block
+		}
+	}
+	return noBlockIsFree
+})
 
 func portNoOtherServerIsGiven(t *testing.T) int {
 	t.Helper()
-	for range portsOfOneTestsProcess {
-		port := firstGatewayPort + (os.Getpid()*portsOfOneTestsProcess+int(gatewayPortsTaken.Add(1)))%gatewayPorts
+	block := lockAPortBlock()
+	if block == noBlockIsFree {
+		t.Fatalf("other test processes hold all %d port blocks", gatewayPortBlocks)
+	}
+	for range portsOfOneBlock {
+		port := firstGatewayPort + block*portsOfOneBlock + int(gatewayPortsTaken.Add(1))%portsOfOneBlock
 		if listener, err := net.Listen("tcp", fmt.Sprint("127.0.0.1:", port)); err == nil {
 			_ = listener.Close()
 			return port

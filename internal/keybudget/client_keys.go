@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"slices"
 	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 type clientKeys struct {
@@ -25,6 +27,7 @@ func hashedClientKeys(keys []string) *clientKeys {
 }
 
 func (k *clientKeys) hideIn(text string) string {
+	text = util.HideChildKeys(text)
 	if k == nil {
 		return text
 	}

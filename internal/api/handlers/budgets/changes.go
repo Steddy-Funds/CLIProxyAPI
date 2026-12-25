@@ -1,14 +1,11 @@
 package budgets
 
 import (
-	"bytes"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 )
@@ -26,6 +23,8 @@ var changeStatus = map[string]int{
 	keybudget.CodeBadRequest:           http.StatusBadRequest,
 	keybudget.CodeNotManager:           http.StatusForbidden,
 	keybudget.CodeNotChangeable:        http.StatusForbidden,
+	keybudget.CodeNoChildKeys:          http.StatusForbidden,
+	keybudget.CodeNoSuchChildKey:       http.StatusNotFound,
 	keybudget.CodeIDReused:             http.StatusConflict,
 	keybudget.CodeTooLong:              http.StatusUnprocessableEntity,
 	keybudget.CodeOverDailyUSD:         http.StatusUnprocessableEntity,
@@ -74,22 +73,8 @@ func (h *Changes) Make(c *gin.Context) {
 }
 
 func readChange(c *gin.Context) (request keybudget.ChangeRequest, wrong string) {
-	body, errBody := io.ReadAll(io.LimitReader(c.Request.Body, maxChangeBytes+1))
-	if errBody != nil {
-		return request, "The body could not be read."
-	}
-	if len(body) > maxChangeBytes {
-		return request, "The body is too large."
-	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil {
-		return request, "The body must be a JSON object with the fields of one change and no others."
-	}
-	if _, errMore := decoder.Token(); !errors.Is(errMore, io.EOF) {
-		return request, "The body must be one JSON object."
-	}
-	return request, ""
+	wrong = readOneObject(c, "one change", &request)
+	return request, wrong
 }
 
 func (h *Changes) Events(c *gin.Context) {

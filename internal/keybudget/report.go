@@ -24,9 +24,7 @@ func (b *Budgets) Report(caller string) any {
 	manager := role == RoleManager
 	readings := b.Levels()
 
-	local := now.In(current.zone)
-	midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, current.zone)
-	today := b.ledger.ByKey(midnight, now)
+	today := b.ledger.ByKey(current.midnight(now), now)
 	lastWeek := b.ledger.ByKey(week, now)
 
 	parts := b.Neighbours()

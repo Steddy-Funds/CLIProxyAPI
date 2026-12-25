@@ -1660,6 +1660,9 @@ plugins:
 #       mode: free
 #       # What this key's sub-agents use counts on that key.
 #       subagents-as: swarm
+#       # Whoever holds this key may give a part of its work a key of its own, with a cap in
+#       # dollars (PUT /v1/budgets/keys/<id>). A gateway from before this setting refuses the block.
+#       may-have-children: true
 #     # Shares an even pace with the other limited keys.
 #     - name: swarm
 #       mode: limited
