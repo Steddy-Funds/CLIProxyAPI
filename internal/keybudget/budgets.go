@@ -40,6 +40,8 @@ type Budgets struct {
 	ledger *Book
 	store  *KV
 
+	children *ChildKeys
+
 	state    atomic.Pointer[state]
 	names    atomic.Pointer[keyNames]
 	levels   atomic.Pointer[[]LoginLevels]
@@ -70,8 +72,8 @@ func New(deps Deps) *Budgets { return newBudgets(deps, NewKV(nil), time.Now) }
 
 func newBudgets(deps Deps, store *KV, now func() time.Time) *Budgets {
 	prices, err := NewPrices(nil, everyCacheReadCounts)
-	budgets := &Budgets{deps: deps, now: now, store: store, ledger: NewBook(store, prices)}
-	budgets.others.Store(&Neighbours{Ledger: budgets.ledger, Store: store})
+	budgets := &Budgets{deps: deps, now: now, store: store, ledger: NewBook(store, prices), children: NewChildKeys()}
+	budgets.others.Store(&Neighbours{Ledger: budgets.ledger, Store: store, Children: budgets.children})
 	budgets.reportPrices(err)
 	return budgets
 }
@@ -154,6 +156,7 @@ func (b *Budgets) Apply(block *config.KeyBudgetsConfig) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if block == nil {
+		b.children.SetParents(nil)
 		b.state.Store(nil)
 		b.problems.clear(ProblemBadBlock)
 		return
@@ -174,9 +177,14 @@ func (b *Budgets) Apply(block *config.KeyBudgetsConfig) {
 		zone = time.UTC
 	}
 	next := &state{block: block, zone: zone, keys: make(map[string]config.KeyBudgetKey, len(block.Keys))}
+	var parents []string
 	for _, key := range block.Keys {
 		next.keys[key.Name] = key
+		if key.MayHaveChildren {
+			parents = append(parents, key.Name)
+		}
 	}
+	b.children.SetParents(parents)
 	prices, errPrices := NewPrices(block.Prices, block.CacheReadWeight)
 	b.reportPrices(errPrices)
 	b.ledger.SetPrices(prices)
