@@ -231,6 +231,9 @@ func (m *Manager) persistLocked(ctx context.Context, auth *Auth) error {
 	err := m.persist(ctx, saved)
 	m.mu.Lock()
 	mergeAuthSaveDelta(auth, before, saved, true)
+	if err != nil {
+		markNoteUnsaved(auth)
+	}
 	return err
 }
 
