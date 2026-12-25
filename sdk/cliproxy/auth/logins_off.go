@@ -216,8 +216,7 @@ func isLoginProvider(id string) bool {
 
 func switchedOffByHand(auth *Auth) bool {
 	return isAuthDisabled(auth) && authMetadataString(auth, antigravityTOSDisabledReasonKey) == "" &&
-		!hasClaudeAccountOnHoldDisabled(auth) && !hasAntigravityTOSViolation(auth) &&
-		!auth.RequiresSignIn && !hasUnauthorizedAuthFailure(auth) && !hasDisabledInvalidGrantFailure(auth)
+		!hasClaudeAccountOnHoldDisabled(auth) && !hasAntigravityTOSViolation(auth)
 }
 
 func (m *Manager) couldServe(cfg *config.Config, auth *Auth, model string) bool {
