@@ -31,6 +31,7 @@ type fakeProviders struct {
 	usageReads            atomic.Int64
 	claudeCalls           atomic.Int64
 	noFreeReset           atomic.Bool
+	codexTellsZeroResets  atomic.Bool
 }
 
 func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
@@ -101,7 +102,11 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q},"cedar_ember":{"eligible":true,"grants":[{"resets_left":%d,"usable_now":true,"clears":["seven_day"]}]}}`, f.claudeUsed.Load(), inFiveDays.Format(time.RFC3339), freeResets)
 	case "/backend-api/wham/usage":
 		f.usageReads.Add(1)
-		_, _ = fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}}}`, f.codexUsed.Load(), inFiveDays.Unix())
+		freeResets := ""
+		if f.codexTellsZeroResets.Load() {
+			freeResets = `,"rate_limit_reset_credits":{"available_count":0}`
+		}
+		_, _ = fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}}%s}`, f.codexUsed.Load(), inFiveDays.Unix(), freeResets)
 	case "/v1/messages":
 		f.claudeCalls.Add(1)
 		_, _ = io.WriteString(w, claudeAnswer)
@@ -205,6 +210,7 @@ observability:
 	eventually(t, "the calls are charged", func() bool { return g.used("product").Get("today.usd").Float() == calls*usdPerCall }, shown)
 	eventually(t, "the file watcher runs", func() bool { return strings.Contains(g.log.String(), "file watcher started") })
 	fake.claudeUsed.Add(points)
+	fake.codexTellsZeroResets.Store(true)
 	pollAtOnceInto("history-2")
 	learned := map[string]string{"usd_per_percent": fmt.Sprint(learnedPercent), "outside_use": "0", "used_percent": "30"}
 	checked := map[string]string{"error_check.good": "1", "error_check.blocks": "1", "error_check.needed": "9", "error_check.outside_use": "0", "error_check.failing_since": "null"}
@@ -213,6 +219,7 @@ observability:
 	}, shown)
 	g.expect("a Claude login after a block", g.login("claude", anna), learned)
 	g.expect("the check after a block", g.provider("claude"), checked)
+	g.expect("a Codex login told to have no free reset", g.login("codex", carl), map[string]string{"free_resets": "0", "free_reset_expires_at": "null"})
 
 	g.end(syscall.SIGTERM)
 	again := files.start(t)
@@ -221,6 +228,7 @@ observability:
 		return again.login("claude", anna).Get("usd_per_percent").Raw == learned["usd_per_percent"]
 	}, func() string { return again.status("client-manager").Raw })
 	again.expect("the check after a restart", again.provider("claude"), checked)
+	again.expect("a Codex login after a restart", again.login("codex", carl), map[string]string{"free_resets": "0"})
 
 	for _, output := range []string{g.log.String(), again.log.String(), status.Raw, again.status("client-manager").Raw} {
 		if strings.Contains(output, "panic") || strings.Contains(output, "made-up-token") {
