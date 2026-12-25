@@ -18,9 +18,7 @@ var (
 type BudgetTurn struct {
 	mu      sync.Mutex
 	loginID string
-	view    View
-	closed  bool
-	calls   childTurns
+	turns   connectionTurns
 
 	askedModel, servedModel string
 }
@@ -28,14 +26,13 @@ type BudgetTurn struct {
 type budgetTurnContextKey struct{}
 
 func WithBudgetTurn(ctx context.Context) (context.Context, *BudgetTurn) {
-	turn := &BudgetTurn{}
+	turn, first := &BudgetTurn{}, &admittedTurn{}
 	if childID := ChildFromContext(ctx); childID != "" {
-		var call *ChildCall
-		ctx, call = WithChildCall(ctx, childID)
-		turn.calls.admitted(call)
-		ctx = cliproxyexecutor.WithWebsocketTurns(ctx, &turn.calls)
+		ctx, first.child = WithChildCall(ctx, childID)
 	}
+	turn.turns.admitted(first)
 	context.AfterFunc(ctx, turn.close)
+	ctx = cliproxyexecutor.WithWebsocketTurns(withAdmittedTurn(ctx, first), &turn.turns)
 	return context.WithValue(ctx, budgetTurnContextKey{}, turn), turn
 }
 
@@ -83,53 +80,31 @@ func (m *Manager) isFallbackNotForItsKey(ctx context.Context, asked string, serv
 	return !ofTheRoute || !sameCanonicalModelKey(served.model, asked)
 }
 
-func (t *BudgetTurn) End() {
-	t.calls.endedOnTheWayToTheClient()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.view.End()
-}
+func (t *BudgetTurn) End() { t.turns.endedOnTheWayToTheClient() }
 
-func (t *BudgetTurn) close() {
-	t.calls.close()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.closed = true
-	t.view.End()
-}
-
-func (t *BudgetTurn) current() View {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.view
-}
-
-func (t *BudgetTurn) reserve(view View) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if view.lease != t.view.lease {
-		t.view.End()
-	}
-	t.view = view
-	if t.closed {
-		view.End()
-	}
-}
+func (t *BudgetTurn) close() { t.turns.close() }
 
 func (m *Manager) AdmitNextTurn(ctx context.Context, turn *BudgetTurn) error {
+	return m.admitNext(ctx, turn, &admittedTurn{child: childCallFrom(ctx)})
+}
+
+func (m *Manager) AdmitSteer(ctx context.Context, turn *BudgetTurn) error {
+	return m.admitNext(ctx, turn, &admittedTurn{child: childCallFrom(ctx), steers: true})
+}
+
+func (m *Manager) admitNext(ctx context.Context, turn *BudgetTurn, next *admittedTurn) error {
 	if m == nil {
 		return nil
 	}
-	child := childCallFrom(ctx)
 	loginID, provider := m.loginOf(turn)
 	if err := m.admitChild(ctx, []string{provider}); err != nil {
 		return err
 	}
-	if err := m.admitParentsNextTurn(ctx, turn, loginID, provider); err != nil {
-		child.End()
+	if err := m.admitParentsNextTurn(withAdmittedTurn(ctx, next), turn, loginID, provider); err != nil {
+		next.end()
 		return err
 	}
-	turn.calls.admitted(child)
+	turn.turns.admitted(next)
 	return nil
 }
 
@@ -151,7 +126,6 @@ func (m *Manager) admitParentsNextTurn(ctx context.Context, turn *BudgetTurn, lo
 		view.finish(denied)
 		return denied
 	}
-	view.End()
 	return errBoundLoginWithheld
 }
 

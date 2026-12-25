@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/budgets"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -45,6 +47,29 @@ func TestARefusedChildKeyIsToldApartOnEveryRoute(t *testing.T) {
 				t.Errorf("%s with an %s key: %d %s", route.path, key, answer.Code, answer.Body)
 			}
 		}
+	}
+}
+
+func TestAChildKeyReadsNothingOfItsParentsBudget(t *testing.T) {
+	server := budgetServer(t, true)
+	server.accessManager.SetProviders([]sdkaccess.Provider{childAccess{}})
+	routes := 0
+	for _, route := range server.engine.Routes() {
+		if !budgets.Allowed(route.Path) {
+			continue
+		}
+		routes++
+		path := strings.ReplaceAll(route.Path, ":id", "x")
+		refused := answerTo(server, route.Method, path, "a-child")
+		if code := ojson.ParseBytes(refused.Body.Bytes()).Get("error.code").String(); refused.Code != http.StatusForbidden || code != "child_key_not_allowed" || refused.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s %s with a child key: %d %v %s", route.Method, path, refused.Code, refused.Header(), refused.Body)
+		}
+		if answer := answerTo(server, route.Method, path, "its-parent"); strings.Contains(answer.Body.String(), "child_key_not_allowed") || answer.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s %s with the parent's key: %d %v %s", route.Method, path, answer.Code, answer.Header(), answer.Body)
+		}
+	}
+	if routes < 6 {
+		t.Errorf("only %d routes under %s", routes, budgets.Path)
 	}
 }
 

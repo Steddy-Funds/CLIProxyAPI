@@ -16,9 +16,10 @@ type Handler struct{ budgets *keybudget.Budgets }
 func NewHandler(budgets *keybudget.Budgets) *Handler { return &Handler{budgets: budgets} }
 
 func (h *Handler) Status(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, h.budgets.Report(callerOf(c)))
 }
+
+func NeverCached(c *gin.Context) { c.Header("Cache-Control", "no-store") }
 
 func callerOf(c *gin.Context) string {
 	if settled := auth.BudgetKeyFromContext(c.Request.Context()); settled != "" {

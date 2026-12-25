@@ -51,12 +51,10 @@ func NewChanges(control *keybudget.Control, feed *keybudget.EventFeed) *Changes 
 }
 
 func (h *Changes) Routes(authenticated gin.IRoutes) {
-	authenticated.POST("/budgets/changes", neverCached, h.Make)
-	authenticated.GET("/budgets/events", neverCached, h.Events)
-	authenticated.GET("/budgets/forecast", neverCached, h.Forecast)
+	authenticated.POST("/budgets/changes", h.Make)
+	authenticated.GET("/budgets/events", h.Events)
+	authenticated.GET("/budgets/forecast", h.Forecast)
 }
-
-func neverCached(c *gin.Context) { c.Header("Cache-Control", "no-store") }
 
 func (h *Changes) Make(c *gin.Context) {
 	request, wrong := readChange(c)
