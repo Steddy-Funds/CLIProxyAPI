@@ -100,8 +100,9 @@ func (s *Server) setupRoutes() {
 		v1.POST("/alpha/search", s.codexAlphaSearch)
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
-		budgets.NewHandler(s.keyBudgets).Routes(v1)
-		s.keyBudgetChanges.Routes(v1)
+		budgetRoutes := v1.Group("", budgets.NeverCached, budgets.RefuseChildKeys)
+		budgets.NewHandler(s.keyBudgets).Routes(budgetRoutes)
+		s.keyBudgetChanges.Routes(budgetRoutes)
 	}
 
 	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)

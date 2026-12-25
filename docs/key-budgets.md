@@ -136,22 +136,28 @@ one, or with one the gateway doesn't know, as after a restart, it gives all that
 `subagents-as` books elsewhere.
 
 A call with a child key is its parent's call to everything else here: the mode, the pace, the
-holds, `subagents-as`, the ledger, the usage history and `GET /v1/budgets`. Besides that it counts
-on the child. A child key anywhere in a request decides it, whatever other key is beside it, a
-Realtime client secret too. Two different child keys in one request are `child_key_unknown`.
+holds, `subagents-as`, the ledger and the usage history. Besides that it counts on the child. It
+reads nothing of its parent's budget: `/v1/budgets` and all that is under it refuse it. A child
+key anywhere in a request decides it, whatever other key is beside it, a Realtime client secret
+too. Two different child keys in one request are `child_key_unknown`.
 
 | `code` | Status | When |
 | --- | --- | --- |
 | `child_key_spent` | 429 | what is used and the calls under way reach the cap |
 | `child_key_ended` | 401 | it was ended, or has expired |
 | `child_key_unknown` | 401 | the gateway doesn't know it, or its parent may no longer have children |
-| `child_key_not_allowed` | 403 | on `/v1/budgets/keys`, for a new Realtime client secret, and on `/v1/tunnel` and `/v1/ws` |
+| `child_key_not_allowed` | 403 | on `/v1/budgets` and what is under it, for a new Realtime client secret, and on `/v1/tunnel` and `/v1/ws` |
+
+`child_key_spent` says what the child has used, not its cap: "Thread budget: this thread is
+stopped after $12.00. It goes on when its budget is raised or its due date is moved". A client
+can stop a child at a due date by setting its cap to what is used. When only the calls under way
+take up the rest, it says both amounts, and that it goes on when they are done.
 
 On an open websocket each turn is asked anew. A Realtime connection or call is asked after each
 response, and ends with the refusal once its child may not go on.
 
-They hold with `enforce: off` too, and count nowhere as a refusal of the parent's. While the
-stored child keys can't be read, their calls get a `503` and `problems` says
+They hold with `enforce: off` too, count nowhere as a refusal of the parent's, and write no error
+log. While the stored child keys can't be read, their calls get a `503` and `problems` says
 `child_keys_not_loaded`.
 
 An expired key stays known as ended for 35 days, counted from its last `PUT` when that is
@@ -295,8 +301,8 @@ When every login is used up, a key inside its guarantee gets the provider's own 
 
 ## The endpoint
 
-`GET /v1/budgets`, with any client key. A key sees its own line. A `control` key sees every
-key and every login, with the login's email masked. Without the block the answer is
+`GET /v1/budgets`, with any client key but a child key. A key sees its own line. A `control` key
+sees every key and every login, with the login's email masked. Without the block the answer is
 `{"version":1,"enabled":false}`.
 
 - `keys[].today` and `keys[].week`: calls, tokens by class and dollars, since midnight and

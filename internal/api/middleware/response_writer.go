@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -57,6 +59,8 @@ type ResponseWriterWrapper struct {
 	panicked            bool                        // panicked records whether a handler panicked (even after committing a 2xx response).
 	finalized           bool                        // finalized prevents post-Finalize writes (e.g. outer recovery) from reopening stream writers.
 	firstChunkTimestamp time.Time                   // firstChunkTimestamp captures TTFB for streaming responses.
+
+	childKeyRefusedWith int
 }
 
 // NewResponseWriterWrapper creates and initializes a new ResponseWriterWrapper.
@@ -403,7 +407,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 	}
 
 	hasAPIError := w.panicked || hasActionableError(c, finalStatusCode, slicesAPIResponseError)
-	forceLog := w.logOnErrorOnly && hasAPIError && !w.logger.IsEnabled()
+	forceLog := w.logOnErrorOnly && hasAPIError && !w.logger.IsEnabled() && !w.onlyRefusedAChildKey(slicesAPIResponseError)
 	websocketTimelineSource := w.extractWebsocketTimelineSource(c)
 	apiRequestSource := w.extractAPIRequestSource(c)
 	apiResponseSource := w.extractAPIResponseSource(c)
@@ -1093,6 +1097,21 @@ func cleanupFileBodySources(sources ...*logging.FileBodySource) {
 			log.WithError(errCleanup).Warn("failed to clean up log part files")
 		}
 	}
+}
+
+func (w *ResponseWriterWrapper) NoteChildKeyRefused(status int) { w.childKeyRefusedWith = status }
+
+func (w *ResponseWriterWrapper) onlyRefusedAChildKey(apiErrors []*interfaces.ErrorMessage) bool {
+	status := w.effectiveStatusCode()
+	anotherErrorWasAnswered := status >= http.StatusBadRequest && status != w.childKeyRefusedWith
+	return !w.panicked && !anotherErrorWasAnswered && !slices.ContainsFunc(apiErrors, func(errMsg *interfaces.ErrorMessage) bool {
+		return !isClientCancellationErrorMessage(errMsg) && !isChildKeyRefusal(errMsg.Error)
+	})
+}
+
+func isChildKeyRefusal(err error) bool {
+	_, refused := errors.AsType[*auth.ChildKeyDenied](err)
+	return refused
 }
 
 func isClientCancellationErrorMessage(errMsg *interfaces.ErrorMessage) bool {

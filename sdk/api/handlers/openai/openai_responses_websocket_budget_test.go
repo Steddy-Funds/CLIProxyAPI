@@ -13,7 +13,9 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -77,6 +79,9 @@ type steeredGateway struct {
 	turns  []string
 	finish chan struct{}
 	refuse map[int]string
+
+	logs  string
+	ended chan struct{}
 }
 
 const (
@@ -91,7 +96,7 @@ func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 
 func steeredGatewayOf(t *testing.T, prepare func(*OpenAIResponsesAPIHandler), logins ...string) *steeredGateway {
 	t.Helper()
-	g := &steeredGateway{t: t, budget: &turnBudget{}, model: steeredModel, finish: make(chan struct{}, 16)}
+	g := &steeredGateway{t: t, budget: &turnBudget{}, model: steeredModel, finish: make(chan struct{}, 16), logs: t.TempDir(), ended: make(chan struct{}, 16)}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if err != nil {
@@ -150,6 +155,10 @@ func steeredGatewayOf(t *testing.T, prepare func(*OpenAIResponsesAPIHandler), lo
 	}
 	prepare(h)
 	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Next()
+		g.ended <- struct{}{}
+	}, middleware.RequestLoggingMiddleware(logging.NewFileRequestLogger(false, g.logs, "", 10)))
 	router.GET("/v1/responses", func(c *gin.Context) {
 		c.Request = c.Request.WithContext(coreauth.WithBudgetKey(c.Request.Context(), "main"))
 		h.ResponsesWebsocket(c)

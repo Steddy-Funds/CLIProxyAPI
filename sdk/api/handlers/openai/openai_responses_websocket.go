@@ -1246,6 +1246,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			cliCtx = cliproxyexecutor.WithDuplexWebsocketTerminalErrorTracker(cliCtx)
 			cliCtx = cliproxyexecutor.WithWebsocketInputEpoch(cliCtx, &inputEpoch, msgEpoch)
 			cliCtx, budgetTurn := coreauth.WithBudgetTurn(cliCtx)
+			childRefusals := &refusedChildTurns{}
 			if duplexInput != nil {
 				cliCtx = cliproxyexecutor.WithWebsocketInput(cliCtx, duplexInput)
 				cliCtx = cliproxyexecutor.WithWebsocketAuthCheck(cliCtx, func(authID string) bool {
@@ -1262,9 +1263,15 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						}
 					}
 					if errAuth == nil {
-						return h.admitNextResponsesWebsocketTurn(coreauth.WithBudgetModel(firstTurnCtx, strings.Clone(cmp.Or(modelInTheFrame, modelName))), budgetTurn, principal, upgradeRequest, turnPayload)
+						var errAdmit error
+						errAuth, errAdmit = h.admitNextResponsesWebsocketTurn(coreauth.WithBudgetModel(firstTurnCtx, strings.Clone(cmp.Or(modelInTheFrame, modelName))), budgetTurn, principal, upgradeRequest, turnPayload)
+						if errAuth == nil {
+							return nil, errAdmit
+						}
 					}
-					return buildResponsesWebsocketErrorPayload(errAuth)
+					frame, errBuild := buildResponsesWebsocketErrorPayload(errAuth)
+					childRefusals.add(frame, errAuth.Error)
+					return frame, errBuild
 				})
 			}
 			if nativeWebsocketPassthrough && requestRequiresCurrentUpstreamWebsocket {
@@ -1438,6 +1445,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					suppressError:      replayPinnedAuthFailure,
 					onDownstreamCommit: func() { downstreamCommitted.Store(true) },
 					onTurnEnd:          budgetTurn.End,
+					childRefusals:      childRefusals,
 					localInterrupt:     localInterrupt,
 					websocketOwned: func() bool {
 						return attemptedUpstreamMode == responsesWebsocketUpstreamModeWS && !cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx)

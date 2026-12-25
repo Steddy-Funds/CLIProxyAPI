@@ -24,7 +24,7 @@ type ChildKeyDenied struct {
 }
 
 func NewChildKeySpent(usedUSD, capUSD float64, runningCallsMayUseTheRest bool) *ChildKeyDenied {
-	message := fmt.Sprintf("Thread budget: this thread has used $%.2f of its $%.2f. It goes on when its budget is raised", usedUSD, capUSD)
+	message := fmt.Sprintf("Thread budget: this thread is stopped after $%.2f. It goes on when its budget is raised or its due date is moved", usedUSD)
 	if runningCallsMayUseTheRest {
 		message = fmt.Sprintf("Thread budget: this thread has used $%.2f of its $%.2f, and its running calls may use the rest. It goes on when they are done, or when its budget is raised", usedUSD, capUSD)
 	}
@@ -47,6 +47,22 @@ func (d *ChildKeyDenied) Error() string       { return d.message }
 func (d *ChildKeyDenied) ErrorCode() string   { return d.code }
 func (d *ChildKeyDenied) StatusCode() int     { return d.status }
 func (d *ChildKeyDenied) IsRequestStop() bool { return true }
+
+type childKeyRefusalNoter interface{ NoteChildKeyRefused(status int) }
+
+func noteChildKeyRefused(w http.ResponseWriter, status int) {
+	for {
+		if noter, ok := w.(childKeyRefusalNoter); ok {
+			noter.NoteChildKeyRefused(status)
+			return
+		}
+		wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = wrapper.Unwrap()
+	}
+}
 
 type childRefusal struct {
 	Type    string `json:"type"`

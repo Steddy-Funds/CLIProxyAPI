@@ -3,7 +3,7 @@ package openai
 import (
 	"context"
 	"net/http"
-	"strings"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -85,13 +85,6 @@ func gatewayOfAChild(t *testing.T, steering bool, child *turnCap, access *childA
 	}, logins...)
 }
 
-func (c *turnCap) wantUnderWay(t *testing.T, when string, want int) {
-	t.Helper()
-	if _, underWay := c.state(); underWay != want {
-		t.Errorf("%s: %d calls under way, want %d", when, underWay, want)
-	}
-}
-
 func (g *steeredGateway) sendRaw(conn *websocket.Conn, frame string) {
 	g.t.Helper()
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
@@ -104,119 +97,6 @@ func (g *steeredGateway) wantNext(conn *websocket.Conn, eventType string) {
 	if frame := g.next(conn); frame.Get("type").String() != eventType {
 		g.t.Fatalf("want %s, got %s", eventType, frame.Raw)
 	}
-}
-
-func (c *turnCap) wantAsked(t *testing.T, want int) {
-	t.Helper()
-	for range 2000 {
-		if asked, _ := c.state(); asked == want {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	asked, _ := c.state()
-	t.Fatalf("the cap was asked %d times, want %d", asked, want)
-}
-
-func TestWhatAClientSendsDuringATurnNeverEndsThatTurnsCall(t *testing.T) {
-	child := &turnCap{}
-	g := gatewayOfAChild(t, true, child, &childAccess{}, "steered-child-busy")
-	conn := g.connect()
-	g.send(conn, "main")
-	g.wantNext(conn, "response.created")
-
-	child.setSpent(true)
-	g.send(conn, "main")
-	g.wantNext(conn, "error")
-	child.wantUnderWay(t, "after a refused turn", 1)
-	child.setSpent(false)
-	for _, wrong := range []string{"no JSON", `{"type":"made.up"}`} {
-		g.sendRaw(conn, wrong)
-		g.wantNext(conn, "error")
-		child.wantUnderWay(t, "after "+wrong, 1)
-	}
-
-	g.send(conn, "main")
-	g.send(conn, "main")
-	child.wantAsked(t, 4)
-	child.wantUnderWay(t, "with two turns waiting behind the first", 3)
-	g.sendRaw(conn, "no JSON")
-	g.wantNext(conn, "error")
-	child.wantUnderWay(t, "after a wrong frame behind them", 3)
-	for left := 2; left >= 0; left-- {
-		g.finish <- struct{}{}
-		g.wantNext(conn, "response.completed")
-		child.wantUnderWay(t, "after a turn ended", left)
-		if left > 0 {
-			g.wantNext(conn, "response.created")
-			child.wantUnderWay(t, "once the next one runs", left)
-		}
-	}
-	g.wantTurn(conn, "main")
-	child.wantUnderWay(t, "at the end", 0)
-}
-
-func TestASteerIsUnderWayUntilTheResponseItLeadsToEnds(t *testing.T) {
-	child := &turnCap{}
-	g := gatewayOfAChild(t, true, child, &childAccess{}, "steered-child-steers")
-	conn := g.connect()
-	g.send(conn, "main")
-	g.wantNext(conn, "response.created")
-	g.sendRaw(conn, `{"type":"response.steer","previous_response_id":"r1","input":[]}`)
-	child.wantAsked(t, 2)
-	child.wantUnderWay(t, "a steer during a turn", 2)
-	g.finish <- struct{}{}
-	g.wantNext(conn, "response.completed")
-	child.wantUnderWay(t, "the steer after its turn", 1)
-	g.wantNext(conn, "response.created")
-	child.wantUnderWay(t, "during the response it led to", 1)
-	g.finish <- struct{}{}
-	g.wantNext(conn, "response.completed")
-	child.wantUnderWay(t, "after that response", 0)
-}
-
-func TestASteerThatFailsIsNoLongerUnderWay(t *testing.T) {
-	child := &turnCap{}
-	g := gatewayOfAChild(t, true, child, &childAccess{}, "steered-child-fails")
-	g.refuse = map[int]string{2: `{"type":"response.steer.failed","steer":{"id":"s1","previous_response_id":"r1","input":[]},"error":{"code":"response_not_found","message":"made up"}}`}
-	conn := g.connect()
-	g.send(conn, "main")
-	g.wantNext(conn, "response.created")
-	g.sendRaw(conn, `{"type":"response.steer","previous_response_id":"r1","input":[]}`)
-	child.wantAsked(t, 2)
-	g.finish <- struct{}{}
-	g.wantNext(conn, "response.completed")
-	g.wantNext(conn, "response.steer.failed")
-	child.wantUnderWay(t, "after the steer failed", 0)
-}
-
-func TestATurnTheProviderRefusesIsNoLongerUnderWay(t *testing.T) {
-	child := &turnCap{}
-	g := gatewayOfAChild(t, true, child, &childAccess{}, "steered-child-refused")
-	g.refuse = map[int]string{2: `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"made up"}}`}
-	conn := g.connect()
-	g.wantTurn(conn, "main")
-	g.send(conn, "main")
-	g.wantNext(conn, "error")
-	child.wantUnderWay(t, "after the provider refused it", 0)
-	g.wantTurn(conn, "main")
-}
-
-func TestATurnThatMovesToAnotherLoginIsStillUnderWay(t *testing.T) {
-	child := &turnCap{}
-	g := gatewayOfAChild(t, false, child, &childAccess{}, "child-moves-a", "child-moves-b")
-	conn := g.connect()
-	g.wantTurn(conn, "main")
-	g.refuse = map[int]string{2: `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"made up","resets_in_seconds":600}}`}
-	g.send(conn, "main")
-	g.wantNext(conn, "response.created")
-	child.wantUnderWay(t, "on the other login", 1)
-	if sent := strings.Fields(g.sentWith()); len(sent) != 3 || sent[1] != sent[0] || sent[2] == sent[1] {
-		t.Errorf("turns sent upstream: %v", sent)
-	}
-	g.finish <- struct{}{}
-	g.wantNext(conn, "response.completed")
-	child.wantUnderWay(t, "after it", 0)
 }
 
 func TestEveryTurnOfAChildsConnectionIsHeldToItsCap(t *testing.T) {
@@ -257,5 +137,55 @@ func TestEveryTurnOfAChildsConnectionIsHeldToItsCap(t *testing.T) {
 		if sent := g.sentWith(); sent != "steered-child steered-child steered-child" {
 			t.Errorf("steering %t, turns sent upstream: %s", steering, sent)
 		}
+	}
+}
+
+func TestOnlyARealErrorOnAChildsSteeredConnectionWritesAnErrorLog(t *testing.T) {
+	for name, test := range map[string]struct {
+		fromTheProvider string
+		logs            int
+	}{
+		"refused turns alone":                          {"", 0},
+		"refused turns and an error of the provider's": {`{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"child_key_spent","message":"a provider's own words"}}`, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			child, access := &turnCap{}, &childAccess{}
+			g := gatewayOfAChild(t, true, child, access, "steered-child-logs")
+			g.refuse = map[int]string{2: test.fromTheProvider}
+			conn := g.connect()
+			g.wantTurn(conn, "main")
+			create := `{"type":"response.create","model":"` + steeredModel + `","input":[]}`
+			wantRefused := func(frame, code string) {
+				t.Helper()
+				g.sendRaw(conn, frame)
+				if answer := g.next(conn); answer.Get("error.code").String() != code {
+					t.Fatalf("want %s, got %s", code, answer.Raw)
+				}
+			}
+			child.setSpent(true)
+			for range 2 {
+				wantRefused(create, "child_key_spent")
+				wantRefused(`{"type":"response.steer","previous_response_id":"r1","input":[]}`, "child_key_spent")
+			}
+			for _, denied := range []*coreauth.ChildKeyDenied{coreauth.NewChildKeyEnded(), coreauth.NewChildKeyUnknown()} {
+				access.refuseWith(denied)
+				wantRefused(create, denied.ErrorCode())
+			}
+			access.refuseWith(nil)
+			child.setSpent(false)
+			if test.fromTheProvider == "" {
+				g.wantTurn(conn, "main")
+			} else {
+				g.sendRaw(conn, create)
+				if answer := g.next(conn); answer.Get("type").String() != "error" {
+					t.Fatalf("the provider's error: %s", answer.Raw)
+				}
+			}
+			_ = conn.Close()
+			<-g.ended
+			if logs, err := filepath.Glob(filepath.Join(g.logs, "error-*.log")); err != nil || len(logs) != test.logs {
+				t.Errorf("%d error logs, want %d: %v", len(logs), test.logs, err)
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -135,12 +136,56 @@ func TestASpentChildIsRefusedOnEveryPathAndItsParentNeverNotices(t *testing.T) {
 	if child := g.child("child-1"); child.Get("refused").Int() != refusedCalls || child.Get("used_usd").Float() != 1 {
 		t.Errorf("want %d refusals: %s", refusedCalls, child.Raw)
 	}
-	if own, parents := g.status(key).Get("keys.#.key").Raw, g.status("client-agent").Get("keys.#.key").Raw; own != parents || own == "" {
-		t.Errorf("the child's view of the budgets: %s, its parent's %s", own, parents)
+	if status, body := g.call(http.MethodGet, "/v1/budgets", key, "", nil); status != http.StatusForbidden || ojson.Get(body, "error.code").String() != "child_key_not_allowed" {
+		t.Errorf("the child read the budgets: %d %s", status, body)
 	}
 	g.mustCall("/v1/messages", "client-agent", claudeCall, nil)
 	if strings.Contains(g.log.String(), key) {
 		t.Error("the child key is in the log")
+	}
+}
+
+func (g *gateway) errorLogs() (names []string) {
+	g.t.Helper()
+	logs, err := filepath.Glob(filepath.Join(g.process.Dir, "auths", "logs", "error-*.log"))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	for _, log := range logs {
+		names = append(names, filepath.Base(log))
+	}
+	return names
+}
+
+func TestARefusedChildKeyWritesNoErrorLog(t *testing.T) {
+	t.Parallel()
+	g, _, _, _ := dollarGateway(t, "  openai-compatibility:\n", "  meta: [{name: muse-made-up, base-url: UPSTREAM, keys: [{api-key: upstream-muse}]}]\n  openai-compatibility:\n")
+	g.putChild("ended", childTerms{ended: true})
+	spent := g.keyOfChild("spent", "1")
+	socket := g.websocket("/v1/responses", spent)
+	if served := turn(t, socket, websocketTurn); served.Get("type").String() != "response.completed" {
+		t.Fatal(served.Raw)
+	}
+	if refused := turn(t, socket, websocketTurn); refused.Get("error.code").String() != "child_key_spent" {
+		t.Fatal(refused.Raw)
+	}
+	_ = socket.Close()
+	for code, key := range map[string]string{"child_key_unknown": childKeyOf("never put"), "child_key_ended": childKeyOf("ended"), "child_key_spent": spent} {
+		for _, call := range slices.Concat(messagesCalls, codexCalls, otherCalls) {
+			if _, _, body := g.answer(call.path, key, call.body); body.Get("error.code").String() != code {
+				t.Errorf("%s: %s, want %s", call.path, body.Raw, code)
+			}
+		}
+	}
+	if _, _, body := g.answer("/v1/realtime/client_secrets", spent, `{}`); body.Get("error.code").String() != "child_key_not_allowed" {
+		t.Errorf("a client secret: %s", body.Raw)
+	}
+	if status, _, body := g.answer("/v1/messages", g.keyOfChild("free", "null"), `{"model":"no-such-model","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`); status < http.StatusBadRequest {
+		t.Fatalf("a model nobody has: %d %s", status, body.Raw)
+	}
+	eventually(t, "the real error is logged", func() bool { return len(g.errorLogs()) > 0 })
+	if logs := g.errorLogs(); len(logs) != 1 || !strings.Contains(logs[0], "v1-messages") {
+		t.Errorf("want only the log of the real error: %d logs %q", len(logs), logs)
 	}
 }
 
