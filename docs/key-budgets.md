@@ -103,6 +103,60 @@ under a third shows only as `outside_use`. When the logins are on different plan
 `from_usd` and `to_usd` as a ratio: they are a mean of the two. A second change that comes
 before the logins have learned the first isn't told.
 
+### Child keys
+
+A listed key with `may-have-children: true` can give a part of its work a key of its own, with
+a cap in dollars. Not a `control` key, and not `other`.
+
+```yaml
+    - {name: agent, mode: free, may-have-children: true}
+```
+
+Whoever holds the parent's key makes the child's: `sk-t3c-` and 32 random hex digits. The
+gateway is only told its SHA-256, and never stores or logs the key.
+
+```
+PUT /v1/budgets/keys/<id>        with the parent's key
+{"key_sha256": "<64 hex digits>", "label": "a thread", "cap_usd": 25, "expires_at": "2027-01-31T00:00:00Z", "ended": false}
+-> {"id": "<id>", "used_usd": 0}
+```
+
+- The id is 1 to 128 letters, digits, `-` or `_`. Send it again, with every field, to change
+  the label, the cap or the expiry, to end the key, or to open an ended one before it expires.
+- `cap_usd: null` is no cap, `0` refuses every call. A cap below what is used is taken.
+- `403`: the key may not have children, or is a child itself. `404`: the id is another key's
+  child. `409`: the id has another key, or the key another id. `503`: it couldn't be stored,
+  send it again.
+
+`GET /v1/budgets/keys?after=<cursor>` lists the calling key's children with their use since
+`counting_since`: `used_usd` at API list price, `calls`, `tokens`, `unpriced_models` and
+`refused`. With the `next` of an earlier answer it gives only those that changed since. Without
+one, or with one the gateway doesn't know, as after a restart, it gives all that haven't expired.
+`parent.used_usd_today` is what counts on the parent's own name today, so without what
+`subagents-as` books elsewhere.
+
+A call with a child key is its parent's call to everything else here: the mode, the pace, the
+holds, `subagents-as`, the ledger, the usage history and `GET /v1/budgets`. Besides that it counts
+on the child. A child key anywhere in a request decides it, whatever other key is beside it, a
+Realtime client secret too. Two different child keys in one request are `child_key_unknown`.
+
+| `code` | Status | When |
+| --- | --- | --- |
+| `child_key_spent` | 429 | what is used and the calls under way reach the cap |
+| `child_key_ended` | 401 | it was ended, or has expired |
+| `child_key_unknown` | 401 | the gateway doesn't know it, or its parent may no longer have children |
+| `child_key_not_allowed` | 403 | on `/v1/budgets/keys`, for a new Realtime client secret, and on `/v1/tunnel` |
+
+They hold with `enforce: off` too, and count nowhere as a refusal of the parent's. While the
+stored child keys can't be read, their calls get a `503` and `problems` says
+`child_keys_not_loaded`.
+
+An expired key stays known as ended for 35 days. When the store is lost, send the same
+`PUT` again: the key works as before, and its use starts at 0 with a new `counting_since`.
+
+A gateway from before this setting refuses the whole block, so set `may-have-children` after the
+update, and take it out before you go back to one.
+
 ### The names file
 
 ```json
@@ -305,7 +359,7 @@ key and every login, with the login's email masked. Without the block the answer
 - `limits`, `changes` and each key's `mode`, `mode_in_file` and `mode_until`: what is changed
   now. `agent_bounds`: what the day's changes have used.
 - `events`: the last 24 hours of the feed.
-- `problems`: what is wrong with the ledger, the block, the names or the prices.
+- `problems`: what is wrong with the ledger, the block, the names, the prices or the child keys.
 - `null` means not known, never 0.
 
 The levels, rates and check come from the [usage history](usage-history.md) and need it on.
@@ -341,13 +395,15 @@ past as well. Prices that depend on the time of day are left out.
 
 Sums per hour, key, provider, login, model, prompt size and service tier, for 35 days, in
 the proxy's KV store (`server.kv-store`) under `kb:v1:`. A login is stored by its index,
-never by its email. The pots, the day's refusals, the changes and the feed are kept there too. A change is
-written before it is answered, spare's opening before it counts, an event before it is
-shown, and a redemption before its request leaves: nothing is redeemed when that fails. The
-rest is written every 10 seconds and at shutdown, after the last usage records are in, so a
-crash loses up to 10 seconds of it. After restoring the store from a backup, the day's count
-of redemptions can be one short. When the store is off or can't be read, counting goes on in memory, `problems`
-says so, and calls aren't affected. In Home mode the ledger is off, and no call is refused.
+never by its email. The pots, the day's refusals, the changes and the feed are kept there
+too, and each child key by its hash, with its use. A change and a child key are written
+before they are answered, spare's opening before it counts, an event before it is shown, and
+a redemption before its request leaves: nothing is redeemed when that fails. The rest is
+written every 10 seconds and at shutdown, after the last usage records are in, so a crash
+loses up to 10 seconds of it. After restoring the store from a backup, the day's count of
+redemptions can be one short. When the store is off or can't be read, counting goes on in
+memory, `problems` says so, and calls aren't affected. In Home mode the ledger is off, and
+no call is refused.
 
 ## Switching a login on or off
 

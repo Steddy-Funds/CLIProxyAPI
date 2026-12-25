@@ -34,10 +34,15 @@ type childBench struct {
 
 func (b *childBench) boot() {
 	b.t.Helper()
-	b.Budgets = newBudgets(Deps{}, NewKV(func() (kvstore.KVClient, bool, error) { return b.client, b.client != nil, nil }), func() time.Time { return b.now })
+	b.Budgets = b.withoutItsFlusher(NewKV(func() (kvstore.KVClient, bool, error) { return b.client, b.client != nil, nil }))
 	b.Budgets.SetClientKeys([]string{"k-other", " k-agents ", "k-long"})
 	b.Budgets.Apply(b.block("agents", "long"))
-	b.t.Cleanup(func() { b.client = nil })
+}
+
+func (b *childBench) withoutItsFlusher(store *KV) *Budgets {
+	budgets := newBudgets(Deps{}, store, func() time.Time { return b.now })
+	budgets.stop = func() {}
+	return budgets
 }
 
 func (b *childBench) block(parents ...string) *config.KeyBudgetsConfig {
@@ -205,6 +210,13 @@ func TestAChildIsUnknownWithoutAParentThatMayHaveIt(t *testing.T) {
 	if _, refusal := b.ChildKeys(context.Background(), "k-agents", ""); refusal == nil || refusal.Code != CodeNoChildKeys {
 		t.Errorf("a list without a block: %+v", refusal)
 	}
+	b.boot()
+	b.client.getErr = func(string) error { return errors.New("not now") }
+	withoutParents := b.withoutItsFlusher(storeOn(b.client))
+	withoutParents.Apply(b.block())
+	b.Budgets = withoutParents
+	answers("no key may have children, so none is waited for", "child_key_unknown")
+	b.client.getErr = nil
 	var none *Budgets
 	if _, refused := none.ChildAccess().Authenticate(context.Background(), &http.Request{Header: http.Header{"X-Api-Key": {madeUpChildKey("1")}}}); refusalCode(refused) != "child_key_unknown" {
 		t.Errorf("without budgets: %v", refused)
@@ -267,8 +279,11 @@ func TestTheCursorGivesWhatChangedSinceIt(t *testing.T) {
 	step("none", "", "a", "b")
 	step("not a cursor", "x-1", "a", "b")
 	step("a number of the future", one+"000", "a", "b")
+	if _, refusal := b.PutChildKey(context.Background(), "k-long", Child{ID: "of-long", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("3"))); refusal != nil {
+		t.Fatal(refusal)
+	}
 	_, ofAnother := b.list("")
-	if other, _ := b.ChildKeys(context.Background(), "k-long", ofAnother.Next); len(other.Keys) != 0 {
+	if other, _ := b.ChildKeys(context.Background(), "k-long", ofAnother.Next); len(other.Keys) != 1 || other.Keys[0].ID != "of-long" {
 		t.Errorf("another parent sees %+v", other.Keys)
 	}
 	b.now = b.now.Add(25 * time.Hour)
@@ -284,13 +299,15 @@ func TestChildKeysOutliveARestart(t *testing.T) {
 	b := newChildBench(t)
 	b.mustPut("a", "1", new(2.5))
 	b.used("a", 1_000_000)
+	ctx, _ := auth.WithChildCall(context.Background(), "a")
+	b.HandleUsage(ctx, usage.Record{Provider: "claude", Model: "made-up", Detail: usage.Detail{InputTokens: 10}})
 	b.children.Refused("a", b.now)
 	_, before := b.list("")
 	b.Shutdown(context.Background())
 	b.now = b.now.Add(time.Minute)
 	b.boot()
 	_, after := b.list("")
-	if first, second := before.Keys[0], after.Keys[0]; len(after.Keys) != 1 || second.UsedUSD != first.UsedUSD || second.Calls != 1 || second.Refused != 1 ||
+	if first, second := before.Keys[0], after.Keys[0]; len(after.Keys) != 1 || second.UsedUSD != first.UsedUSD || second.Calls != 2 || !slices.Equal(second.UnpricedModels, []string{"made-up"}) || second.Refused != 1 ||
 		*second.CapUSD != 2.5 || !second.CountingSince.Equal(first.CountingSince) || second.Tokens != first.Tokens || second.Label != first.Label || !second.ExpiresAt.Equal(first.ExpiresAt) {
 		t.Errorf("before %+v, after %+v", first, second)
 	}
@@ -363,6 +380,16 @@ func TestWhileTheStoreCantBeReadAChildIsNeitherKnownNorUnknown(t *testing.T) {
 	}
 }
 
+func TestWithoutTheNamesAChildIsNeitherKnownNorUnknown(t *testing.T) {
+	b := newChildBench(t)
+	b.mustPut("a", "1", nil)
+	b.names += ".missing"
+	b.boot()
+	if _, refused := b.ask(madeUpChildKey("1")); refused.HTTPStatusCode() != http.StatusServiceUnavailable || refusalCode(refused) != "" {
+		t.Errorf("%v", refused)
+	}
+}
+
 func TestADamagedRecordCostsOnlyThatChild(t *testing.T) {
 	b := newChildBench(t)
 	b.mustPut("a", "1", nil)
@@ -431,7 +458,7 @@ func TestAnotherStoreGetsEveryChild(t *testing.T) {
 func TestWithoutAStoreChildrenLiveInMemory(t *testing.T) {
 	b := newChildBench(t)
 	b.client = nil
-	budgets := newBudgets(Deps{}, storeOn(nil), func() time.Time { return testNow })
+	budgets := b.withoutItsFlusher(storeOn(nil))
 	b.Budgets = budgets
 	b.SetClientKeys([]string{"k-agents"})
 	b.Apply(b.block("agents"))
