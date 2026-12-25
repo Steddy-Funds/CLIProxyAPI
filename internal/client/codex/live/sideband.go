@@ -46,6 +46,7 @@ type liveSession struct {
 	callID                string
 	authID                string
 	model                 string
+	askedModel            string
 	sessionID             string
 	parentSessionID       string
 	ownerPrincipal        string
@@ -388,7 +389,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 				coreexecutor.ExecutionSessionMetadataKey: callID,
 			},
 		}
-		selection, selected, errSelect = h.selectOAuth(ctx, session.model, selectionOpts)
+		selection, selected, errSelect = h.selectOAuth(auth.WithBudgetModel(ctx, session.askedModel), session.model, selectionOpts)
 	}
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)

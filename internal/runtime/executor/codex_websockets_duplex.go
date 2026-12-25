@@ -230,7 +230,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					authPayload = withModel
 				}
 			}
-			errPayload, errAuth := cliproxyexecutor.AuthorizeWebsocketTurn(streamCtx, authPayload)
+			errPayload, errAuth := cliproxyexecutor.AuthorizeWebsocketTurn(streamCtx, authPayload, explicitModel)
 			if errAuth != nil {
 				fail(errAuth)
 				return false, false

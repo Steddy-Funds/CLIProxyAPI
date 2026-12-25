@@ -50,6 +50,8 @@ type Gate struct {
 	beyond    []beyondPot
 	refused   refusals
 	overPool  map[string]time.Time
+
+	lastRefused lastRefusals
 }
 
 var (
@@ -312,7 +314,7 @@ func (s standing) modeNow(controls Controls, now time.Time) string {
 	return s.mode
 }
 
-func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.View, denied *auth.BudgetDenied) {
+func (g *Gate) Admit(key, askedModel string, providers []string, now time.Time) (view auth.View, denied *auth.BudgetDenied) {
 	if key == "" {
 		return auth.View{}, nil
 	}
@@ -329,7 +331,7 @@ func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.V
 		}
 	}
 	who := policy.standing(key)
-	report := func(err error, at time.Time) { g.report(who, names, err, at) }
+	report := func(err error, at time.Time) { g.report(who, askedModel, names, err, at) }
 	if who.rank == 0 {
 		return auth.View{}.ReportingFailures(report), nil
 	}
@@ -348,7 +350,7 @@ func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.V
 	}()
 	if !policy.enforces() {
 		if who.mode == config.KeyBudgetModeSpare {
-			return g.deny(who, []*auth.BudgetDenied{refusalOf(who, names[0], auth.BudgetReasonSpare, now.Add(time.Hour), now)}, now)
+			return g.deny(who, askedModel, []*auth.BudgetDenied{refusalOf(who, names[0], auth.BudgetReasonSpare, now.Add(time.Hour), now)}, now)
 		}
 		return auth.View{}, nil
 	}
@@ -390,7 +392,7 @@ func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.V
 		}
 	}()
 	if len(whole) == len(names) {
-		return g.deny(who, whole, now)
+		return g.deny(who, askedModel, whole, now)
 	}
 	view = auth.NewView(withheld, end).ReportingFailures(report)
 	if len(whole) > 0 {
@@ -461,10 +463,15 @@ func refusalOf(who standing, provider, reason string, opens, now time.Time) *aut
 	return &auth.BudgetDenied{Key: who.name, Provider: provider, Reason: reason, RetryAt: opens}
 }
 
-func (g *Gate) deny(who standing, all []*auth.BudgetDenied, now time.Time) (auth.View, *auth.BudgetDenied) {
+func (g *Gate) deny(who standing, askedModel string, all []*auth.BudgetDenied, now time.Time) (auth.View, *auth.BudgetDenied) {
 	first := slices.MinFunc(all, func(a, b *auth.BudgetDenied) int { return a.RetryAt.Compare(b.RetryAt) })
-	g.count(who, first.Provider, first.Reason, now)
+	g.refuse(who, askedModel, first, now)
 	return auth.View{}, first
+}
+
+func (g *Gate) refuse(who standing, askedModel string, denied *auth.BudgetDenied, now time.Time) {
+	g.lastRefused.add(who.name, askedModel, denied, now)
+	g.count(who, denied.Provider, denied.Reason, now)
 }
 
 func (b *book) place(key string) int {
@@ -579,7 +586,7 @@ func (p *provider) state(b *book, now time.Time) PotState {
 	}
 }
 
-func (g *Gate) report(who standing, names []string, err error, now time.Time) {
+func (g *Gate) report(who standing, askedModel string, names []string, err error, now time.Time) {
 	defer func() {
 		if panicked := recover(); panicked != nil {
 			log.WithField("panic", panicWithoutItsValue(panicked)).Error("key budgets: report failed")
@@ -589,7 +596,7 @@ func (g *Gate) report(who standing, names []string, err error, now time.Time) {
 		return
 	}
 	if no, ok := errors.AsType[*auth.BudgetDenied](err); ok {
-		g.count(who, no.Provider, no.Reason, now)
+		g.refuse(who, askedModel, no, now)
 		return
 	}
 	status, ok := errors.AsType[interface {

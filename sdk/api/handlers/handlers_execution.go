@@ -266,6 +266,7 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 	if grant != nil {
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
+	ctx = coreauth.WithBudgetModel(ctx, originalRequestedModel)
 	if errBudget := h.AuthManager.AdmitPluginExecutor(ctx, executorPluginID); errBudget != nil {
 		return nil, nil, executionErrorMessage(errBudget)
 	}

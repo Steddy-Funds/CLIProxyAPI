@@ -266,7 +266,7 @@ func TestManyCallersStopAtTheKeepLineOfTheRealChanges(t *testing.T) {
 		callers.Go(func() {
 			<-start
 			for range 20 {
-				if view, denied := w.gate.Admit("long", []string{"claude"}, opened); denied == nil && view.Withheld["a"] == nil {
+				if view, denied := w.gate.Admit("long", "made-up", []string{"claude"}, opened); denied == nil && view.Withheld["a"] == nil {
 					mu.Lock()
 					served++
 					mu.Unlock()

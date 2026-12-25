@@ -4,10 +4,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
@@ -173,5 +176,46 @@ func TestUnsupportedRealtimeCapabilitiesUseStandardError(t *testing.T) {
 		if !strings.Contains(recorder.Body.String(), `"type":"not_supported_error"`) || !strings.Contains(recorder.Body.String(), `"code":"realtime_capability_not_supported"`) {
 			t.Errorf("%s body = %s", path, recorder.Body.String())
 		}
+	}
+}
+
+type budgetThatRefuses struct{ models []string }
+
+func (b *budgetThatRefuses) Admit(key, askedModel string, _ []string, now time.Time) (auth.View, *auth.BudgetDenied) {
+	b.models = append(b.models, askedModel)
+	return auth.View{}, &auth.BudgetDenied{Key: key, Provider: "codex", Reason: auth.BudgetReasonPace, RetryAt: now.Add(time.Hour)}
+}
+
+func (b *budgetThatRefuses) Release(view auth.View) { view.End() }
+
+func (b *budgetThatRefuses) HoldsInForce(string, time.Time) bool { return false }
+
+func TestTheBudgetHearsTheModelOfTheCall(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := auth.NewManager(nil, nil, nil)
+	budget := &budgetThatRefuses{}
+	manager.SetKeyBudget(budget)
+	handler := NewHandler(manager, nil)
+	handler.sessions.put("call-123", liveSession{authID: "codex-oauth", model: defaultLiveModel, askedModel: "gpt-realtime"})
+	router := gin.New()
+	router.POST("/v1/realtime/calls/:call_id/hangup", handler.HandleHangup)
+	router.GET("/v1/live/:call_id", handler.HandleSideband)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
+	answer, err := http.Post(server.URL+"/v1/realtime/calls/call-123/hangup", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = answer.Body.Close()
+	_, upgrade, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/live/call-123", nil)
+	if err == nil || upgrade == nil {
+		t.Fatalf("the sideband: %v %+v", err, upgrade)
+	}
+	if answer.StatusCode != http.StatusTooManyRequests || upgrade.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("the hangup %d, the sideband %d", answer.StatusCode, upgrade.StatusCode)
+	}
+	if want := []string{"gpt-realtime", "gpt-realtime"}; !slices.Equal(budget.models, want) {
+		t.Errorf("the budget hears %q", budget.models)
 	}
 }

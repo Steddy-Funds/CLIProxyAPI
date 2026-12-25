@@ -56,17 +56,17 @@ type websocketTurnAuthorizerKey struct{}
 // WithWebsocketTurnAuthorizer supplies a per-turn frontend access check for
 // follow-up response.create and response.append frames on a duplex socket.
 // Returning a non-empty error payload rejects the turn while keeping the socket open.
-func WithWebsocketTurnAuthorizer(ctx context.Context, authorize func([]byte) ([]byte, error)) context.Context {
+func WithWebsocketTurnAuthorizer(ctx context.Context, authorize func(payload []byte, modelInTheFrame string) ([]byte, error)) context.Context {
 	return context.WithValue(ctx, websocketTurnAuthorizerKey{}, authorize)
 }
 
-func AuthorizeWebsocketTurn(ctx context.Context, payload []byte) ([]byte, error) {
+func AuthorizeWebsocketTurn(ctx context.Context, payload []byte, modelInTheFrame string) ([]byte, error) {
 	if ctx == nil {
 		return nil, nil
 	}
-	authorize, _ := ctx.Value(websocketTurnAuthorizerKey{}).(func([]byte) ([]byte, error))
+	authorize, _ := ctx.Value(websocketTurnAuthorizerKey{}).(func([]byte, string) ([]byte, error))
 	if authorize == nil {
 		return nil, nil
 	}
-	return authorize(payload)
+	return authorize(payload, modelInTheFrame)
 }
