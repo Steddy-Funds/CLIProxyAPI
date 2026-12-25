@@ -143,10 +143,10 @@ normal reserve while its free resets are not known:
 
 ### Key budgets
 
-Where a `key-budgets` block holds guaranteed capacity on a
-provider, that hold replaces the reserve above: no login of the provider is set
-aside for being low. With `enforce: off`, without a `key-budgets` block, or on usage
-levels over an hour old, the reserve applies as described.
+Where a [`key-budgets`](key-budgets.md) block holds guaranteed capacity on a provider,
+that hold replaces the reserve above: no login of the provider is set aside for being
+low. With `enforce: off`, without a `key-budgets` block, or on usage levels over an hour
+old, the reserve applies as described.
 
 A step whose logins are all withheld from the client key is passed over like one
 without logins. When no step serves the request, the answer is the budget's own
@@ -172,10 +172,9 @@ the chain on an error such as a 403 or 503. A successful switch logs the
 requested model, serving model and provider, and reason.
 
 Unmatched requests, pinned logins, continuations bound to a login of any of the
-request's providers, forced
-providers, plugin routing decisions, Home mode, image, speech, decisions, and
-token counting use their existing execution paths. SDK clients can opt an
-individual request out with `auth.WithModelRoutingExempt`. Handlers supply
+request's providers, forced providers, plugin routing decisions, Home mode, image,
+speech, decisions, and token counting use their existing execution paths. SDK clients
+can opt an individual request out with `auth.WithModelRoutingExempt`. Handlers supply
 `auth.WithModelRouteProviderResolver` to apply entry-protocol rules. Without
 that resolver the SDK uses the registry and omits `gemini-interactions` for
 fallback targets.
