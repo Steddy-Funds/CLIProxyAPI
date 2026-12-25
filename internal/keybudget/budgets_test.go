@@ -262,7 +262,7 @@ func TestReaderSeesItsOwnLineAndTheManagerAll(t *testing.T) {
 	if keys := reader.Get("keys.#.key").Raw; keys != `["swarm"]` || reader.Get("you.role").String() != RoleReader {
 		t.Errorf("a reader sees %s as %s", keys, reader.Get("you").Raw)
 	}
-	if strings.Contains(reader.Raw, "example.com") || strings.Contains(reader.Raw, `"logins"`) || strings.Contains(reader.Get("keys").Raw, "product") {
+	if strings.Contains(reader.Raw, "example.com") || reader.Get("providers.#.logins").Raw != "[]" || strings.Contains(reader.Raw, `"i1"`) || strings.Contains(reader.Get("keys").Raw, "product") {
 		t.Errorf("a reader sees logins or another key: %s", reader.Raw)
 	}
 	if usd := reader.Get("keys.0.by_provider.claude.today_usd").Float(); usd <= 0 || usd != reader.Get("keys.0.week.usd").Float() {
