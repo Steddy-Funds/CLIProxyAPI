@@ -76,3 +76,21 @@ func TestEachTurnOfAChildsWebsocketIsACallOfItsOwn(t *testing.T) {
 		t.Errorf("error %v, a child %q out of nowhere", err, coreauth.ChildFromContext(turn))
 	}
 }
+
+func TestAChildKeyCantOpenTheRelaysWebsocket(t *testing.T) {
+	server := budgetServer(t, true)
+	server.accessManager.SetProviders([]sdkaccess.Provider{childAccess{}})
+	server.wsAuthEnabled.Store(true)
+	opened := 0
+	server.AttachWebsocketRoute("/test-relay", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		opened++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	refused := answerTo(server, http.MethodGet, "/test-relay", "a-child")
+	if code := ojson.ParseBytes(refused.Body.Bytes()).Get("error.code").String(); refused.Code != http.StatusForbidden || code != "child_key_not_allowed" || opened != 0 {
+		t.Errorf("a child key: %d %s, opened %d", refused.Code, refused.Body, opened)
+	}
+	if answer := answerTo(server, http.MethodGet, "/test-relay", "its-parent"); answer.Code != http.StatusNoContent || opened != 1 {
+		t.Errorf("another key: %d %s, opened %d", answer.Code, answer.Body, opened)
+	}
+}
