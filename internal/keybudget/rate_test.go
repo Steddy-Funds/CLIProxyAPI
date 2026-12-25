@@ -85,6 +85,7 @@ type meter struct {
 type rig struct {
 	now    time.Time
 	store  *fakeStore
+	feed   *gateFeed
 	ledger *fakeLedger
 	book   *RateBook
 	margin float64
@@ -95,7 +96,7 @@ type rig struct {
 }
 
 func newRig(meters ...*meter) *rig {
-	r := &rig{now: monday, store: &fakeStore{values: map[string]string{}}, ledger: &fakeLedger{hours: map[string]map[int64]float64{}}, margin: 1.5, meters: meters}
+	r := &rig{now: monday, store: &fakeStore{values: map[string]string{}}, feed: &gateFeed{}, ledger: &fakeLedger{hours: map[string]map[int64]float64{}}, margin: 1.5, meters: meters}
 	r.restart()
 	return r
 }
@@ -116,7 +117,7 @@ func (r *rig) restart() {
 			}
 		}
 		return false
-	}}, Neighbours{Store: r.store}, RateSettings{
+	}}, Neighbours{Store: r.store, Feed: r.feed}, RateSettings{
 		Margin: func() float64 { return r.margin },
 		Prices: func() string { return r.prices },
 		Since: func(provider string) time.Time {
@@ -688,8 +689,97 @@ func TestATimeNamedLateEndsTheFailureTheChangeCaused(t *testing.T) {
 	}
 	r.since = changed.Add(poll)
 	r.poll()
-	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() || !near(r.rate(t, m), 28.5, 0.5) {
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() || check.Jump != (RateJump{}) || !near(r.rate(t, m), 28.5, 0.5) {
 		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+	}
+}
+
+func TestAWorthThatChangesUnannouncedIsToldOnce(t *testing.T) {
+	a, b := claude("a"), claude("b")
+	r := newRig(a, b)
+	r.poll()
+	blocks := func(count int, usdPerPoint float64, meters ...*meter) {
+		for range count {
+			for _, m := range meters {
+				if m.used > 85 {
+					m.used, m.resetsAt = 0, m.resetsAt.Add(7*24*time.Hour)
+					r.poll()
+				}
+				for range 10 {
+					r.use(m, usdPerPoint, 1)
+					r.poll()
+				}
+			}
+		}
+	}
+	blocks(5, 57, a, b)
+	changed := r.now
+	blocks(1, 28.5, a)
+	if check := r.book.Check("claude"); !check.Ready || check.Good != 9 || check.Jump != (RateJump{}) || len(r.feed.events) != 0 {
+		t.Fatalf("after one bad block: %+v", check)
+	}
+	r.restart()
+	blocks(1, 28.5, b)
+	jump := r.book.Check("claude").Jump
+	if !near(jump.FromUSD, 57, 0.01) || !near(jump.ToUSD, 28.5, 0.01) || jump.Since.After(changed) || changed.Sub(jump.Since) > 10*poll {
+		t.Fatalf("jump %+v, the block it fell into began up to ten polls before %s", jump, changed)
+	}
+	r.restart()
+	blocks(1, 28.5, a)
+	if again := r.book.Check("claude").Jump; again != jump {
+		t.Fatalf("restarted: %+v, was %+v", again, jump)
+	}
+	for range 12 {
+		blocks(1, r.rate(t, a), a)
+	}
+	if check := r.book.Check("claude"); !check.FailingSince.IsZero() || check.Jump != (RateJump{}) {
+		t.Fatalf("after it passes again: %+v", check)
+	}
+	told := r.feed.events
+	if len(told) != 1 || told[0].Kind != EventRateJump || told[0].Provider != "claude" || told[0].Key != "" || told[0].ID == "" ||
+		told[0].Detail["from_usd"] != jump.FromUSD || told[0].Detail["to_usd"] != jump.ToUSD || told[0].Detail["since"] != jump.Since {
+		t.Fatalf("told %+v", told)
+	}
+}
+
+func TestWhichBadBlocksAreAJump(t *testing.T) {
+	from := func(hour int) time.Time { return monday.Add(time.Duration(hour) * time.Hour) }
+	fine := judged{From: from(0), Moved: 10, Predicted: 10, USD: 570}
+	half := judged{From: from(2), Moved: 10, Predicted: 5, USD: 285}
+	third := judged{From: from(1), Moved: 10, Predicted: 3.4, USD: 194}
+	twice := judged{From: from(3), Moved: 10, Predicted: 20, USD: 1140}
+	outside, unknown := half, half
+	outside.Outside, unknown.USD = true, 0
+	for name, tc := range map[string]struct {
+		blocks []judged
+		want   RateJump
+	}{
+		"both halved":               {[]judged{fine, half, fine, half}, RateJump{FromUSD: 57, ToUSD: 28.5, Since: from(2)}},
+		"both doubled":              {[]judged{twice, twice, fine}, RateJump{FromUSD: 57, ToUSD: 114, Since: from(3)}},
+		"about the same":            {[]judged{third, half}, RateJump{FromUSD: 479 / 8.4, ToUSD: 23.95, Since: from(1)}},
+		"in opposite directions":    {[]judged{half, twice}, RateJump{}},
+		"by different factors":      {[]judged{half, {From: from(4), Moved: 10, Predicted: 3, USD: 171}}, RateJump{}},
+		"one used elsewhere":        {[]judged{half, half, outside}, RateJump{}},
+		"one from a version before": {[]judged{half, unknown}, RateJump{}},
+		"none bad":                  {[]judged{fine, fine}, RateJump{}},
+	} {
+		got, seen := jumpOf(tc.blocks, 1.5)
+		if seen != (tc.want != RateJump{}) || !near(got.FromUSD, tc.want.FromUSD, 0.01) || !near(got.ToUSD, tc.want.ToUSD, 0.01) || !got.Since.Equal(tc.want.Since) {
+			t.Errorf("%s: %+v %v", name, got, seen)
+		}
+	}
+}
+
+func TestACheckThatNeverPassedTellsNoJump(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	r.elevenPoints(m, 28)
+	for range 3 {
+		r.elevenPoints(m, r.rate(t, m)/2)
+	}
+	if check := r.book.Check("claude"); check.Ready || check.Blocks-check.Good < 2 || check.Jump != (RateJump{}) || len(r.feed.events) != 0 {
+		t.Fatalf("check %+v, told %+v", check, r.feed.events)
 	}
 }
 

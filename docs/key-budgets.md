@@ -88,6 +88,11 @@ the logins taught after it stays. What it drops doesn't come back when the setti
 `providers[].rates_since` shows it. A gateway from before this setting refuses the whole
 block, so take it out before you go back to one.
 
+A change nobody named shows by itself with the second bad block after it, as
+`error_check.rate_jump` and as an event of kind `rate_jump`. Nothing else changes: the logins
+learn the new worth block by block. To drop what they learned before, set `rates-since` to its
+`since`. Steady use of the logins outside the gateway looks the same.
+
 ### The names file
 
 ```json
@@ -255,7 +260,10 @@ key and every login, with the login's email masked. Without the block the answer
   has one, Claude goes by $28 and Codex is `null`.
 - `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
   dollars predicted within `hold-margin`. 9 of them have to pass. `failing_since` is set once
-  that can't happen any more, so with the second bad one.
+  that can't happen any more, so with the second bad one. `rate_jump` is set when a check that
+  had passed fails and its bad blocks are all off in the same direction by about the same
+  factor: a percent's worth went from `from_usd` to `to_usd`, and `since` is when the first of
+  them began. It stays until the check passes again.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
   login was used elsewhere. They teach no rate, and count in the check. A login's first block
   is measured against its own average, so steady use elsewhere shows only in the check.
@@ -276,9 +284,9 @@ attempt counts as a call, with the tokens it reported.
 Dollars are what the tokens would cost at API list price. They are not a bill.
 
 `GET /v1/budgets/events?after=<cursor>&limit=<1 to 500>` is the feed of the last 35 days,
-oldest first: changes made, ended and refused, and calls of a key with a guarantee that were
-refused. `next` is the cursor for the next call. A `control` key sees every event, another
-key its own.
+oldest first: changes made, ended and refused, calls of a key with a guarantee that were
+refused, free resets redeemed, and a percent whose worth jumped (`rate_jump`). `next` is the
+cursor for the next call. A `control` key sees every event, another key its own.
 
 `GET /v1/budgets/forecast?hours=<1 to 168>` says per provider what `spare` keys can use now
 and in the next hours, when spare capacity opens, what the `limited` keys may use, and which

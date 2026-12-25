@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 )
@@ -20,6 +21,7 @@ type gateway struct {
 	enabled      bool
 	budgets      *Budgets
 	learning     *Learning
+	feed         *EventFeed
 	used         float64
 }
 
@@ -45,6 +47,8 @@ func (g *gateway) start() {
 	if !g.ledgerIsSlow {
 		g.budgets.flush(context.Background())
 	}
+	g.feed = NewEventFeed(kv, func() time.Time { return g.now })
+	g.budgets.Join(Neighbours{Feed: g.feed})
 	g.learning = StartLearning(g.budgets)
 }
 
@@ -110,6 +114,31 @@ func TestLearnedRatesAreShownAndSurviveARestart(t *testing.T) {
 	if claude.Get("error_check.blocks").Int() != 2 || claude.Get("error_check.outside_use").Raw != "0" ||
 		login.Get("usd_per_percent").Float() != g.rate() || login.Get("outside_use").Raw != "0" || login.Get("free_resets").Raw != "null" {
 		t.Errorf("status: %s", claude.Raw)
+	}
+}
+
+func TestAJumpIsInTheStatusAndTheFeed(t *testing.T) {
+	g := newGateway(t)
+	g.poll()
+	g.points(70, 30)
+	g.used = 0
+	g.poll()
+	g.points(30, 30)
+	check := func() ojson.Result { return statusOf(t, g.budgets, "manager").Get("providers.0.error_check") }
+	if check().Get("blocks").Int() != 10 || check().Get("rate_jump").Raw != "null" {
+		t.Fatalf("before: %s", check().Raw)
+	}
+	g.points(20, 15)
+	jump := check().Get("rate_jump")
+	if !near(jump.Get("from_usd").Float(), 29, 1) || !near(jump.Get("to_usd").Float(), 15, 0.01) || jump.Get("since").String() == "" {
+		t.Fatalf("after: %s", check().Raw)
+	}
+	if err := g.feed.Flush(context.Background(), g.now); err != nil {
+		t.Fatal(err)
+	}
+	page, err := g.feed.Page("", 10, func(Event) bool { return true }, g.now)
+	if err != nil || len(page.Events) != 1 || page.Events[0].Kind != "rate_jump" || page.Events[0].Provider != "claude" {
+		t.Fatalf("feed: %+v %v", page, err)
 	}
 }
 
