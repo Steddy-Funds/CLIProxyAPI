@@ -153,7 +153,8 @@ func (b *Budgets) PutChildKey(ctx context.Context, principal string, child Child
 	child.Parent, child.Label = parent, hideKeys(child.Label, b.clientKeys.Load())
 	used, err := b.children.Put(child, keySHA256, now)
 	if err == nil {
-		evenIfTheCallerHangsUp := context.WithoutCancel(ctx)
+		evenIfTheCallerHangsUp, cancel := context.WithTimeout(context.WithoutCancel(ctx), savingTimeout)
+		defer cancel()
 		err = b.children.SaveNow(evenIfTheCallerHangsUp, child.ID, now)
 	}
 	switch {
