@@ -31,7 +31,6 @@ import (
 
 const (
 	gatewayConfigEnv = "KEY_BUDGET_TEST_GATEWAY_CONFIG"
-	limitsOnEnv      = "KEY_BUDGET_TEST_LIMITS_ON"
 	nowhere          = "http://127.0.0.1:1"
 )
 
@@ -48,11 +47,13 @@ func runGateway(path string) int {
 		fmt.Println("config:", err)
 		return 1
 	}
-	builder := NewBuilder().WithConfig(cfg).WithConfigPath(path)
-	if os.Getenv(limitsOnEnv) != "" {
-		builder = builder.WithHooks(Hooks{OnAfterStart: func(s *Service) { s.keyBudgetGate.SetControls(limitsOn{s.keyBudgets}) }})
+	if stored := os.Getenv(slowStoreEnv); stored != "" {
+		if err = serveFromASlowStore(stored); err != nil {
+			fmt.Println("store:", err)
+			return 1
+		}
 	}
-	service, err := builder.Build()
+	service, err := NewBuilder().WithConfig(cfg).WithConfigPath(path).Build()
 	if err != nil {
 		fmt.Println("build:", err)
 		return 1
@@ -157,7 +158,7 @@ func gatewayIn(t *testing.T, upstream, block string) gatewayFiles {
 	dir := t.TempDir()
 	files := gatewayFiles{dir: dir, config: filepath.Join(dir, "config.yaml"), names: filepath.Join(dir, "key-names.json"), port: port}
 	var names []string
-	for key, name := range map[string]string{"client-product": "product", "client-agent": "agent", "client-manager": "manager"} {
+	for key, name := range map[string]string{"client-product": "product", "client-agent": "agent", "client-manager": "manager", "client-long": "long"} {
 		sum := sha256.Sum256([]byte(key))
 		names = append(names, fmt.Sprintf("%q:%q", hex.EncodeToString(sum[:]), name))
 	}
@@ -176,7 +177,7 @@ server:
   port: %d
   kv-store: {path: %s}
 access:
-  api-keys: [client-product, client-agent, client-manager]
+  api-keys: [client-product, client-agent, client-manager, client-long]
 routing:
   strategy: fill-first
 oauth: {auth-dir: %s}
@@ -600,8 +601,8 @@ func TestStuckPartLeavesTheLedgerItsTime(t *testing.T) {
 	service.flushBeforeKeyBudgetLedger("stuck", func(context.Context) error { <-release; return nil })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	service.flushKeyBudgetParts(ctx)
-	if keyBudgetPartsFlushTimeout >= keyBudgetsShutdownTimeout {
+	flushKeyBudgetParts(ctx, keyBudgetPartsFlushTimeout, service.keyBudgetParts)
+	if keyBudgetPartsFlushTimeout+keyBudgetFeedFlushTimeout >= keyBudgetsShutdownTimeout {
 		t.Error("the parts may take all of the shutdown's time")
 	}
 }

@@ -112,11 +112,11 @@ type Spare struct {
 	Since          *time.Time `json:"since"`
 	LastClosedAt   *time.Time `json:"last_closed_at"`
 	ClosedReason   *string    `json:"closed_reason"`
-	USDNow         float64    `json:"usd_now"`
-	USDExpected    float64    `json:"usd_expected"`
+	USDNow         *float64   `json:"usd_now"`
+	USDExpected    *float64   `json:"usd_expected"`
 	ExpectedUntil  *time.Time `json:"expected_until"`
-	OpensAtUSD     float64    `json:"opens_at_usd"`
-	ClosesAtUSD    float64    `json:"closes_at_usd"`
+	OpensAtUSD     *float64   `json:"opens_at_usd"`
+	ClosesAtUSD    *float64   `json:"closes_at_usd"`
 	EarliestOpenAt *time.Time `json:"earliest_open_at"`
 }
 

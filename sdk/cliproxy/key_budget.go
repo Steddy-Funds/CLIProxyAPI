@@ -15,6 +15,7 @@ const (
 	keyBudgetsUsagePlugin      = "key-budgets"
 	keyBudgetsShutdownTimeout  = 5 * time.Second
 	keyBudgetPartsFlushTimeout = 3 * time.Second
+	keyBudgetFeedFlushTimeout  = time.Second
 )
 
 func (s *Service) newKeyBudgets() *keybudget.Budgets {
@@ -26,9 +27,20 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 		ProviderOf: s.coreManager.LoginProvider,
 	}
 	budgets := keybudget.New(deps)
+	s.keyBudgetFeed = keybudget.NewEventFeed(budgets.Neighbours().Store, time.Now)
+	budgets.Join(keybudget.Neighbours{Feed: s.keyBudgetFeed})
 	s.keyBudgetGate = keybudget.NewGate(nil, deps, budgets.Neighbours())
 	budgets.Join(keybudget.Neighbours{Pots: s.keyBudgetGate})
-	budgets.DescribeWith(s.keyBudgetGate)
+	s.keyBudgetControl = keybudget.NewControl(budgets.Neighbours(), keybudget.ControlDeps{
+		Levels:    budgets.Levels,
+		Enabled:   deps.Enabled,
+		Enforcing: s.keyBudgetGate.Enforcing,
+	})
+	s.keyBudgetGate.SetControls(s.keyBudgetControl)
+	budgets.Join(keybudget.Neighbours{Controls: s.keyBudgetControl})
+	for _, part := range []keybudget.Describer{s.keyBudgetGate, s.keyBudgetControl, s.keyBudgetFeed} {
+		budgets.DescribeWith(part)
+	}
 	s.stopKeyBudgetGate = func() {}
 	s.flushBeforeKeyBudgetLedger("the limited keys' pot", func(context.Context) error {
 		s.stopKeyBudgetGate()
@@ -43,6 +55,8 @@ func (s *Service) startKeyBudgetGate() {
 	s.stopKeyBudgetGate = cancel
 	s.coreManager.SetKeyBudget(s.keyBudgetGate)
 	go s.keyBudgetGate.Run(ctx)
+	go s.keyBudgetControl.Run(ctx, time.Now)
+	go s.keyBudgetFeed.Run(ctx)
 }
 
 func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
@@ -55,11 +69,12 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 	}
 	counted := s.keyBudgets.Counting()
 	s.keyBudgets.Apply(block)
+	s.keyBudgetControl.Apply(s.keyBudgets.Block(), time.Now())
 	s.keyBudgetGate.SetConfig(s.keyBudgets.Block())
 	if s.keyBudgets.Counting() != counted {
 		s.keyBudgetRates.CountingSwitched()
 	}
-	if block != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
+	if s.keyBudgets.Block() != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
 		s.usageMgr().RegisterNamed(keyBudgetsUsagePlugin, s.keyBudgets)
 		s.startKeyBudgetGate()
 	}
@@ -115,17 +130,33 @@ func (s *Service) flushBeforeKeyBudgetLedger(name string, flush func(context.Con
 	s.keyBudgetParts = append(s.keyBudgetParts, keyBudgetPart{name: name, flush: flush})
 }
 
+func (s *Service) keyBudgetChangesThenTheFeed() []keyBudgetPart {
+	if !s.keyBudgetsCounting.Load() {
+		return nil
+	}
+	return []keyBudgetPart{
+		{name: "the last changes and spare", flush: func(context.Context) error {
+			s.keyBudgetControl.Finish(time.Now())
+			return nil
+		}},
+		{name: "the last events", flush: func(ctx context.Context) error {
+			return s.keyBudgetFeed.Flush(ctx, time.Now())
+		}},
+	}
+}
+
 func (s *Service) flushKeyBudgetsBeforeStoreCloses() {
 	ctx, cancel := context.WithTimeout(context.Background(), keyBudgetsShutdownTimeout)
 	defer cancel()
-	s.flushKeyBudgetParts(ctx)
+	flushKeyBudgetParts(ctx, keyBudgetPartsFlushTimeout, s.keyBudgetParts)
+	flushKeyBudgetParts(ctx, keyBudgetFeedFlushTimeout, s.keyBudgetChangesThenTheFeed())
 	s.keyBudgets.Shutdown(ctx)
 }
 
-func (s *Service) flushKeyBudgetParts(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, keyBudgetPartsFlushTimeout)
+func flushKeyBudgetParts(ctx context.Context, within time.Duration, parts []keyBudgetPart) {
+	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
-	for _, part := range s.keyBudgetParts {
+	for _, part := range parts {
 		flushed := make(chan error, 1)
 		go func() {
 			defer func() {

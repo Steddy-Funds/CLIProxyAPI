@@ -100,6 +100,7 @@ func (s *Server) setupRoutes() {
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
 		v1.GET("/budgets", budgets.NewHandler(s.keyBudgets).Status)
+		s.keyBudgetChanges.Routes(v1)
 	}
 
 	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
