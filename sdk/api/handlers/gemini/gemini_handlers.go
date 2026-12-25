@@ -57,6 +57,9 @@ func (h *GeminiAPIHandler) Models() []map[string]any {
 // It returns a JSON response containing available Gemini models and their specifications.
 func (h *GeminiAPIHandler) GeminiModels(c *gin.Context) {
 	rawModels := h.Models()
+	if c.Request != nil && isAgyGatewayClient(c.Request.UserAgent()) {
+		rawModels = agyModelList(rawModels, registry.GetGlobalRegistry().GetAvailableModelsByProvider("antigravity"))
+	}
 	normalizedModels := make([]map[string]any, 0, len(rawModels))
 	defaultMethods := []string{"generateContent"}
 	for _, model := range rawModels {
