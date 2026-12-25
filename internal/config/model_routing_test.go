@@ -61,6 +61,7 @@ model-routing:
         - model: " gpt-6.3-astra "
           providers: [xai, " Partner ", codex]
         - model: claude-opus-5-5
+      except-keys: [" agents ", "", Agents, agents]
     - model: gemini-4-NEON
       providers: [other]
     - model: gpt-6-luna
@@ -72,7 +73,7 @@ model-routing:
 		{Model: "Gemini-4-neon", Providers: []string{"gemini", "vertex"}, Fallbacks: []ModelRouteTarget{
 			{Model: "gpt-6.3-astra", Providers: []string{"partner", "codex"}},
 			{Model: "claude-opus-5-5"},
-		}},
+		}, ExceptKeys: []string{"agents", "Agents"}},
 		{Model: "gpt-6-luna"},
 	}
 	if !cfg.ModelRouting.Enabled || !reflect.DeepEqual(cfg.ModelRouting.Routes, want) {
@@ -97,6 +98,7 @@ model-routing:
         - model: gpt-6.3-astra
         - model: claude-opus-5-5
           providers: [claude]
+      except-keys: [agents, long]
 `
 	if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
@@ -170,8 +172,8 @@ func TestModelRoutingDisabledExampleChains(t *testing.T) {
 	sonnetHigh := ModelRouteTarget{Model: "claude-sonnet-5-5-high", Providers: []string{"antigravity"}}
 	neonFallbacks := []ModelRouteTarget{{Model: "gpt-6.3-astra"}, {Model: "claude-opus-5-5"}, opusHigh}
 	want := []ModelRoute{
-		{Model: "gemini-4-neon", Fallbacks: neonFallbacks},
-		{Model: "gemini-4-neon-xhigh", Fallbacks: neonFallbacks},
+		{Model: "gemini-4-neon", Fallbacks: neonFallbacks, ExceptKeys: []string{"agents"}},
+		{Model: "gemini-4-neon-xhigh", Fallbacks: neonFallbacks, ExceptKeys: []string{"agents"}},
 		{Model: "gemini-3.8-flash-tiered", Fallbacks: []ModelRouteTarget{{Model: "claude-sonnet-5-5"}, sonnetHigh}},
 		{Model: "gpt-6-luna", Fallbacks: []ModelRouteTarget{{Model: "claude-haiku-5-5"}, {Model: "gemini-3.8-flash-tiered"}}},
 		{Model: "gpt-6.3-astra"},

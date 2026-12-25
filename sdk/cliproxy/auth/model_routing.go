@@ -63,6 +63,9 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 	if m.modelRoutingExempt(ctx, providers, req, opts) {
 		return modelRoutePlan{}, false
 	}
+	if slices.Contains(route.ExceptKeys, BudgetKeyFromContext(ctx)) {
+		route.Fallbacks = nil
+	}
 
 	var plan modelRoutePlan
 	plan.reserve.low, plan.reserve.recoverAbove = cfg.ModelRouting.QuotaThresholds()

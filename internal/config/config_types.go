@@ -915,9 +915,10 @@ type ModelRoutingConfig struct {
 
 // ModelRoute tries providers for the requested model before its ordered fallback targets.
 type ModelRoute struct {
-	Model     string             `yaml:"model" json:"model"`
-	Providers []string           `yaml:"providers,omitempty" json:"providers,omitempty"`
-	Fallbacks []ModelRouteTarget `yaml:"fallbacks,omitempty" json:"fallbacks,omitempty"`
+	Model      string             `yaml:"model" json:"model"`
+	Providers  []string           `yaml:"providers,omitempty" json:"providers,omitempty"`
+	Fallbacks  []ModelRouteTarget `yaml:"fallbacks,omitempty" json:"fallbacks,omitempty"`
+	ExceptKeys []string           `yaml:"except-keys,omitempty" json:"except-keys,omitempty"`
 }
 
 // ModelRouteTarget names an exact served ID and an optional ordered provider allowlist.
