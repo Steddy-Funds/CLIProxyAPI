@@ -717,21 +717,26 @@ func TestATimeForOneProviderLeavesTheOthersAlone(t *testing.T) {
 }
 
 func TestRatesOfTheVersionBeforeGoOn(t *testing.T) {
-	m := claude("a")
-	r := newRig(m)
-	m.used = 25
-	at := monday.Format(time.RFC3339)
-	r.store.values["ready:claude"] = `{"v":1,"ready":true,"blocks":[{"moved":10,"predicted":30}],"windows":{"a":{"7d":{"learned":[{"at":"` + at + `","points":10,"usd":570}],` +
-		`"open":{"since":"` + at + `","from_used":20,"from_usd":0,"read_at":"` + at + `","used":25,"usd":0,"resets_at":"` + m.resetsAt.Format(time.RFC3339) + `","outside":true},"seen_at":"` + at + `"}}}}`
-	r.restart()
-	r.poll()
-	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 1 || !near(r.rate(t, m), 57, 0.01) {
-		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
-	}
-	r.use(m, 570, 5)
-	r.poll()
-	if check := r.book.Check("claude"); check.Blocks != 2 || check.Good != 1 {
-		t.Fatalf("the block that was open is lost: %+v", check)
+	for _, tc := range []struct {
+		usd           float64
+		good, outside int
+	}{{570, 1, 0}, {0, 0, 1}} {
+		m := claude("a")
+		r := newRig(m)
+		m.used = 25
+		at := monday.Format(time.RFC3339)
+		r.store.values["ready:claude"] = `{"v":1,"ready":true,"blocks":[{"moved":10,"predicted":30}],"windows":{"a":{"7d":{"learned":[{"at":"` + at + `","points":10,"usd":570}],` +
+			`"open":{"since":"` + at + `","from_used":20,"from_usd":0,"read_at":"` + at + `","used":25,"usd":0,"resets_at":"` + m.resetsAt.Format(time.RFC3339) + `","outside":true},"seen_at":"` + at + `"}}}}`
+		r.restart()
+		r.poll()
+		if check := r.book.Check("claude"); !check.Ready || check.Blocks != 1 || !near(r.rate(t, m), 57, 0.01) {
+			t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+		}
+		r.use(m, tc.usd, 5)
+		r.poll()
+		if check := r.book.Check("claude"); check.Blocks != 2 || check.Good != tc.good || r.book.OutsideUse("a") != tc.outside {
+			t.Fatalf("the block that was open, on $%v: %+v, use outside %d", tc.usd, check, r.book.OutsideUse("a"))
+		}
 	}
 }
 
@@ -760,17 +765,44 @@ func TestAReadingFromBeforeTheChangeOpensNoBlock(t *testing.T) {
 }
 
 func TestWhatATimeDropsStaysGoneWithTheSetting(t *testing.T) {
-	m := claude("a")
-	r := newRig(m)
+	for name, meters := range map[string]int{"an old reading": 1, "no reading at all": 0} {
+		m := claude("a")
+		r := newRig(m)
+		r.poll()
+		r.elevenPoints(m, 57)
+		m.unread, r.meters, r.since = true, r.meters[:meters], r.now.Add(time.Hour)
+		r.now = r.since
+		r.poll()
+		r.since = time.Time{}
+		r.restart()
+		if got := r.rate(t, m); got != 28 {
+			t.Errorf("%s: rate %v, the drop wasn't kept", name, got)
+		}
+	}
+}
+
+func TestACheckThatFailsAgainAtOnceFailsSinceThen(t *testing.T) {
+	a, b := claude("a"), claude("b")
+	r := newRig(a, b)
 	r.poll()
-	r.elevenPoints(m, 57)
-	m.unread, r.since = true, r.now.Add(time.Hour)
-	r.now = r.since
+	for range 10 {
+		r.elevenPoints(a, 57)
+	}
+	for r.book.Check("claude").FailingSince.IsZero() {
+		r.elevenPoints(a, 15)
+	}
+	a.used, a.resetsAt = 0, a.resetsAt.Add(7*24*time.Hour)
+	r.now = r.now.Add(2 * time.Hour)
 	r.poll()
-	r.since = time.Time{}
-	r.restart()
-	if got := r.rate(t, m); got != 28 {
-		t.Fatalf("rate %v: the drop wasn't kept", got)
+	began := r.now
+	b.used, b.resetsAt = 0, a.resetsAt
+	r.poll()
+	r.use(a, 900, 10)
+	r.use(b, 200, 10)
+	r.since = began
+	r.poll()
+	if check := r.book.Check("claude"); check.Blocks != 2 || check.Good != 0 || !check.FailingSince.Equal(r.now) {
+		t.Fatalf("at %s: %+v", r.now, check)
 	}
 }
 

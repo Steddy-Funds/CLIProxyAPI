@@ -196,6 +196,9 @@ func (b *RateBook) provider(name string) (*providerRates, error) {
 			if cutAt.After(w.After) {
 				w.interrupt(cutAt)
 			}
+			if w.Open != nil && w.Open.From.IsZero() {
+				w.Open.From = w.Open.Since
+			}
 		}
 	}
 	b.providers[name] = kept
@@ -257,6 +260,9 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 		}
 	}
 	for name, p := range b.providers {
+		if p.startOver(b.inForceSince(name, now)) {
+			changed[name] = true
+		}
 		settled, expired := p.settle(b.marginNow(), now), p.expire(now)
 		if settled || expired || changed[name] {
 			b.save(name, p)
@@ -424,7 +430,7 @@ func (p *providerRates) startOver(since time.Time) (startedOver bool) {
 	if !since.After(p.Since) {
 		return false
 	}
-	p.Since, p.Blocks = since, nil
+	*p = providerRates{V: p.V, Ready: p.Ready, Since: since, Windows: p.Windows}
 	for _, windows := range p.Windows {
 		for _, w := range windows {
 			w.Learned = slices.DeleteFunc(w.Learned, func(l lesson) bool { return l.From.Before(since) })
