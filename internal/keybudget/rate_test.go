@@ -774,8 +774,8 @@ func TestAWorthThatChangesUnannouncedIsToldOnce(t *testing.T) {
 	passAgain()
 	r.restart()
 	r.blocks(2, 28.5, b)
-	if again := r.book.Check("claude").Jump; again != jump {
-		t.Fatalf("a slow login that learns of it late: %+v, was %+v", again, jump)
+	if late := r.book.Check("claude"); late.FailingSince.IsZero() || late.Jump != (RateJump{}) {
+		t.Fatalf("a slow login that learns of it late: %+v", late)
 	}
 	told := r.told()
 	if len(told) != 1 || told[0].Kind != EventRateJump || told[0].Provider != "claude" || told[0].Key != "" || told[0].ID == "" || !told[0].At.Equal(jump.Since) ||
@@ -813,13 +813,16 @@ func TestALaterFallToAWorthToldBeforeIsToldAgain(t *testing.T) {
 	r.blocks(5, 57, busy, slow)
 	r.blocks(2, 28.5, busy)
 	r.now = r.now.Add(8 * 24 * time.Hour)
+	r.poll()
 	r.blocks(12, 28.5, busy)
 	r.now = r.now.Add(8 * 24 * time.Hour)
+	r.poll()
 	r.blocks(12, 40, busy)
 	if check := r.book.Check("claude"); !check.FailingSince.IsZero() || check.Jump != (RateJump{}) || len(r.told()) != 1 {
 		t.Fatalf("after a rise within the margin: %+v, told %+v", check, r.told())
 	}
 	r.now = r.now.Add(8 * 24 * time.Hour)
+	r.poll()
 	r.blocks(6, 40, busy)
 	before := r.now
 	r.restart()
@@ -830,7 +833,7 @@ func TestALaterFallToAWorthToldBeforeIsToldAgain(t *testing.T) {
 	}
 	r.blocks(2, 20, slow)
 	r.blocks(2, 20, busy)
-	if again := r.book.Check("claude").Jump; again != (RateJump{}) && again != jump || len(r.told()) != 2 {
+	if again := r.book.Check("claude").Jump; again != jump || len(r.told()) != 2 {
 		t.Fatalf("the same fall again: %+v, told %+v", again, r.told())
 	}
 }
@@ -905,6 +908,55 @@ func TestAJumpSeenOnlyWithAHigherMarginOutlivesACrash(t *testing.T) {
 	r.restart()
 	if again := r.book.Check("claude").Jump; jump == (RateJump{}) || again != jump || len(r.told()) != 1 {
 		t.Fatalf("restarted: %+v, was %+v, told %+v", again, jump, r.told())
+	}
+}
+
+func TestASlowLoginThatMissedAChangeHidesNoLaterOne(t *testing.T) {
+	for name, blocksBefore := range map[string]int{"a busy week before": 6, "a quiet week before": 2} {
+		for to, usdPerPoint := range map[string]float64{"down": 20, "up": 90} {
+			busy, slow := claude("busy"), claude("slow")
+			r := newRig(busy, slow)
+			r.poll()
+			r.blocks(5, 57, busy, slow)
+			r.blocks(2, 28.5, busy)
+			r.now = r.now.Add(8 * 24 * time.Hour)
+			r.poll()
+			r.blocks(12, 28.5, busy)
+			r.now = r.now.Add(8 * 24 * time.Hour)
+			r.poll()
+			r.blocks(12, 40, busy)
+			r.now = r.now.Add(8 * 24 * time.Hour)
+			r.poll()
+			r.blocks(blocksBefore, 40, busy)
+			before := r.now
+			r.blocks(1, usdPerPoint, busy, slow)
+			if jump := r.book.Check("claude").Jump; jump != (RateJump{}) {
+				t.Errorf("%s, %s: an old jump shows again: %+v", name, to, jump)
+			}
+			r.blocks(2, usdPerPoint, busy, slow)
+			if jump := r.book.Check("claude").Jump; !near(jump.FromUSD, 40, 0.01) || !near(jump.ToUSD, usdPerPoint, 0.01) || !jump.Since.After(before) || len(r.told()) != 2 {
+				t.Errorf("%s, %s: %+v, told %+v", name, to, jump, r.told())
+			}
+		}
+	}
+}
+
+func TestTheFirstBlockOfAChangeIsNoKnowledgeYet(t *testing.T) {
+	a, b := claude("a"), claude("b")
+	r := newRig(a, b)
+	r.poll()
+	r.blocks(5, 28.5, a, b)
+	r.blocks(1, 57, a, b)
+	r.blocks(2, 57, b)
+	r.blocks(14, 57, a)
+	if check := r.book.Check("claude"); !check.FailingSince.IsZero() || len(r.told()) != 1 {
+		t.Fatalf("after the first change: %+v, told %+v", check, r.told())
+	}
+	r.blocks(1, 114, b)
+	r.restart()
+	r.blocks(1, 114, b)
+	if jump := r.book.Check("claude").Jump; !near(jump.FromUSD, 57, 0.01) || !near(jump.ToUSD, 114, 0.01) || len(r.told()) != 2 {
+		t.Fatalf("the second: %+v, told %+v", jump, r.told())
 	}
 }
 
@@ -989,8 +1041,8 @@ func TestATimeBeforeTheToldJumpLetsTheNextOneBeTold(t *testing.T) {
 
 func TestALessonThatBeganAtTheMomentCounts(t *testing.T) {
 	lessons := []lesson{{From: monday.Add(-time.Second), USD: 1}, {From: monday, USD: 2}, {From: monday.Add(time.Second), USD: 3}}
-	if later := taughtFrom(monday, lessons); len(later) != 2 || later[0].USD != 2 {
-		t.Fatalf("later %+v", later)
+	if known := knowledgeFrom(monday, lessons); len(known) != 2 || known[0].USD != 2 {
+		t.Fatalf("known %+v", known)
 	}
 }
 
@@ -1010,58 +1062,41 @@ func TestAJumpSeenOnlyWithALowerMarginSaysWhenItWas(t *testing.T) {
 	}
 }
 
-func TestWhichBadBlocksAreAJump(t *testing.T) {
+func TestWhichBlocksAreAJump(t *testing.T) {
 	at := func(hour int) time.Time { return monday.Add(time.Duration(hour) * time.Hour) }
-	fine := judged{At: at(9), Moved: 10, Predicted: 10, USD: 570}
-	half := judged{At: at(2), Moved: 10, Predicted: 5, USD: 285}
-	third := judged{At: at(1), Moved: 10, Predicted: 3.4, USD: 194}
-	twice := judged{At: at(3), Moved: 10, Predicted: 20, USD: 1140}
-	outside, unknown, borrowed := half, half, half
-	outside.Outside, unknown.USD, borrowed.Borrowed = true, 0, true
-	knew := func(sinceTold float64) judged {
-		block := half
-		block.SinceTold = sinceTold
-		return block
+	block := func(hour int, known, usdPerPoint float64) judged {
+		return judged{At: at(hour), Moved: 10, Predicted: 10, USD: 10 * usdPerPoint, Known: known}
 	}
+	fine, half, twice, unknown := block(9, 57, 57), block(2, 57, 28.5), block(3, 57, 114), block(4, 0, 28.5)
+	outside := half
+	outside.Outside = true
 	halved := RateJump{FromUSD: 57, ToUSD: 28.5, Since: at(2)}
 	for name, tc := range map[string]struct {
 		blocks []judged
+		told   time.Time
 		want   RateJump
 	}{
-		"both halved":               {[]judged{fine, half, fine, half, fine}, halved},
-		"both doubled":              {[]judged{twice, twice, fine}, RateJump{FromUSD: 57, ToUSD: 114, Since: at(3)}},
-		"about the same":            {[]judged{third, half}, RateJump{FromUSD: 479 / 8.4, ToUSD: 23.95, Since: at(2)}},
-		"read in another order":     {[]judged{half, third}, RateJump{FromUSD: 479 / 8.4, ToUSD: 23.95, Since: at(2)}},
-		"in opposite directions":    {[]judged{half, twice}, RateJump{}},
-		"by different factors":      {[]judged{half, {At: at(4), Moved: 10, Predicted: 3, USD: 171}}, RateJump{}},
-		"the last used elsewhere":   {[]judged{half, half, outside}, RateJump{}},
-		"the first used elsewhere":  {[]judged{outside, half}, RateJump{}},
-		"both after use elsewhere":  {[]judged{outside, half, half}, halved},
-		"one from a version before": {[]judged{unknown, half}, RateJump{}},
-		"one by a borrowed worth":   {[]judged{half, borrowed}, RateJump{}},
-		"both around a borrowed":    {[]judged{half, borrowed, half}, halved},
-		"only one bad":              {[]judged{fine, half}, RateJump{}},
+		"both halved":              {[]judged{fine, half, fine, half, fine}, time.Time{}, halved},
+		"both doubled":             {[]judged{twice, twice, fine}, time.Time{}, RateJump{FromUSD: 57, ToUSD: 114, Since: at(3)}},
+		"about the same":           {[]judged{block(1, 57, 20), half}, time.Time{}, RateJump{FromUSD: 57, ToUSD: 24.25, Since: at(2)}},
+		"read in another order":    {[]judged{half, block(1, 57, 20)}, time.Time{}, RateJump{FromUSD: 57, ToUSD: 24.25, Since: at(2)}},
+		"on different plans":       {[]judged{half, block(1, 14.25, 7.125)}, time.Time{}, RateJump{FromUSD: 35.625, ToUSD: 17.8125, Since: at(2)}},
+		"one block larger":         {[]judged{half, {At: at(1), Moved: 30, Predicted: 10, USD: 600, Known: 41}}, time.Time{}, RateJump{FromUSD: 45, ToUSD: 22.125, Since: at(2)}},
+		"in opposite directions":   {[]judged{half, twice}, time.Time{}, RateJump{}},
+		"by different factors":     {[]judged{half, block(4, 57, 17)}, time.Time{}, RateJump{}},
+		"the last used elsewhere":  {[]judged{half, half, outside}, time.Time{}, RateJump{}},
+		"the first used elsewhere": {[]judged{outside, half}, time.Time{}, RateJump{}},
+		"both after use elsewhere": {[]judged{outside, half, half}, time.Time{}, halved},
+		"one knew nothing yet":     {[]judged{unknown, half}, time.Time{}, RateJump{}},
+		"both around such a one":   {[]judged{half, unknown, half}, time.Time{}, halved},
+		"only one is news":         {[]judged{fine, half}, time.Time{}, RateJump{}},
+		"both after the told one":  {[]judged{half, half}, at(1), halved},
+		"the told one":             {[]judged{half, half}, at(2), RateJump{}},
+		"one block after the told": {[]judged{half, block(3, 57, 28.5)}, at(2), RateJump{}},
 	} {
-		got, _, seen := jumpOf(tc.blocks, time.Time{}, 1.5)
+		got, seen := jumpOf(tc.blocks, tc.told, 1.5)
 		if seen != (tc.want != RateJump{}) || !near(got.FromUSD, tc.want.FromUSD, 0.01) || !near(got.ToUSD, tc.want.ToUSD, 0.01) || !got.Since.Equal(tc.want.Since) {
 			t.Errorf("%s: %+v %v", name, got, seen)
-		}
-	}
-	for name, tc := range map[string]struct {
-		blocks []judged
-		told   time.Time
-		want   bool
-	}{
-		"both knew another worth":     {[]judged{knew(57), knew(57)}, at(1), true},
-		"nothing was told":            {[]judged{knew(57), knew(57)}, time.Time{}, true},
-		"the first knew only the old": {[]judged{knew(0), knew(57)}, at(1), false},
-		"the last knew only the old":  {[]judged{knew(57), knew(0)}, at(1), false},
-		"the first knew it":           {[]judged{knew(28.5), knew(57)}, at(1), false},
-		"the last knew it":            {[]judged{knew(57), knew(28.5)}, at(1), false},
-		"told by these two":           {[]judged{knew(57), knew(57)}, at(2), false},
-	} {
-		if _, isNew, seen := jumpOf(tc.blocks, tc.told, 1.5); !seen || isNew != tc.want {
-			t.Errorf("%s: new %v, seen %v", name, isNew, seen)
 		}
 	}
 }

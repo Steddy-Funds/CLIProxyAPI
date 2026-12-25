@@ -120,7 +120,7 @@ type providerRates struct {
 	Since        time.Time                         `json:"since,omitzero"`
 	FailingSince time.Time                         `json:"failing_since,omitzero"`
 	Jump         RateJump                          `json:"rate_jump,omitzero"`
-	Told         RateJump                          `json:"rate_jump_told,omitzero"`
+	ToldSince    time.Time                         `json:"rate_jump_told,omitzero"`
 	Blocks       []judged                          `json:"blocks"`
 	Windows      map[string]map[string]*windowRate `json:"windows"`
 }
@@ -131,8 +131,7 @@ type judged struct {
 	Predicted float64   `json:"predicted"`
 	USD       float64   `json:"usd,omitzero"`
 	Outside   bool      `json:"outside,omitzero"`
-	Borrowed  bool      `json:"borrowed,omitzero"`
-	SinceTold float64   `json:"usd_per_percent_since_told,omitzero"`
+	Known     float64   `json:"known_since_told,omitzero"`
 }
 
 func (j judged) marginNeeded() float64 {
@@ -157,6 +156,7 @@ type lesson struct {
 	At     time.Time `json:"at"`
 	Points float64   `json:"points"`
 	USD    float64   `json:"usd"`
+	IsNews bool      `json:"is_news,omitzero"`
 }
 
 type block struct {
@@ -231,6 +231,7 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 	exactly := now
 	now = now.UTC().Truncate(time.Second)
 	prices := b.settings.Prices()
+	margin := b.marginNow()
 	changed := map[string]bool{}
 	for _, login := range levels {
 		if len(login.Levels) == 0 {
@@ -268,20 +269,22 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 				continue
 			}
 			rate, known := p.rate(login.Provider, login.Index, level.Window)
-			_, taughtItself := perPoint(w.Learned)
-			sinceTold, _ := perPoint(taughtFrom(p.Told.Since, w.Learned))
+			knownSinceTold, _ := perPoint(knowledgeFrom(p.ToldSince, w.Learned))
 			result, read := w.read(login, level, prices, ledger, now)
 			if !read {
 				continue
 			}
 			changed[login.Provider] = true
 			if result != nil && known && level.Window == Window7d {
-				p.Blocks = append(p.Blocks, result.judgedBy(rate, !taughtItself, sinceTold))
+				block := result.judgedBy(rate, knownSinceTold)
+				if !block.Outside {
+					w.Learned[len(w.Learned)-1].IsNews = !block.within(margin) && block.isNews(margin)
+				}
+				p.Blocks = append(p.Blocks, block)
 				p.Blocks = slices.Clone(p.Blocks[max(0, len(p.Blocks)-checkBlocks):])
 			}
 		}
 	}
-	margin := b.marginNow()
 	for name, p := range b.providers {
 		if p.startOver(b.inForceSince(name, now)) {
 			changed[name] = true
@@ -346,10 +349,10 @@ type closedBlock struct {
 	outside      bool
 }
 
-func (c closedBlock) judgedBy(rate float64, borrowed bool, sinceTold float64) judged {
+func (c closedBlock) judgedBy(rate, knownSinceTold float64) judged {
 	return judged{
 		At: c.at.UTC().Truncate(time.Second), Moved: c.moved, Predicted: c.spent / rate, USD: c.spent,
-		Outside: c.outside, Borrowed: borrowed, SinceTold: sinceTold,
+		Outside: c.outside, Known: knownSinceTold,
 	}
 }
 
@@ -446,13 +449,13 @@ func (p *providerRates) learnedByAll(window string) (lessons []lesson) {
 	return lessons
 }
 
-func taughtFrom(since time.Time, lessons []lesson) (later []lesson) {
+func knowledgeFrom(since time.Time, lessons []lesson) (knowledge []lesson) {
 	for _, taught := range lessons {
-		if !taught.From.Before(since) {
-			later = append(later, taught)
+		if !taught.IsNews && !taught.From.Before(since) {
+			knowledge = append(knowledge, taught)
 		}
 	}
-	return later
+	return knowledge
 }
 
 func perPoint(lessons []lesson) (usd float64, known bool) {
@@ -475,6 +478,9 @@ func (p *providerRates) startOver(since time.Time) (startedOver bool) {
 	for _, windows := range p.Windows {
 		for _, w := range windows {
 			w.Learned = slices.DeleteFunc(w.Learned, func(l lesson) bool { return l.From.Before(since) })
+			for i := range w.Learned {
+				w.Learned[i].IsNews = false
+			}
 			w.Outside = slices.DeleteFunc(w.Outside, func(at time.Time) bool { return at.Before(since) })
 			if w.Open != nil && w.Open.From.Before(since) {
 				w.Open = nil
@@ -522,45 +528,42 @@ func good(blocks []judged, margin float64) (count int) {
 	return count
 }
 
-func (p *providerRates) seeJump(margin float64) bool {
-	jump, isNew, seen := jumpOf(p.Blocks, p.Told.Since, margin)
+func (p *providerRates) seeJump(margin float64) (isNew bool) {
+	jump, seen := jumpOf(p.Blocks, p.ToldSince, margin)
 	if !seen || p.FailingSince.IsZero() {
 		return false
 	}
-	if isNew {
-		p.Told = jump
-	}
-	p.Jump = p.Told
-	return isNew
+	p.Jump, p.ToldSince = jump, jump.Since
+	return true
 }
 
-func (j judged) offFromWorthSince(told time.Time, margin float64) bool {
-	return j.At.After(told) && j.SinceTold > 0 && !withinFactor(j.USD/j.Moved, j.SinceTold, margin)
+func (j judged) isNews(margin float64) bool {
+	return j.Known > 0 && !withinFactor(j.USD/j.Moved, j.Known, margin)
 }
 
-func jumpOf(blocks []judged, told time.Time, margin float64) (jump RateJump, isNew, seen bool) {
-	var bad []judged
+func jumpOf(blocks []judged, told time.Time, margin float64) (jump RateJump, seen bool) {
+	var news []judged
 	for _, block := range blocks {
-		if !block.Borrowed && !block.within(margin) {
-			bad = append(bad, block)
+		if block.At.After(told) && block.isNews(margin) {
+			news = append(news, block)
 		}
 	}
-	if len(bad) < 2 {
-		return RateJump{}, false, false
+	if len(news) < 2 {
+		return RateJump{}, false
 	}
-	first, last := bad[len(bad)-2], bad[len(bad)-1]
-	if first.Outside || last.Outside || first.USD <= 0 || last.USD <= 0 {
-		return RateJump{}, false, false
+	first, last := news[len(news)-2], news[len(news)-1]
+	if first.Outside || last.Outside {
+		return RateJump{}, false
 	}
-	if !withinFactor(first.Moved/first.Predicted, last.Moved/last.Predicted, margin) {
-		return RateJump{}, false, false
+	if !withinFactor(first.USD/first.Moved/first.Known, last.USD/last.Moved/last.Known, margin) {
+		return RateJump{}, false
 	}
-	usd := first.USD + last.USD
-	jump = RateJump{FromUSD: usd / (first.Predicted + last.Predicted), ToUSD: usd / (first.Moved + last.Moved), Since: last.At}
+	moved := first.Moved + last.Moved
+	jump = RateJump{FromUSD: (first.Known*first.Moved + last.Known*last.Moved) / moved, ToUSD: (first.USD + last.USD) / moved, Since: last.At}
 	if first.At.After(last.At) {
 		jump.Since = first.At
 	}
-	return jump, first.offFromWorthSince(told, margin) && last.offFromWorthSince(told, margin), true
+	return jump, true
 }
 
 func withinFactor(a, b, margin float64) bool { return max(a/b, b/a) <= margin+1e-9 }
