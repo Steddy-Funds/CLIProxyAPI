@@ -31,6 +31,9 @@ type plainRule struct {
 	limitsOn   bool
 	extra      float64
 	guaranteed []int
+
+	hoursToChange         int
+	dollarsPerPercentThen float64
 }
 
 func (r *plainRule) promised(key int) (daily, weekly float64) {
@@ -131,12 +134,16 @@ func (r *plainRule) keepBack(margin float64) {
 		farthestFirst = append(farthestFirst, some...)
 	}
 	for _, key := range r.guaranteed {
-		missing := math.NaN()
+		missing, missingThen := math.NaN(), 0.0
 		for _, i := range farthestFirst {
 			login := &r.logins[i]
 			untilItResets := r.walkTheHours(dayOfHour, hoursInDay, key, login.hoursToReset)
+			neededThen := 0.0
+			if r.hoursToChange > 0 && r.hoursToChange < login.hoursToReset {
+				neededThen = max(0, untilItResets-r.walkTheHours(dayOfHour, hoursInDay, key, r.hoursToChange))
+			}
 			if math.IsNaN(missing) {
-				missing = untilItResets
+				missing, missingThen = untilItResets, neededThen
 			}
 			room := login.left
 			for _, kept := range login.kept {
@@ -146,10 +153,15 @@ func (r *plainRule) keepBack(margin float64) {
 			if lessThanATokenCosts := 1e-6; neededHere < lessThanATokenCosts {
 				neededHere = 0
 			}
-			percent := min(neededHere*margin/login.dollarsPerPercent, max(0, room))
-			login.kept = append(login.kept, percent)
+			percentThen := 0.0
+			if neededThen = min(neededHere, neededThen, missingThen); neededThen > 0 {
+				percentThen = min(neededThen*margin/r.dollarsPerPercentThen, max(0, room))
+			}
+			percent := min((neededHere-neededThen)*margin/login.dollarsPerPercent, max(0, room-percentThen))
+			login.kept = append(login.kept, percent+percentThen)
 			login.owedBy = append(login.owedBy, neededHere > 0)
-			missing -= percent * login.dollarsPerPercent / margin
+			missing -= percent*login.dollarsPerPercent/margin + percentThen*r.dollarsPerPercentThen/margin
+			missingThen = max(0, missingThen-percentThen*r.dollarsPerPercentThen/margin)
 		}
 	}
 }
@@ -256,6 +268,10 @@ func randomRule(t *testing.T, rng *rand.Rand, zone *time.Location) (*plainRule, 
 			resets: now.Add(time.Duration(login.hoursToReset) * time.Hour), rate: login.dollarsPerPercent,
 		})
 	}
+	if rng.IntN(2) == 0 {
+		rule.hoursToChange, rule.dollarsPerPercentThen = 1+rng.IntN(8*24), 2+rng.Float64()*25
+		bench.rates.changes["claude"] = rateChange{now.Add(time.Duration(rule.hoursToChange) * time.Hour), rule.dollarsPerPercentThen}
+	}
 	bench.read(now, logins...)
 	rule.keepBack(bench.block.HoldMargin)
 	bench.controls.limitsOff = !rule.limitsOn
@@ -288,6 +304,11 @@ func TestEveryDecisionMatchesThePlainRule(t *testing.T) {
 	for seed := range ruleCases(t) {
 		rng := rand.New(rand.NewPCG(uint64(seed), 7))
 		rule, bench := randomRule(t, rng, zone)
+		if slices.ContainsFunc(rule.logins, func(l plainLogin) bool {
+			return 0 < rule.hoursToChange && rule.hoursToChange < l.hoursToReset && slices.Contains(l.owedBy, true)
+		}) {
+			outcomes["held across a change"]++
+		}
 		if want, tooClose := rule.someLoginIsOpenToAll(); !tooClose {
 			if got := bench.gate.Pot("claude", rule.now).Servable; got != want {
 				t.Fatalf("case %d: servable %v, the rule says %v\n%+v", seed, got, want, rule)
@@ -325,7 +346,7 @@ func TestEveryDecisionMatchesThePlainRule(t *testing.T) {
 			}
 		}
 	}
-	for _, outcome := range []string{"refused ", "refused pace", "refused spare", "refused hold", "held", "servable true", "servable false"} {
+	for _, outcome := range []string{"refused ", "refused pace", "refused spare", "refused hold", "held", "held across a change", "servable true", "servable false"} {
 		if outcomes[outcome] < ruleCases(t)/50 {
 			t.Errorf("the cases barely reach %q: %v", outcome, outcomes)
 		}

@@ -22,7 +22,7 @@ func evenPaceOf(logins []loginBook, burstHours float64, now time.Time) evenPace 
 		if !w.known {
 			continue
 		}
-		free := (max(0, w.left-w.heldAll()-login.cushion) + 100*float64(login.freeResets)) * w.rate
+		free := (max(0, w.left-w.heldAll()-login.cushion) + 100*float64(login.freeResets)) * w.evenRate(now)
 		untilReset := hours(max(minPaceTime, w.resetsAt.Sub(now)))
 		perHour := free / untilReset
 		total.usdPerHour += perHour
