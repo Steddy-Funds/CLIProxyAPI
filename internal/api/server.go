@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -60,6 +61,8 @@ type Server struct {
 	codexLiveHandler *codexlive.Handler
 	museCodeHandler  *musecode.Handler
 	tunnelHub        *wstunnel.Hub
+
+	keyBudgets *keybudget.Budgets
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex
@@ -173,6 +176,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		engine:                       engine,
 		handlers:                     handlers.NewBaseAPIHandlers(effectiveSDKConfig(cfg), authManager),
 		tunnelHub:                    wstunnel.NewHub(wstunnel.Options{}),
+		keyBudgets:                   optionState.keyBudgets,
 		cfg:                          cfg,
 		accessManager:                accessManager,
 		configFilePath:               configFilePath,

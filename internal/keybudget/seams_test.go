@@ -8,8 +8,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
-// A part that is missing must refuse nobody but spare keys, and must not claim that
-// it kept something.
 func TestMissingNeighboursAreTheOpenSide(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	n := Neighbours{}.OrNone()

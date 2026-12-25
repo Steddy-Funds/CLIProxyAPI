@@ -80,7 +80,6 @@ func validateConfigYAMLShape(root *yaml.Node) error {
 	if err := validateConfigAliasGraph(root); err != nil {
 		return err
 	}
-	// The block checks itself when it is decoded.
 	root = withoutKeyBudgets(root)
 	var shape any
 	if !hasEncodedConfigKey(root) {

@@ -8,8 +8,6 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-// The names are a contract with the readers of /v1/budgets, and null means that
-// there is no value.
 func TestStatusWritesWhatItLacksAsNull(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 123, time.FixedZone("", -5*3600))
 	data, err := json.Marshal(Status{
