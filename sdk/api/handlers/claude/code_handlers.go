@@ -653,6 +653,10 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		}
 		errCause = msg.Error
 	}
+	if body, denied := coreauth.WriteBudgetDenied(c.Writer, c.Request, errCause); denied {
+		appendClaudeAPIResponse(c, body)
+		return
+	}
 	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
 	if msg != nil && msg.DirectResponse && !statusOverridden {
 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {

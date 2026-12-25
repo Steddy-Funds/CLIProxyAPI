@@ -141,6 +141,20 @@ normal reserve while its free resets are not known:
 - the last of the free resets it had has expired since
 - its provider has none to read, such as Antigravity
 
+### Key budgets
+
+Where a `key-budgets` block holds guaranteed capacity on a
+provider, that hold replaces the reserve above: no login of the provider is set
+aside for being low. With `enforce: off`, without a `key-budgets` block, or on usage
+levels over an hour old, the reserve applies as described.
+
+A step whose logins are all withheld from the client key is passed over like one
+without logins. When no step serves the request, the answer is the budget's own
+refusal with the earliest time a step opens. A quota error that a provider sent
+goes before it.
+
+### Passes
+
 The first pass skips low credentials. If no step succeeds and the errors allow
 fallback, the proxy revisits providers where it set aside at least one low
 credential, in the same order. This includes providers whose other logins were
@@ -157,7 +171,8 @@ stream startup also ends the routed request, so the handler cannot restart
 the chain on an error such as a 403 or 503. A successful switch logs the
 requested model, serving model and provider, and reason.
 
-Unmatched requests, pinned logins, credential-bound continuations, forced
+Unmatched requests, pinned logins, continuations bound to a login of any of the
+request's providers, forced
 providers, plugin routing decisions, Home mode, image, speech, decisions, and
 token counting use their existing execution paths. SDK clients can opt an
 individual request out with `auth.WithModelRoutingExempt`. Handlers supply

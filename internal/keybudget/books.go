@@ -1,0 +1,430 @@
+package keybudget
+
+import (
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	log "github.com/sirupsen/logrus"
+)
+
+const potSavedEvery = time.Minute
+
+func (g *Gate) provider(name string) *provider {
+	p := g.providers[name]
+	if p == nil {
+		p = &provider{}
+		g.providers[name] = p
+	}
+	return p
+}
+
+func (g *Gate) read(name string, now time.Time) *book {
+	if b := g.fresh(name, now); b != nil {
+		return b
+	}
+	g.writing.Lock()
+	defer g.writing.Unlock()
+	if b := g.fresh(name, now); b != nil {
+		return b
+	}
+	return g.writeLocked(name, now)
+}
+
+func (g *Gate) write(name string, now time.Time) {
+	g.writing.Lock()
+	defer g.writing.Unlock()
+	g.writeLocked(name, now)
+}
+
+func (g *Gate) fresh(name string, now time.Time) *book {
+	g.mu.Lock()
+	version := g.version
+	var b *book
+	if p := g.providers[name]; p != nil {
+		b = p.book
+	}
+	g.mu.Unlock()
+	if b == nil || b.version != version || now.Sub(b.at).Abs() > bookLife {
+		return nil
+	}
+	for i, authID := range b.asked {
+		if g.enabled(authID) != b.enabled[i] {
+			return nil
+		}
+	}
+	return b
+}
+
+type potUse struct {
+	who       standing
+	sinceBase float64
+	sinceNext float64
+	overDay   float64
+}
+
+func (g *Gate) writeLocked(name string, now time.Time) *book {
+	g.mu.Lock()
+	policy, levels, version := g.policy, g.levels, g.version
+	p := g.provider(name)
+	loaded := p.loaded
+	g.mu.Unlock()
+	if !policy.enforces() {
+		return &book{at: now, version: version}
+	}
+	if !loaded {
+		g.loadPot(name, p)
+	}
+
+	g.mu.Lock()
+	ready := p.ready
+	base := time.Time{}
+	if p.pot != nil {
+		base = p.pot.Base
+	}
+	g.mu.Unlock()
+	ready = ready || g.rates.Check(name).Ready
+
+	b := g.compute(policy, levels, name, now)
+	b.version = version
+	b.enforcing = policy.Enforce == config.KeyBudgetEnforceOn || ready
+	next := now.Truncate(time.Hour).Add(-seenFor)
+	if base.IsZero() || base.After(now) {
+		base = next
+	}
+	uses := g.usesOf(policy, b, name, base, next, now)
+
+	g.mu.Lock()
+	if g.policy != policy {
+		g.mu.Unlock()
+		return b
+	}
+	p.ready = ready
+	if b.enforcing && b.known {
+		if p.pot == nil {
+			p.pot = newPot(b.pace, uses, next, now)
+		}
+		g.settlePot(p, b, uses, name, next, now)
+	}
+	p.book = b
+	g.notePool(b, name, now)
+	saved, dirty := p.toSave(now)
+	g.mu.Unlock()
+	if dirty {
+		g.store.Save(potKey(name), saved, 0)
+	}
+	return b
+}
+
+func (g *Gate) loadPot(name string, p *provider) {
+	var saved savedPot
+	found, err := g.store.Load(potKey(name), &saved)
+	if err != nil {
+		log.WithError(err).Warn("key budgets: the pot can't be read, so it starts full")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	p.loaded = true
+	if found && err == nil && saved.V == potVersion {
+		p.ready, p.pot, p.saved = saved.Ready, saved.Pot, saved
+	}
+}
+
+func (g *Gate) compute(policy *policy, levels []LoginLevels, name string, now time.Time) *book {
+	b := &book{at: now, callUSD: map[string]float64{}}
+	allRead := true
+	for _, login := range levels {
+		if login.Provider != name {
+			continue
+		}
+		on := g.enabled(login.AuthID)
+		b.asked, b.enabled = append(b.asked, login.AuthID), append(b.enabled, on)
+		switch {
+		case !on:
+		case now.Sub(login.ReadAt) > levelLife:
+			allRead = false
+		default:
+			b.logins = append(b.logins, readLogin(login, g.rates, now))
+		}
+	}
+	b.known = slices.ContainsFunc(b.logins, func(l loginBook) bool { return l.week.known })
+	b.spent = allRead && len(b.logins) > 0 &&
+		!slices.ContainsFunc(b.logins, func(l loginBook) bool { return !l.spent() })
+	if !b.known {
+		return b
+	}
+
+	today := dayOf(now, policy.zone)
+	for _, key := range policy.Keys {
+		who := policy.standing(key.Name)
+		guarantee, ok := who.guarantee(name)
+		if !ok {
+			continue
+		}
+		used := func(since time.Time) float64 {
+			return g.ledger.Sum(Filter{Key: who.name, Provider: name, Since: since}, now).USD
+		}
+		b.guarantees = append(b.guarantees, owed{
+			key: who.name, day: guarantee.USDPerDay, week: guarantee.USDPerWeek,
+			today: used(today), lastWeek: used(now.Add(-week)), usedSince: used,
+		})
+	}
+	b.short = placeHolds(b.logins, b.guarantees, policy.HoldMargin, policy.CushionPercent, now, policy.zone)
+	b.pace = evenPaceOf(b.logins, policy.BurstHours, now)
+	return b
+}
+
+func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time.Time) []potUse {
+	if !b.enforcing || !b.known {
+		return nil
+	}
+	thisHour := now.Truncate(time.Hour)
+	var uses []potUse
+	for _, key := range policy.Keys {
+		who := policy.standing(key.Name)
+		if !who.sharesPot() {
+			continue
+		}
+		used := func(since, until time.Time) float64 {
+			return g.ledger.Sum(Filter{Key: who.name, Provider: name, Since: since, Until: until}, now).USD
+		}
+		use := potUse{who: who, sinceBase: used(base, time.Time{})}
+		use.sinceNext = use.sinceBase
+		if !base.Equal(next) {
+			use.sinceNext = used(next, time.Time{})
+		}
+		if place := b.place(who.name); place >= 0 {
+			owed := b.guarantees[place]
+			use.overDay = owed.today - owed.day
+			if owed.week > 0 {
+				use.overDay = max(use.overDay, owed.lastWeek-owed.week)
+			}
+		} else {
+			use.overDay = use.sinceBase
+		}
+		uses = append(uses, use)
+
+		if b.callUSD[who.name] = g.ledger.Recent(who.name, name, now); b.callUSD[who.name] <= 0 {
+			b.callUSD[who.name] = unknownCallUSD
+		}
+		if who.mode == config.KeyBudgetModeLimited {
+			gone := float64(now.Sub(thisHour)) / float64(time.Hour)
+			b.lastHour += used(thisHour, time.Time{}) + (1-gone)*used(thisHour.Add(-time.Hour), thisHour)
+		}
+	}
+	return uses
+}
+
+func newPot(pace evenPace, uses []potUse, base, now time.Time) *pot {
+	p := &pot{V: potVersion, USD: pace.capUSD, At: now, Base: base, Seen: map[string]float64{}}
+	for _, use := range uses {
+		p.Seen[use.who.name] = use.sinceNext
+	}
+	return p
+}
+
+func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next, now time.Time) {
+	p.pot.fill(b.pace, now)
+	seen := make(map[string]float64, len(uses))
+	for _, use := range uses {
+		before, known := p.pot.Seen[use.who.name]
+		seen[use.who.name] = use.sinceNext
+		if !known {
+			continue
+		}
+		usd := max(0, use.sinceBase-before)
+		if b.place(use.who.name) >= 0 {
+			usd = min(usd, max(0, use.overDay))
+		}
+		if over := p.pot.pay(usd); over > 0 && use.who.mode == config.KeyBudgetModeLimited {
+			g.beyond = append(g.beyond, beyondPot{key: use.who.name, provider: name, usd: over})
+		}
+	}
+	if next.After(p.pot.Base) || !p.pot.Base.Before(now) {
+		p.pot.Base = next
+	}
+	p.pot.Seen = seen
+	p.pot.settle(p.left(), b.pace, now)
+}
+
+func (p *provider) toSave(now time.Time) (savedPot, bool) {
+	last := p.saved.Pot
+	if p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
+		p.pot.Closed == last.Closed && p.pot.LowSince.Equal(last.LowSince) &&
+			p.pot.Base.Equal(last.Base) && maps.Equal(p.pot.Seen, last.Seen) &&
+			now.Sub(last.At) < potSavedEvery) {
+		return savedPot{}, false
+	}
+	p.saved = savedPot{V: potVersion, Ready: p.ready}
+	if p.pot != nil {
+		pot := *p.pot
+		pot.Seen = maps.Clone(pot.Seen)
+		p.saved.Pot = &pot
+	}
+	return p.saved, true
+}
+
+func (g *Gate) bookBeyond(now time.Time) {
+	g.mu.Lock()
+	policy, beyond := g.policy, g.beyond
+	g.beyond = nil
+	g.mu.Unlock()
+	if policy == nil {
+		return
+	}
+	for _, over := range beyond {
+		who := policy.standing(over.key)
+		if !g.controls.LimitsOn(now) || g.controls.ExtraUSD(now) > 0 || who.modeNow(g.controls, now) != who.mode {
+			g.controls.Overspent(over.key, over.provider, over.usd, now)
+		}
+	}
+}
+
+func (g *Gate) notePool(b *book, name string, now time.Time) {
+	pool, need := 0.0, 0.0
+	for _, login := range b.logins {
+		if !login.week.known {
+			return
+		}
+		pool += 100 * login.week.rate
+	}
+	for _, guarantee := range b.guarantees {
+		if guarantee.week > 0 {
+			need += min(guarantee.week, 7*guarantee.day)
+		} else {
+			need += 7 * guarantee.day
+		}
+	}
+	if !b.known || need <= pool {
+		delete(g.overPool, name)
+	} else if g.overPool[name].IsZero() {
+		g.overPool[name] = now
+		log.WithField("provider", name).Warn("key budgets: the guarantees are more than the logins have in a week")
+	}
+}
+
+type savedRefusals struct {
+	V    int                `json:"v"`
+	Keys map[string]Refused `json:"keys"`
+}
+
+func (g *Gate) refusedToday(now time.Time) {
+	zone := time.UTC
+	if g.policy != nil {
+		zone = g.policy.zone
+	}
+	if day := dayOf(now, zone).Format(time.DateOnly); day != g.refused.day {
+		g.refused = refusals{day: day, loaded: g.refused.day != "", byKey: map[string]Refused{}}
+	}
+}
+
+func (g *Gate) saveRefused(now time.Time) {
+	g.mu.Lock()
+	g.refusedToday(now)
+	day, loaded := g.refused.day, g.refused.loaded
+	g.mu.Unlock()
+	if !loaded {
+		var saved savedRefusals
+		if _, err := g.store.Load("refused:"+day, &saved); err != nil {
+			log.WithError(err).Warn("key budgets: today's refusals can't be read")
+		}
+		g.mu.Lock()
+		if g.refused.day == day && !g.refused.loaded {
+			for key, was := range saved.Keys {
+				counts := g.refused.byKey[key]
+				counts.Pace += was.Pace
+				counts.Hold += was.Hold
+				counts.Spare += was.Spare
+				counts.Empty += was.Empty
+				g.refused.byKey[key] = counts
+			}
+			g.refused.loaded = true
+		}
+		g.mu.Unlock()
+	}
+	g.mu.Lock()
+	dirty := g.refused.dirty
+	saved := savedRefusals{V: 1, Keys: maps.Clone(g.refused.byKey)}
+	day, g.refused.dirty = g.refused.day, false
+	g.mu.Unlock()
+	if dirty {
+		g.store.Save("refused:"+day, saved, refusedLife)
+	}
+}
+
+func (g *Gate) Describe(status *Status, now time.Time) {
+	g.mu.Lock()
+	policy := g.policy
+	g.refusedToday(now)
+	refused := maps.Clone(g.refused.byKey)
+	overPool := maps.Clone(g.overPool)
+	g.mu.Unlock()
+	if policy == nil {
+		return
+	}
+	for i := range status.Keys {
+		counts := refused[status.Keys[i].Key]
+		status.Keys[i].Refused = &counts
+	}
+	for i := range status.Providers {
+		shown := &status.Providers[i]
+		name := providerName(shown.Provider)
+		if !policy.enforces() {
+			off := false
+			shown.Enforcing = &off
+			continue
+		}
+		b := g.read(name, now)
+		enforcing := b.enforcing
+		shown.Enforcing = &enforcing
+		if !b.known {
+			continue
+		}
+		perHour := b.pace.usdPerHour
+		shown.PaceUSDPerHour = &perHour
+		g.mu.Lock()
+		p := g.provider(name)
+		pot := p.state(b, now)
+		inside := maps.Clone(p.inside)
+		g.mu.Unlock()
+		if pot.Known {
+			shown.Pot = &Pot{USD: pot.USD, CapUSD: pot.CapUSD, OpensAt: At(pot.OpensAt), LowSince: At(pot.LowSince)}
+		}
+		heldUSD := make([]float64, len(b.guarantees))
+		for _, login := range b.logins {
+			if !login.week.known {
+				continue
+			}
+			for place, held := range login.week.held {
+				heldUSD[place] += held * login.week.rate
+			}
+			for j := range shown.Logins {
+				if shown.Logins[j].Index == login.index {
+					held, cushion := login.week.heldAll(), login.cushion
+					shown.Logins[j].HeldPercent, shown.Logins[j].CushionPercent = &held, &cushion
+				}
+			}
+		}
+		for place, guarantee := range b.guarantees {
+			at := slices.IndexFunc(status.Keys, func(k KeyStatus) bool { return k.Key == guarantee.key })
+			if at < 0 {
+				continue
+			}
+			key := &status.Keys[at]
+			if key.Guarantee == nil {
+				key.Guarantee = map[string]GuaranteeStatus{}
+			}
+			key.Guarantee[name] = GuaranteeStatus{
+				DayUSD: guarantee.day, LeftUSD: max(0, guarantee.leftToday()-usdOf(inside[guarantee.key])),
+				HeldUSD: heldUSD[place], ShortUSD: b.short[place],
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(overPool)) {
+		status.Problems = append(status.Problems, Problem{
+			Code: "guarantees_over_pool", Since: overPool[name].UTC().Truncate(time.Second),
+			Message: "The guarantees on " + name + " are more than its logins have in a week. The first keys in the list are filled first.",
+		})
+	}
+}

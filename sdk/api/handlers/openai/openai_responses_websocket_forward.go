@@ -1047,6 +1047,9 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	status := http.StatusInternalServerError
 	errText := http.StatusText(status)
 	if errMsg != nil {
+		if frame, denied := coreauth.BudgetDeniedWebsocketFrame(errMsg.Error); denied {
+			return frame, nil
+		}
 		if code := responsesWebsocketErrorStatus(errMsg); code > 0 {
 			status = code
 			errText = http.StatusText(status)

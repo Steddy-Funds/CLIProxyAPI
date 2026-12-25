@@ -151,6 +151,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	if cfg != nil && auth.RequestScopedErrorConfigFromContext(ctx) == nil {
 		ctx = auth.WithRequestScopedErrorConfig(ctx, cfg)
 	}
+	ctx = auth.WithSingleBudgetAdmission(ctx)
 	selectionOpts := coreexecutor.Options{
 		Headers:         c.Request.Header.Clone(),
 		OriginalRequest: reqBody,
@@ -171,6 +172,9 @@ func (h *Handler) Handle(c *gin.Context) {
 			}
 			if lastErr != nil {
 				c.JSON(clienterror.HTTPStatusFromErrorOr(lastErr, http.StatusBadGateway), gin.H{"error": lastErr.Error()})
+				return
+			}
+			if _, denied := auth.WriteBudgetDenied(c.Writer, c.Request, errSelect); denied {
 				return
 			}
 			status := clienterror.HTTPStatusFromErrorOr(errSelect, http.StatusServiceUnavailable)
