@@ -72,6 +72,8 @@ type RateBook struct {
 	mu        sync.Mutex
 	providers map[string]*providerRates
 	off       map[string]bool
+	switched  map[string]time.Time
+	allCutAt  time.Time
 
 	view atomic.Pointer[rateView]
 }
@@ -136,7 +138,7 @@ type block struct {
 func NewRateBook(deps Deps, neighbours Neighbours, margin func() float64, prices func() string) *RateBook {
 	b := &RateBook{
 		store: neighbours.OrNone().Store, enabled: deps.Enabled, margin: margin, prices: prices,
-		providers: map[string]*providerRates{}, off: map[string]bool{},
+		providers: map[string]*providerRates{}, off: map[string]bool{}, switched: map[string]time.Time{},
 	}
 	for _, provider := range []string{"claude", "codex"} {
 		_, _ = b.provider(provider)
@@ -164,6 +166,17 @@ func (b *RateBook) provider(name string) (*providerRates, error) {
 	if kept.Windows == nil {
 		kept.Windows = map[string]map[string]*windowRate{}
 	}
+	for index, windows := range kept.Windows {
+		cutAt := b.allCutAt
+		if at := b.switched[index]; at.After(cutAt) {
+			cutAt = at
+		}
+		for _, w := range windows {
+			if cutAt.After(w.After) {
+				w.interrupt(cutAt)
+			}
+		}
+	}
 	b.providers[name] = kept
 	return kept, nil
 }
@@ -179,6 +192,10 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 		if len(login.Levels) == 0 {
 			continue
 		}
+		off := b.enabled != nil && !b.enabled(login.AuthID)
+		if off {
+			b.off[login.Index], b.switched[login.Index] = true, exactly
+		}
 		p, errLoad := b.provider(login.Provider)
 		if errLoad != nil {
 			log.Warnf("key budgets: %s teaches nothing until its learned rates can be read: %v", login.Provider, errLoad)
@@ -188,10 +205,6 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 		if windows == nil {
 			windows = map[string]*windowRate{}
 			p.Windows[login.Index] = windows
-		}
-		off := b.enabled != nil && !b.enabled(login.AuthID)
-		if off {
-			b.off[login.Index] = true
 		}
 		for _, level := range login.Levels {
 			w := windows[level.Window]
@@ -239,6 +252,7 @@ func (b *RateBook) Switched(index string, on bool, now time.Time) {
 	} else {
 		b.off[index] = true
 	}
+	b.switched[index] = now
 	for name, p := range b.providers {
 		if windows := p.Windows[index]; len(windows) > 0 {
 			for _, w := range windows {
@@ -252,6 +266,7 @@ func (b *RateBook) Switched(index string, on bool, now time.Time) {
 func (b *RateBook) Interrupt(now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.allCutAt = now
 	for name, p := range b.providers {
 		if len(p.Windows) == 0 {
 			continue

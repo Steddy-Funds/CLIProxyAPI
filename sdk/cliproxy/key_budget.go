@@ -75,6 +75,10 @@ type loginSwitches struct {
 func (loginSwitches) NeedsOriginalRequestOnResult() bool { return false }
 
 func (h loginSwitches) OnAuthRegistered(ctx context.Context, login *coreauth.Auth) {
+	if login != nil {
+		wasGoneUntilNow := false
+		h.learning.LoginSwitched(login.EnsureIndex(), wasGoneUntilNow)
+	}
 	h.OnAuthUpdated(ctx, login)
 }
 

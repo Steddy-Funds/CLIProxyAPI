@@ -183,6 +183,23 @@ func TestALoginDisabledInTheDashboardBetweenTwoPollsTeachesNothing(t *testing.T)
 	})
 }
 
+func TestALoginRemovedAndAddedAgainBetweenTwoPollsTeachesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := startMeteredGateway(t, t.TempDir(), &meteredUpstream{resetsAt: time.Now().Add(6 * 24 * time.Hour)})
+		g.untilRead()
+		g.points(8, 30)
+		login, _ := g.coreManager.GetByID(meteredLogin)
+		g.coreManager.Remove(t.Context(), meteredLogin)
+		const usedElsewhereMeanwhile = 2
+		g.upstream.used.Add(usedElsewhereMeanwhile)
+		if _, errRegister := g.coreManager.Register(t.Context(), login); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		g.points(10, 30)
+		g.want("nine points after the first reading since", 0, 15)
+	})
+}
+
 func TestTheRatesSurviveARestartOfTheService(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir, upstream := t.TempDir(), &meteredUpstream{resetsAt: time.Now().Add(6 * 24 * time.Hour)}

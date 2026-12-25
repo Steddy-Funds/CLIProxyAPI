@@ -472,6 +472,44 @@ func TestAReadingFromBeforeADisabledSpellOpensNoBlock(t *testing.T) {
 	}
 }
 
+func TestASwitchWhileTheStoreDoesNotAnswerCutsTheBlockItHolds(t *testing.T) {
+	for name, spell := range map[string]func(r *rig, m *meter){
+		"off and on": func(r *rig, m *meter) {
+			r.book.Switched(m.index, false, r.now)
+			r.book.Switched(m.index, true, r.now)
+		},
+		"off since before the restart, then on": func(r *rig, m *meter) {
+			m.disabled = true
+			r.poll()
+			m.disabled = false
+			r.book.Switched(m.index, true, r.now)
+		},
+		"nothing counts for a while": func(r *rig, m *meter) { r.book.Interrupt(r.now) },
+	} {
+		m := claude("a")
+		r := newRig(m)
+		r.poll()
+		for range 8 {
+			r.use(m, 15, 1)
+			r.poll()
+		}
+		r.store.err = errors.New("the store is busy")
+		r.restart()
+		spell(r, m)
+		r.store.err = nil
+		usedDuringTheSpell := 2.0
+		m.used += usedDuringTheSpell
+		r.poll()
+		for range 9 {
+			r.use(m, 15, 1)
+			r.poll()
+		}
+		if check := r.book.Check("claude"); check.Blocks != 0 {
+			t.Errorf("%s: the block went on across the spell: %+v", name, check)
+		}
+	}
+}
+
 func TestSwitchingOnALoginThatIsOnCutsNothing(t *testing.T) {
 	m := claude("a")
 	r := newRig(m)
