@@ -25,7 +25,7 @@ func TestStatusWritesWhatItLacksAsNull(t *testing.T) {
 		`"you":{"key":"","role":""},"enforce":"","usd_basis":"","prices_at":null,"unpriced_models":null,"limits":null,"agent_bounds":null,` +
 		`"providers":[{"provider":"claude",` + provider + `},{"provider":"codex",` + provider + `,"logins":[]}],` +
 		`"keys":[{"key":"swarm","mode":"","mode_in_file":"","mode_until":null,"set_by_thread":null,"reason":null,` +
-		`"today":` + usage + `,"week":` + usage + `,"by_provider":null,"guarantee":null,"refused":null}],` +
+		`"today":` + usage + `,"week":` + usage + `,"by_provider":null,"guarantee":null,"refused":null,"last_refused":null}],` +
 		`"changes":null,"events":[],"next":"","problems":null}`
 	if string(data) != want {
 		t.Errorf("got  %s\nwant %s", data, want)

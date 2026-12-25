@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,11 +16,13 @@ import (
 type oneKeyIsRefused struct {
 	refused string
 	asked   []string
+	models  []string
 	open    int
 }
 
-func (b *oneKeyIsRefused) Admit(key string, providers []string, now time.Time) (coreauth.View, *coreauth.BudgetDenied) {
+func (b *oneKeyIsRefused) Admit(key, askedModel string, providers []string, now time.Time) (coreauth.View, *coreauth.BudgetDenied) {
 	b.asked = append(b.asked, providers...)
+	b.models = append(b.models, askedModel)
 	if key == b.refused {
 		return coreauth.View{}, &coreauth.BudgetDenied{Key: key, Reason: coreauth.BudgetReasonPace, RetryAt: now.Add(time.Hour)}
 	}
@@ -70,7 +73,7 @@ func TestAPluginExecutorIsAskedForOnlyWithinTheBudget(t *testing.T) {
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
-			host.lastPluginID, budget.asked = "", nil
+			host.lastPluginID, budget.asked, budget.models = "", nil, nil
 			body, err := call(coreauth.WithBudgetKey(context.Background(), "swarm"))
 			if denied, ok := errors.AsType[*coreauth.BudgetDenied](err); !ok || denied.Reason != coreauth.BudgetReasonPace || body != "" {
 				t.Errorf("the refused key: %q %v", body, err)
@@ -80,6 +83,9 @@ func TestAPluginExecutorIsAskedForOnlyWithinTheBudget(t *testing.T) {
 			}
 			if body, err = call(coreauth.WithBudgetKey(context.Background(), "prod")); err != nil || body == "" || host.lastPluginID != plugin {
 				t.Errorf("another key: %q %v", body, err)
+			}
+			if !slices.Equal(budget.models, []string{"made-up", "made-up"}) {
+				t.Errorf("the client asked for %q", budget.models)
 			}
 			if budget.open != 0 {
 				t.Errorf("%d reservations stay open", budget.open)

@@ -106,7 +106,7 @@ type drained struct {
 }
 
 func serveOneCall(bench *gateBench, key string, usd float64, logins []gateLogin, now time.Time) bool {
-	view, denied := bench.gate.Admit(key, []string{"claude"}, now)
+	view, denied := bench.gate.Admit(key, "made-up", []string{"claude"}, now)
 	defer view.End()
 	if denied != nil {
 		return false
