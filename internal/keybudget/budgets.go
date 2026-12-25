@@ -209,10 +209,13 @@ func (b *Budgets) Settle(principal string, header http.Header, frame []byte) (se
 	if !listed {
 		return Settled{Key: name}
 	}
+	if key.Mode == config.KeyBudgetModeControl {
+		return Settled{Key: name, Control: true}
+	}
 	if key.SubagentsAs != "" && isSubagent(header, frame) {
 		return Settled{Key: key.SubagentsAs}
 	}
-	return Settled{Key: name, Control: key.Mode == config.KeyBudgetModeControl}
+	return Settled{Key: name}
 }
 
 func (b *Budgets) startLocked() {

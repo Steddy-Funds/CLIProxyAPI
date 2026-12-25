@@ -97,6 +97,7 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 		"subagents itself":       "{keys: [{name: product, mode: free, subagents-as: product}]}",
 		"subagents chained":      "{" + first + ", {name: a, mode: free, subagents-as: b}, {name: b, mode: free, subagents-as: product}]}",
 		"subagents control":      "{" + first + ", {name: a, mode: free, subagents-as: b}, {name: b, mode: control}]}",
+		"control has subagents":  "{" + first + ", {name: a, mode: control, subagents-as: product}]}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, layout := range []string{"", "config-version: 8\n"} {

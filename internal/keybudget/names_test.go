@@ -17,7 +17,7 @@ func hashOf(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func writeNames(t *testing.T, path string, names map[string]string) {
+func writeNames(t testing.TB, path string, names map[string]string) {
 	t.Helper()
 	hashed := map[string]string{}
 	for key, name := range names {

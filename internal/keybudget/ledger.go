@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -215,19 +216,19 @@ func (b *Book) cost(at line, tokens Tokens) Cost {
 }
 
 func (b *Book) SetPrices(prices *Prices) {
-	b.mu.Lock()
-	b.prices = prices
-	hours := make([]int64, 0, len(b.hours))
-	for hour := range b.hours {
-		hours = append(hours, hour)
+	for _, at := range b.replacePrices(prices) {
+		b.reprice(at)
 	}
+}
+
+func (b *Book) replacePrices(prices *Prices) (hoursAtOldPrices []int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.prices = prices
 	for _, costs := range b.recent {
 		costs.reprice(b.cost)
 	}
-	b.mu.Unlock()
-	for _, at := range hours {
-		b.reprice(at)
-	}
+	return slices.Collect(maps.Keys(b.hours))
 }
 
 func (b *Book) PricesAt() time.Time {
@@ -430,6 +431,7 @@ func (b *Book) Load(ctx context.Context, now time.Time) error {
 }
 
 func (b *Book) load(ctx context.Context, now time.Time) error {
+	b.forget(hourOf(now) - keepHours*hourSeconds)
 	if b.loaded {
 		return nil
 	}
@@ -523,7 +525,6 @@ func (b *Book) flush(ctx context.Context, now time.Time) error {
 	if err := b.load(ctx, now); err != nil {
 		return err
 	}
-	b.forget(hourOf(now) - keepHours*hourSeconds)
 	b.packBefore(hourOf(now))
 	client, err := b.store.current()
 	if err != nil {

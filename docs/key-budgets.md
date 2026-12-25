@@ -38,7 +38,10 @@ every key there. A named key that isn't under `keys` is `free`.
 `subagents-as` books the calls of a key's sub-agents on another listed key. A call is a
 sub-agent's when Claude Code sends `X-Claude-Code-Agent-Id` with anything but `main`, or
 Codex says `thread_spawn` in `X-Codex-Turn-Metadata` or `collab_spawn` in
-`X-Openai-Subagent`. On a websocket each turn is looked at again.
+`X-Openai-Subagent`. On a websocket each turn is looked at again. With
+`codex.response-steering` on, turns sent while one runs count on the key of the running one,
+and are refused like any call when the key has become `control`. A `control` key can't have
+`subagents-as`. A sub-agent that asks `/v1/budgets` is `you` under the key its calls count on.
 
 A `prices` entry replaces the rates it names and leaves the others:
 
