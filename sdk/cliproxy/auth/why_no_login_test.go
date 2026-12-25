@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -130,11 +131,11 @@ func TestOnlyAUsedUpLimitExplainsAFailedCall(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			test := newModelRouteTest(t, model)
-			test.cfg.Home.Enabled = state.home
-			test.manager.SetConfig(test.cfg)
 			id, opens := strings.ReplaceAll(t.Name(), "/", "-"), time.Hour
 			test.add(&Auth{ID: id, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"email": "one@example.com"}}, model)
 			test.manager.MarkResult(context.Background(), Result{AuthID: id, Provider: "codex", Model: model, RetryAfter: &opens, Error: state.loginSaid})
+			test.cfg.Home.Enabled = state.home
+			test.manager.SetConfig(test.cfg)
 			why := test.manager.whyTheCallFailed
 			if state.notAskedBefore {
 				why = test.manager.usedUpOr
@@ -143,6 +144,81 @@ func TestOnlyAUsedUpLimitExplainsAFailedCall(t *testing.T) {
 			err := why(context.Background(), reporting, state.callSaid, stepsOf([]string{"codex"}, model), cliproxyexecutor.Options{})
 			if _, explained := errors.AsType[*NoLogin](err); explained != state.usedUp {
 				t.Errorf("%v", err)
+			}
+		})
+	}
+}
+
+type listeningBudget struct{ heard []string }
+
+func (b *listeningBudget) Admit(key, _ string, _ []string, _ time.Time) (View, *BudgetDenied) {
+	return View{}.ReportingFailures(func(err error, _ time.Time) {
+		explained, _ := errors.AsType[*NoLogin](err)
+		b.heard = append(b.heard, fmt.Sprintf("%s usedUp=%t", key, explained != nil && explained.usedUp))
+	}), nil
+}
+
+func (b *listeningBudget) Release(view View) { view.End() }
+
+func (b *listeningBudget) HoldsInForce(string, time.Time) bool { return false }
+
+func TestAFailedStreamIsReportedOnceUnderTheKeyWhoseTurnItIs(t *testing.T) {
+	const asked, next = "gpt-stream-asked", "gpt-stream-next"
+	quota := &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached", Message: "quota exceeded"}
+	for name, state := range map[string]struct {
+		route             []string
+		models            []string
+		failsAtOnce       bool
+		failsAfterOutput  bool
+		nextTurnBy, heard string
+	}{
+		"the first chunk is the error":            {models: []string{asked}, failsAtOnce: true, heard: "first usedUp=true"},
+		"the first chunk is the error on a route": {route: []string{next}, models: []string{asked, next}, failsAtOnce: true, heard: "first usedUp=true"},
+		"after some output":                       {models: []string{asked}, failsAfterOutput: true, heard: "first usedUp=true"},
+		"after some output on a route":            {route: []string{next}, models: []string{asked}, failsAfterOutput: true, heard: "first usedUp=true"},
+		"in the next turn, by another key":        {models: []string{asked}, failsAfterOutput: true, nextTurnBy: "second", heard: "second usedUp=true"},
+		"it doesn't fail":                         {models: []string{asked}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := "a-model-nobody-asks-for"
+			if len(state.route) > 0 {
+				source = asked
+			}
+			test, budget := newModelRouteTest(t, source, append(state.route, "another-model-nobody-asks-for")...), &listeningBudget{}
+			test.manager.SetKeyBudget(budget)
+			id := strings.ReplaceAll(t.Name(), "/", "-")
+			test.add(&Auth{ID: id, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"email": "one@example.com"}}, state.models...)
+			if state.failsAtOnce {
+				test.fail[id] = quota
+			}
+			if state.failsAfterOutput {
+				test.afterOutput = quota
+			}
+			ctx, cancel := context.WithCancel(WithBudgetKey(context.Background(), "first"))
+			defer cancel()
+			ctx, turn := WithBudgetTurn(ctx)
+			turn.RunsOn(id)
+			result, err := test.manager.ExecuteStream(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: asked}, cliproxyexecutor.Options{})
+			if err != nil {
+				t.Fatalf("the failure is told in the stream: %v", err)
+			}
+			if state.nextTurnBy != "" {
+				if err = test.manager.AdmitNextTurn(WithBudgetKey(ctx, state.nextTurnBy), turn); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var last error
+			for chunk := range result.Chunks {
+				last = chunk.Err
+			}
+			if fails := state.failsAtOnce || state.failsAfterOutput; fails != (last != nil) {
+				t.Errorf("the client is told %v", last)
+			}
+			if _, explained := errors.AsType[*NoLogin](last); explained {
+				t.Errorf("the client's error is another one: %v", last)
+			}
+			if heard := strings.Join(budget.heard, ", "); heard != state.heard {
+				t.Errorf("the budget hears %q, want %q", heard, state.heard)
 			}
 		})
 	}
