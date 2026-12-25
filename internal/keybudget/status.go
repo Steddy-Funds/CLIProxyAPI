@@ -97,6 +97,7 @@ type ErrorCheck struct {
 	Margin           float64    `json:"margin"`
 	MarginThatPasses *float64   `json:"margin_that_passes"`
 	FailingSince     *time.Time `json:"failing_since"`
+	OutsideUse       int        `json:"outside_use"`
 }
 
 type Pot struct {
@@ -130,6 +131,7 @@ type LoginStatus struct {
 	FreeResets         *int       `json:"free_resets"`
 	FreeResetExpiresAt *time.Time `json:"free_reset_expires_at"`
 	USDPerPercent      *float64   `json:"usd_per_percent"`
+	OutsideUse         *int       `json:"outside_use"`
 }
 
 type KeyStatus struct {
