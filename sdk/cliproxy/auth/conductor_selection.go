@@ -148,6 +148,7 @@ type authSelectionEligibility struct {
 	disallowFreeAuth          bool
 	requireImageGeneration    bool
 	globalImageGenDisabledAll bool
+	budget                    *View
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -206,6 +207,7 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 		disallowFreeAuth:          disallowFreeAuthFromMetadata(opts.Metadata),
 		requireImageGeneration:    requireImageGenerationFromMetadata(opts.Metadata),
 		globalImageGenDisabledAll: globalDisableImageGenerationAllFromMetadata(opts.Metadata),
+		budget:                    budgetViewFromContext(ctx),
 	}
 	if ctx != nil {
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
@@ -229,6 +231,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 		return false
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
+		return false
+	}
+	if e.budget.denied(auth) != nil {
 		return false
 	}
 	if e.credentialPolicy != "" && !CredentialPolicyAllows(e.credentialPolicy, auth) {
@@ -2968,7 +2973,7 @@ func (m *Manager) SelectAuthExcluding(ctx context.Context, provider, model strin
 		return nil, &Error{Code: "home_unavailable", Message: "legacy auth selection is unavailable while Home is enabled", HTTPStatus: http.StatusServiceUnavailable}
 	}
 	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
-	selected, _, errPick := m.pickNextLegacy(ctx, provider, model, opts, tried)
+	selected, _, errPick := m.selectWithinBudget(ctx, provider, model, opts, tried)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
 	}
@@ -2998,7 +3003,7 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
 	}
 
 	selectionCtx := withRequiredAuthKind(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), requiredKind)
-	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
+	selected, _, errPick := m.selectWithinBudget(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
 	}
@@ -3024,7 +3029,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 		ctx = context.Background()
 	}
 	selectionCtx := withCredentialPolicy(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), policy)
-	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
+	selected, _, errPick := m.selectWithinBudget(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
 	}

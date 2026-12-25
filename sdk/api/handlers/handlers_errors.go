@@ -168,6 +168,10 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		}
 		errCause = msg.Error
 	}
+	if body, refused := coreauth.WriteGatewayRefusal(c.Writer, c.Request, errCause); refused {
+		appendAPIResponse(c, body)
+		return
+	}
 	status, statusOverridden := h.ResolveCooldownStatusCode(status, errCause)
 	if msg != nil && msg.DirectResponse && !statusOverridden {
 		h.writeDirectErrorResponse(c, status, msg)

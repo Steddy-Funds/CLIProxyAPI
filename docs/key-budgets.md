@@ -1,9 +1,10 @@
 # Key budgets
 
 The proxy can keep a ledger of what each client key uses, in tokens and in dollars at API
-list price, and show it at `GET /v1/budgets`. It is off by default. Counting happens after
-a call, away from its path, and nothing here refuses a call, with one exception: a key in
-mode `control` can only read `/v1/budgets`.
+list price, and show it at `GET /v1/budgets`. It can also keep part of the logins' weekly
+limits for the keys that have a guarantee, and pace the keys that are `limited` so that what
+is left lasts until the reset. It is off by default. Counting happens after a call, away
+from its path.
 
 ```yaml
 key-budgets:
@@ -11,7 +12,10 @@ key-budgets:
   timezone: "America/New_York"
   names-file: "/run/gateway/key-names.json"
   keys:
-    - {name: app, mode: free}
+    - name: app
+      mode: free
+      guarantee:
+        claude: {usd-per-day: 40, usd-per-week: 200}
     - {name: agent, mode: free, subagents-as: swarm}
     - {name: swarm, mode: limited}
     - {name: budget-reader, mode: control}
@@ -21,19 +25,28 @@ key-budgets:
 
 | Setting | Meaning | Default |
 | --- | --- | --- |
+| `enforce` | `off` counts only. `when-ready` starts on a provider once its error check has passed, and stays on. `on` starts at once | `when-ready` |
 | `timezone` | whose midnight starts "today" | `America/New_York` |
 | `names-file` | which key has which name | `/run/gateway/key-names.json` |
 | `cache-read-weight` | the share of a cache read's price that counts toward a login's limits, 0 to 1. It changes nothing in the dollars shown | `1` |
-| `hold-margin` | how far off the ledger's dollars may be, as a factor, for a block of the error check to pass | `1.5` |
+| `hold-margin` | how far off the ledger's dollars may be, as a factor: what is owed is held this many times over, and a block of the error check passes within it | `1.5` |
+| `cushion-percent` | percent kept on top of a hold, which only keys with a guarantee may use | `2` |
+| `burst-hours` | how many hours of pace the pot of the `limited` keys can save up | `12` |
 | `prices` | your own prices for a model, in dollars per million tokens, and `web-search` in dollars per search | the shipped list |
 | `keys` | the keys by name, the most important first | none |
 
-`enforce`, `guarantee`, `spare`, `nitro`, `cushion-percent`, `burst-hours` and `agent-limits` are checked, and don't do anything yet.
+`spare`, `nitro` and `agent-limits` are checked, and don't do anything yet.
 
-A key's `mode` is `free`, `limited`, `nitro`, `spare` or `control`. The first key must be
-`free` or `nitro`. Only `control` does something so far: that key gets a `403` with
-`"code": "control_key"` on every route behind a client key but `/v1/budgets`, and sees
-every key there. A named key that isn't under `keys` is `free`.
+A key's `mode`:
+
+- `free`: no pace. A named key that isn't under `keys` is `free` without a guarantee.
+- `limited`: shares one pot per provider with the other `limited` keys (The pace).
+- `nitro`: served like `free` so far.
+- `spare`: always refused so far, also with `enforce: off`.
+- `control`: gets a `403` with `"code": "control_key"` on every route behind a client key
+  but `/v1/budgets`, and sees every key there.
+
+The first key must be `free` or `nitro`. No budget rule ever refuses it.
 
 `subagents-as` books the calls of a key's sub-agents on another listed key. A call is a
 sub-agent's when Claude Code sends `X-Claude-Code-Agent-Id` with anything but `main`, or
@@ -61,7 +74,66 @@ starting or reloading: the last good block stays, or none at boot, and `problems
 
 It holds no key, only hashes. It is read at the start and again within 10 seconds of a
 change. A key that isn't in it counts as `other`. When the file can't be read at the start,
-every key is `other`. When it breaks later, the last names stay. Both are in `problems`.
+every call counts as `other` and is served, whatever the budgets say. When it breaks later,
+the last names stay. Both are in `problems`.
+
+## Who is served
+
+Nothing in this section and the next applies with `enforce: off`, on a provider that doesn't
+enforce yet, or to token counting. A login whose levels are over an hour old, or whose
+dollars per percent aren't known, has no hold and counts for no pace.
+
+A guarantee is dollars at API list price on one provider, per day and per week. What is
+still owed of it until a login's reset is held on the login whose week resets last, among
+those without a free reset, and what doesn't fit goes to the next. The last day's part
+shrinks to nothing by the reset. When the logins can't hold all guarantees, they are filled
+in the order of `keys`, and `problems` says `guarantees_over_pool`.
+
+Usage runs out in this order:
+
+1. `spare` keys.
+2. `limited` keys, when their pot is empty and they are past their guarantee.
+3. Every key without a guarantee, on a login that is down to its hold and the cushion.
+4. Keys with a guarantee, the last listed first. One stops only at what the keys listed
+   above it are still owed, past its own guarantee too.
+
+A hold takes the place of the flat reserve of [model routing](model-routing.md) on its
+provider. When the usage history, the ledger or the block can't be read, keys are served as
+if there were no budgets. So is every call while no key names could be read.
+
+### The pace
+
+A provider's pace is what its logins have left, less the holds, their cushion and what was
+kept back, plus 100% for each free reset that can still be used, over the hours to each
+login's reset. It fills the pot, up to `burst-hours` of it. The calls of `limited` keys come
+out of it, those still running included, with cache reads at `cache-read-weight`. Once
+empty, the pot opens again at an hour's worth of pace, or at a twelfth of the time left
+until the reset when that is less.
+
+### The refusal
+
+A refused call reaches no login and no upstream, sets no cooldown and isn't retried. A route
+goes on to its next provider first. The answer is a `429`, with `Retry-After` (61 seconds or
+more), `x-should-retry: false` and, in `error`:
+
+| Field | |
+| --- | --- |
+| `code` | `gateway_key_budget` |
+| `key` | the key's name |
+| `reason` | `pace`, `hold` or `spare` |
+| `retry_at` | when to try again |
+| `message` | `Gateway budget: key swarm has used its pace. Opens 15:39Z. This is not your thread's own budget. (reset after 30m0s)` |
+
+`error.type` is `rate_limit_error`. On `/v1/responses`, its `compact` and
+`/backend-api/codex/*` it is `usage_limit_reached`, with `resets_at` and `resets_in_seconds`,
+which Codex shows as a used-up limit. A responses websocket gets it as an error frame, never
+on the upgrade.
+
+With `codex.response-steering`, every turn on an open connection is asked for, too. When only
+that connection's login is held, the connection closes, and the client's next one gets
+another login.
+
+When every login is used up, a key inside its guarantee gets the provider's own error.
 
 ## The endpoint
 
@@ -74,6 +146,13 @@ key and every login, with the login's email masked. Without the block the answer
 - `keys[].by_provider`: the same dollars by provider.
 - `unpriced_models`: models used this week with no price. They are charged as the dearest
   model of their provider.
+- `keys[].guarantee`: per provider, what a day guarantees, what is left of it today, what is
+  held and what the logins fall short of.
+- `keys[].refused`: today's refusals by reason. `empty` counts the calls that
+  found every login used up.
+- `providers[].enforcing`, `pace_usd_per_hour`, and `pot` with its dollars, its most, when it
+  opens again (`opens_at`) and since when it has been under two hours of pace (`low_since`).
+- `providers[].logins[]`: `held_percent` and `cushion_percent`.
 - `levels_read_at`: the oldest last reading among the enabled logins that report a limit
   for the whole login. `levels_stale` is true when it is over an hour old.
 - `providers[].logins[]`, for a `control` key: the week's `used_percent`, the free resets, and
@@ -111,7 +190,7 @@ past as well. Prices that depend on the time of day are left out.
 
 Sums per hour, key, provider, login, model, prompt size and service tier, for 35 days, in
 the proxy's KV store (`server.kv-store`) under `kb:v1:`. A login is stored by its index,
-never by its email. They are written every 10 seconds and at shutdown, after the last usage
-records are in. A crash loses up to 10 seconds. When the store is off or can't be read,
-counting goes on in memory, `problems` says so, and calls aren't affected. In Home mode the
-ledger is off.
+never by its email. The pots and the day's refusals are kept there too. All of it is written
+every 10 seconds and at shutdown, after the last usage records are in. A crash loses up to
+10 seconds. When the store is off or can't be read, counting goes on in memory, `problems`
+says so, and calls aren't affected. In Home mode the ledger is off, and no call is refused.

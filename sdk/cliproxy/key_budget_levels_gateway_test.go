@@ -29,6 +29,8 @@ type fakeProviders struct {
 	proxyURL, certFile    string
 	claudeUsed, codexUsed atomic.Int64
 	usageReads            atomic.Int64
+	claudeCalls           atomic.Int64
+	noFreeReset           atomic.Bool
 	codexTellsZeroResets  atomic.Bool
 }
 
@@ -93,7 +95,11 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/oauth/usage":
 		f.usageReads.Add(1)
-		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q},"cedar_ember":{"eligible":true,"grants":[{"resets_left":1,"usable_now":true,"clears":["seven_day"]}]}}`, f.claudeUsed.Load(), inFiveDays.Format(time.RFC3339))
+		freeResets := 1
+		if f.noFreeReset.Load() {
+			freeResets = 0
+		}
+		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q},"cedar_ember":{"eligible":true,"grants":[{"resets_left":%d,"usable_now":true,"clears":["seven_day"]}]}}`, f.claudeUsed.Load(), inFiveDays.Format(time.RFC3339), freeResets)
 	case "/backend-api/wham/usage":
 		f.usageReads.Add(1)
 		freeResets := ""
@@ -102,6 +108,7 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}}%s}`, f.codexUsed.Load(), inFiveDays.Unix(), freeResets)
 	case "/v1/messages":
+		f.claudeCalls.Add(1)
 		_, _ = io.WriteString(w, claudeAnswer)
 	default:
 		http.NotFound(w, r)

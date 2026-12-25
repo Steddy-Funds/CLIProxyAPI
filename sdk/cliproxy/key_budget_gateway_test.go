@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 
 const (
 	gatewayConfigEnv = "KEY_BUDGET_TEST_GATEWAY_CONFIG"
+	limitsOnEnv      = "KEY_BUDGET_TEST_LIMITS_ON"
 	nowhere          = "http://127.0.0.1:1"
 )
 
@@ -46,7 +48,11 @@ func runGateway(path string) int {
 		fmt.Println("config:", err)
 		return 1
 	}
-	service, err := NewBuilder().WithConfig(cfg).WithConfigPath(path).Build()
+	builder := NewBuilder().WithConfig(cfg).WithConfigPath(path)
+	if os.Getenv(limitsOnEnv) != "" {
+		builder = builder.WithHooks(Hooks{OnAfterStart: func(s *Service) { s.keyBudgetGate.SetControls(limitsOn{s.keyBudgets}) }})
+	}
+	service, err := builder.Build()
 	if err != nil {
 		fmt.Println("build:", err)
 		return 1
@@ -252,6 +258,11 @@ func eventually(t *testing.T, what string, done func() bool, details ...func() s
 
 func (f gatewayFiles) start(t *testing.T) *gateway {
 	t.Helper()
+	return f.startServing(t, "claude-opus-5-5", "house-model", "gpt-6.2-sol")
+}
+
+func (f gatewayFiles) startServing(t *testing.T, models ...string) *gateway {
+	t.Helper()
 	process := exec.Command(os.Args[0], "-test.run=^$")
 	process.Env = []string{gatewayConfigEnv + "=" + f.config, "HOME=" + f.dir, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=" + nowhere, "HTTPS_PROXY=" + nowhere, "NO_PROXY=127.0.0.1"}
 	process.Env = append(process.Env, f.env...)
@@ -275,7 +286,7 @@ func (f gatewayFiles) start(t *testing.T) *gateway {
 		}
 		code, body := g.call(http.MethodGet, "/v1/models", "client-product", "", nil)
 		last = fmt.Sprint(code, " ", body)
-		return code == http.StatusOK && strings.Contains(body, "claude-opus-5-5") && strings.Contains(body, "house-model") && strings.Contains(body, "gpt-6.2-sol")
+		return code == http.StatusOK && !slices.ContainsFunc(models, func(model string) bool { return !strings.Contains(body, model) })
 	}, func() string { return last })
 	return g
 }
@@ -495,7 +506,7 @@ func TestBudgetTroubleNeverFailsACall(t *testing.T) {
 				if err := os.Remove(files.names); err != nil {
 					t.Fatal(err)
 				}
-				files.write(t, upstream, files.block())
+				files.write(t, upstream, strings.Replace(files.block(), `"off"`, `"on"`, 1)+"    - {name: other, mode: spare}\n")
 			},
 			problem: "names_file_missing", counted: true,
 		},

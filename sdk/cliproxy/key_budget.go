@@ -21,18 +21,28 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 	if s.coreManager == nil {
 		return nil
 	}
-	return keybudget.New(keybudget.Deps{
-		Enabled: func(authID string) bool {
-			login, ok := s.coreManager.GetByID(authID)
-			return ok && loginIsOn(login)
-		},
-		ProviderOf: func(authID string) string {
-			if login, ok := s.coreManager.GetByID(authID); ok {
-				return login.Provider
-			}
-			return ""
-		},
+	deps := keybudget.Deps{
+		Enabled:    s.coreManager.LoginEnabled,
+		ProviderOf: s.coreManager.LoginProvider,
+	}
+	budgets := keybudget.New(deps)
+	s.keyBudgetGate = keybudget.NewGate(nil, deps, budgets.Neighbours())
+	budgets.Join(keybudget.Neighbours{Pots: s.keyBudgetGate})
+	budgets.DescribeWith(s.keyBudgetGate)
+	s.stopKeyBudgetGate = func() {}
+	s.flushBeforeKeyBudgetLedger("the limited keys' pot", func(context.Context) error {
+		s.stopKeyBudgetGate()
+		s.keyBudgetGate.SaveBeforeShutdown(time.Now())
+		return nil
 	})
+	return budgets
+}
+
+func (s *Service) startKeyBudgetGate() {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.stopKeyBudgetGate = cancel
+	s.coreManager.SetKeyBudget(s.keyBudgetGate)
+	go s.keyBudgetGate.Run(ctx)
 }
 
 func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
@@ -45,11 +55,13 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 	}
 	counted := s.keyBudgets.Counting()
 	s.keyBudgets.Apply(block)
+	s.keyBudgetGate.SetConfig(s.keyBudgets.Block())
 	if s.keyBudgets.Counting() != counted {
 		s.keyBudgetRates.CountingSwitched()
 	}
 	if block != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
 		s.usageMgr().RegisterNamed(keyBudgetsUsagePlugin, s.keyBudgets)
+		s.startKeyBudgetGate()
 	}
 }
 
@@ -58,6 +70,7 @@ func (s *Service) startKeyBudgetRates() {
 		return
 	}
 	s.keyBudgetRates = keybudget.StartLearning(s.keyBudgets)
+	s.keyBudgetGate.SetRates(s.keyBudgets.Neighbours().Rates)
 	s.coreManager.AddHook(loginSwitches{learning: s.keyBudgetRates})
 	s.flushBeforeKeyBudgetLedger("what the rates learned last", s.keyBudgetRates.Finish)
 }
@@ -65,6 +78,7 @@ func (s *Service) startKeyBudgetRates() {
 func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
 	s.keyBudgets.SetLevels(levels)
 	s.keyBudgetRates.Learn(levels)
+	s.keyBudgetGate.SetLevels(levels)
 }
 
 type loginSwitches struct {
