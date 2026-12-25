@@ -77,16 +77,21 @@ func providerSaysUsedUp(auth *Auth, model string, now time.Time) bool {
 	if rejected, _ := claudeUnifiedCooldownForAuth(auth, model, now); rejected {
 		return true
 	}
-	lastError := auth.LastError
 	if state := existingModelState(auth, model); state != nil && state.LastError != nil {
-		lastError = state.LastError
+		if errorBodyHasPositiveQuotaClassification(state.LastError) {
+			return true
+		}
+		oneLimitForAllModels := state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota"
+		if !oneLimitForAllModels {
+			return false
+		}
 	}
-	return lastError != nil && errorBodyHasPositiveQuotaClassification(lastError)
+	return auth.LastError != nil && errorBodyHasPositiveQuotaClassification(auth.LastError)
 }
 
 func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
 	unavailable, ok := errors.AsType[*Error](err)
-	if !ok || (unavailable.Code != "auth_unavailable" && unavailable.Code != "auth_not_found") || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+	if !ok || m.HomeEnabled() || (unavailable.Code != "auth_unavailable" && unavailable.Code != "auth_not_found") || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
 		return err
 	}
 	if off := m.everyLoginOff(ctx, steps, opts); off != nil {
@@ -98,7 +103,6 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 	now := time.Now()
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	eligibility.budget = nil
-	pinnedID := pinnedAuthIDFromMetadata(opts.Metadata)
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	models := registry.GetGlobalRegistry()
 
@@ -109,7 +113,7 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 	for _, step := range steps {
 		for _, auth := range m.auths {
 			if isAuthDisabled(auth) || canonicalSchedulingProvider(executorKeyFromAuth(auth)) != step.provider ||
-				(pinnedID != "" && auth.ID != pinnedID) || (excludeZeroWeight && authWeight(auth) <= 0) ||
+				(excludeZeroWeight && authWeight(auth) <= 0) ||
 				!eligibility.allows(auth, step.model) || !m.authSupportsRouteModel(models, auth, step.model) {
 				continue
 			}

@@ -14,40 +14,62 @@ import (
 func TestWhyNoLoginNamesOnlyWhatIsTrueOfEveryLogin(t *testing.T) {
 	const asked, next, bare = "gpt-why-asked", "gpt-why-next", "auth_unavailable: no auth available"
 	type loginState struct {
-		says     *Error
-		opens    time.Duration
-		disabled bool
+		says                *Error
+		opens               time.Duration
+		disabled            bool
+		refused             bool
+		sharesOneLimit      bool
+		nextFailedLongSince bool
 	}
 	usedUp := &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached", Message: "quota exceeded"}
 	tooManyForNow := &Error{HTTPStatus: http.StatusTooManyRequests, Message: "slow down"}
 	broken := &Error{HTTPStatus: http.StatusBadGateway, Message: "bad gateway"}
 	for name, state := range map[string]struct {
-		logins   []loginState
-		opensIn  time.Duration
-		keepsOld bool
+		logins        []loginState
+		opensIn       time.Duration
+		pinnedToFirst bool
+		keepsOld      bool
 	}{
-		"the first of two to open":               {logins: []loginState{{says: usedUp, opens: 5 * time.Hour}, {says: usedUp, opens: 2 * time.Hour}}, opensIn: 2 * time.Hour},
-		"one more is switched off":               {logins: []loginState{{says: usedUp, opens: 3 * time.Hour}, {disabled: true}}, opensIn: 3 * time.Hour},
-		"one more had an error":                  {logins: []loginState{{says: usedUp, opens: 3 * time.Hour}, {says: broken, opens: time.Hour}}, keepsOld: true},
-		"a 429 that doesn't say the limit is up": {logins: []loginState{{says: tooManyForNow, opens: time.Hour}}, keepsOld: true},
+		"the first of two to open":                               {logins: []loginState{{says: usedUp, opens: 5 * time.Hour}, {says: usedUp, opens: 2 * time.Hour}}, opensIn: 2 * time.Hour},
+		"one more is switched off":                               {logins: []loginState{{says: usedUp, opens: 3 * time.Hour}, {disabled: true}}, opensIn: 3 * time.Hour},
+		"one more had an error":                                  {logins: []loginState{{says: usedUp, opens: 3 * time.Hour}, {says: broken, opens: time.Hour}}, keepsOld: true},
+		"a 429 that doesn't say the limit is up":                 {logins: []loginState{{says: tooManyForNow, opens: time.Hour}}, keepsOld: true},
+		"the call may only use the refused one of two":           {logins: []loginState{{refused: true}, {}}, pinnedToFirst: true, keepsOld: true},
+		"one limit for all models, and an old error on the next": {logins: []loginState{{says: usedUp, opens: 3 * time.Hour, sharesOneLimit: true, nextFailedLongSince: true}}, opensIn: 3 * time.Hour},
 	} {
 		t.Run(name, func(t *testing.T) {
 			test := newModelRouteTest(t, asked, next)
+			loginID := func(i int) string { return strings.ReplaceAll(t.Name(), "/", "-") + string(rune('a'+i)) }
 			for i, login := range state.logins {
-				id := strings.ReplaceAll(t.Name(), "/", "-") + string(rune('a'+i))
+				id := loginID(i)
 				status := StatusActive
 				if login.disabled {
 					status = StatusDisabled
 				}
-				test.add(&Auth{ID: id, Provider: "codex", Status: status, Disabled: login.disabled, Metadata: map[string]any{"email": "one@example.com"}}, asked, next)
+				auth := &Auth{ID: id, Provider: "codex", Status: status, Disabled: login.disabled, Metadata: map[string]any{"email": "one@example.com"}}
+				if login.refused {
+					refuseSignIn(auth)
+				}
+				if login.nextFailedLongSince {
+					auth.ModelStates = map[string]*ModelState{next: {Status: StatusError, LastError: broken, NextRetryAfter: time.Now().Add(-time.Hour)}}
+				}
+				test.add(auth, asked, next)
 				if login.says == nil {
 					continue
 				}
-				for _, model := range []string{asked, next} {
-					test.manager.MarkResult(context.Background(), Result{AuthID: id, Provider: "codex", Model: model, RetryAfter: &login.opens, Error: login.says})
+				reportedOn := []string{asked, next}
+				if login.sharesOneLimit {
+					reportedOn = []string{asked}
+				}
+				for _, model := range reportedOn {
+					test.manager.MarkResult(context.Background(), Result{AuthID: id, Provider: "codex", Model: model, RetryAfter: &login.opens, Error: login.says, CredentialScope: login.sharesOneLimit})
 				}
 			}
-			_, err := test.manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: asked}, cliproxyexecutor.Options{})
+			opts := cliproxyexecutor.Options{}
+			if state.pinnedToFirst {
+				opts.Metadata = map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: loginID(0)}
+			}
+			_, err := test.manager.Execute(context.Background(), []string{"codex"}, cliproxyexecutor.Request{Model: asked}, opts)
 			test.wantCalls()
 			unavailable, ok := errors.AsType[*Error](err)
 			if !ok || unavailable.Code != "auth_unavailable" {
@@ -55,7 +77,7 @@ func TestWhyNoLoginNamesOnlyWhatIsTrueOfEveryLogin(t *testing.T) {
 			}
 			explained, ok := errors.AsType[*NoLogin](err)
 			if state.keepsOld {
-				if ok || err.Error() != bare {
+				if ok || !strings.HasPrefix(err.Error(), bare) {
 					t.Errorf("%v", err)
 				}
 				return
@@ -68,4 +90,26 @@ func TestWhyNoLoginNamesOnlyWhatIsTrueOfEveryLogin(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWhyNoLoginLeavesTheAnswerOfAHomeGatewayAlone(t *testing.T) {
+	const model = "gpt-why-home"
+	test := newModelRouteTest(t, model)
+	login := &Auth{ID: "why-home", Provider: "codex", Metadata: map[string]any{"email": "one@example.com"}}
+	refuseSignIn(login)
+	test.add(login, model)
+	bare := &Error{Code: "auth_unavailable", Message: "no auth available"}
+	for _, home := range []bool{false, true} {
+		test.cfg.Home.Enabled = home
+		test.manager.SetConfig(test.cfg)
+		err := test.manager.whyNoLogin(context.Background(), bare, stepsOf([]string{"codex"}, model), cliproxyexecutor.Options{})
+		if _, explained := errors.AsType[*NoLogin](err); explained == home {
+			t.Errorf("Home %t: %v", home, err)
+		}
+	}
+}
+
+func refuseSignIn(auth *Auth) {
+	auth.Status, auth.Unavailable = StatusError, true
+	auth.LastError = &Error{HTTPStatus: http.StatusUnauthorized, Code: "unauthorized", Message: "sign in again"}
 }
