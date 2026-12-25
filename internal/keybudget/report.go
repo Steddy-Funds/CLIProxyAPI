@@ -44,10 +44,9 @@ func (b *Budgets) Report(caller string) any {
 		Next:           "0",
 		Problems:       b.problems.list(),
 	}
-	if len(readings) > 0 {
-		newest := slices.MaxFunc(readings, func(a, b LoginLevels) int { return a.ReadAt.Compare(b.ReadAt) }).ReadAt
-		stale := now.Sub(newest) > levelsStaleAfter
-		status.LevelsReadAt, status.LevelsStale = At(newest), &stale
+	if oldest := b.oldestReading(readings); !oldest.IsZero() {
+		stale := now.Sub(oldest) > levelsStaleAfter
+		status.LevelsReadAt, status.LevelsStale = At(oldest), &stale
 	}
 
 	names := []string{caller}
@@ -72,6 +71,22 @@ func (b *Budgets) readings() []LoginLevels {
 		return *levels
 	}
 	return nil
+}
+
+func (b *Budgets) oldestReading(readings []LoginLevels) (oldest time.Time) {
+	for _, reading := range readings {
+		if len(reading.Levels) == 0 || !b.loginEnabled(reading) {
+			continue
+		}
+		if oldest.IsZero() || reading.ReadAt.Before(oldest) {
+			oldest = reading.ReadAt
+		}
+	}
+	return oldest
+}
+
+func (b *Budgets) loginEnabled(reading LoginLevels) bool {
+	return b.deps.Enabled == nil || b.deps.Enabled(reading.AuthID)
 }
 
 func (b *Budgets) allKeys(current *state, used map[string]map[string]Spend) []string {

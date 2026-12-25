@@ -143,7 +143,8 @@ func TestLedgerSurvivesARestart(t *testing.T) {
 	if err := next.Load(ctx, testNow); err != nil {
 		t.Fatal(err)
 	}
-	if stored := next.hours[hourOf(testNow)].lines[line{key: "a", provider: "claude", login: "1", model: "claude-opus-5-5", band: 2, tier: TierFast}]; stored != every {
+	at := line{key: next.id("a"), provider: next.id("claude"), login: next.id("1"), model: next.id("claude-opus-5-5"), band: 2, tier: next.id(TierFast)}
+	if stored := *next.hours[hourOf(testNow)].lines.sumOf(at); stored != every {
 		t.Errorf("stored %+v, want %+v", stored, every)
 	}
 	want := ledger.Sum(Filter{}, testNow)
@@ -157,6 +158,46 @@ func TestLedgerSurvivesARestart(t *testing.T) {
 	third := NewBook(store, testPrices(t, nil))
 	if err := third.Load(ctx, testNow); err != nil || third.Sum(Filter{}, testNow).Calls != want.Calls {
 		t.Errorf("what came in before the load is lost: %+v %v", third.Sum(Filter{}, testNow), err)
+	}
+}
+
+func TestAnHourThatIsOverStillTakesALateCall(t *testing.T) {
+	ledger, ctx := NewBook(storeOn(openStore(t)), testPrices(t, nil)), context.Background()
+	hourAgo := testNow.Add(-time.Hour)
+	ledger.Add(use("a", "claude", "1", hourAgo), million(1))
+	ledger.Add(use("b", "claude", "1", hourAgo), million(1))
+	if err := ledger.flush(ctx, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if hour := ledger.hours[hourOf(hourAgo)]; hour.lines.index != nil || hour.spends.index != nil {
+		t.Error("an hour that is over keeps its index in memory")
+	}
+	ledger.Add(use("b", "claude", "1", hourAgo), million(1))
+	ledger.Add(use("c", "claude", "1", hourAgo), million(1))
+	for key, calls := range map[string]int64{"a": 1, "b": 2, "c": 1} {
+		if sum := ledger.Sum(Filter{Key: key}, testNow); sum.Calls != calls || !closeTo(sum.USD, 4*float64(calls)) {
+			t.Errorf("%s: %+v", key, sum)
+		}
+	}
+	if err := ledger.flush(ctx, testNow); err != nil {
+		t.Fatal(err)
+	}
+	next := NewBook(ledger.store, testPrices(t, nil))
+	if err := next.Load(ctx, testNow); err != nil || next.Sum(Filter{}, testNow).Calls != 4 {
+		t.Errorf("after a restart %+v %v", next.Sum(Filter{}, testNow), err)
+	}
+}
+
+func TestAFilterNamingSomethingNeverSeenMatchesNothing(t *testing.T) {
+	ledger := NewBook(storeOn(openStore(t)), testPrices(t, nil))
+	ledger.Add(use("claude", "claude", "1", testNow), million(1))
+	for _, filter := range []Filter{{Key: "nobody"}, {Provider: "nobody"}, {Login: "nobody"}, {Key: "claude", Login: "nobody"}} {
+		if sum := ledger.Sum(filter, testNow); sum.Calls != 0 {
+			t.Errorf("%+v finds %d calls", filter, sum.Calls)
+		}
+	}
+	if sum := ledger.Sum(Filter{Key: "claude", Provider: "claude", Login: "1"}, testNow); sum.Calls != 1 {
+		t.Errorf("its own filter finds %d calls", sum.Calls)
 	}
 }
 

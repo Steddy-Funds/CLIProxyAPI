@@ -69,9 +69,9 @@ func TestDollarsOfEachProvidersOwnUsage(t *testing.T) {
 			if sum.Tokens != test.tokens || !closeTo(sum.USD, test.usd) {
 				t.Errorf("got  %+v\nwant %+v, %v dollars", sum, test.tokens, test.usd)
 			}
-			for entry := range budgets.ledger.hours[hourOf(testNow)].lines {
-				if entry.band != test.band {
-					t.Errorf("band %d, want %d", entry.band, test.band)
+			for _, entry := range budgets.ledger.hours[hourOf(testNow)].lines.rows {
+				if entry.of.band != test.band {
+					t.Errorf("band %d, want %d", entry.of.band, test.band)
 				}
 			}
 		})

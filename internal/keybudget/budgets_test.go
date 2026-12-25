@@ -276,6 +276,30 @@ func TestReaderSeesItsOwnLineAndTheManagerAll(t *testing.T) {
 	}
 }
 
+func TestLevelsAreAsOldAsTheOldestEnabledLoginWithAWindow(t *testing.T) {
+	week := []Level{{Window: Window7d, Used: 22}}
+	minutesAgo := func(minutes int) time.Time { return testNow.Add(-time.Duration(minutes) * time.Minute) }
+	fresh := LoginLevels{AuthID: "fresh", Provider: "antigravity", ReadAt: minutesAgo(1), Levels: week}
+	stale := LoginLevels{AuthID: "stale", Provider: "claude", ReadAt: minutesAgo(61), Levels: week}
+	for name, test := range map[string]struct {
+		readings []LoginLevels
+		readAt   any
+		stale    any
+	}{
+		"a fresh login doesn't hide a stale one": {[]LoginLevels{fresh, stale}, minutesAgo(61).Format(time.RFC3339), true},
+		"a disabled login doesn't count":         {[]LoginLevels{fresh, {AuthID: "off", ReadAt: minutesAgo(500), Levels: week}}, minutesAgo(1).Format(time.RFC3339), false},
+		"a login without a window doesn't count": {[]LoginLevels{fresh, {AuthID: "windowless", ReadAt: minutesAgo(500)}}, minutesAgo(1).Format(time.RFC3339), false},
+		"no login counts":                        {[]LoginLevels{{AuthID: "off", ReadAt: testNow, Levels: week}}, nil, nil},
+	} {
+		budgets := budgetsFor(t, Deps{Enabled: func(id string) bool { return id != "off" }}, nil)
+		budgets.SetLevels(test.readings)
+		status := statusOf(t, budgets, "manager")
+		if status.Get("levels_read_at").Value() != test.readAt || status.Get("levels_stale").Value() != test.stale {
+			t.Errorf("%s: read at %s, stale %s", name, status.Get("levels_read_at").Raw, status.Get("levels_stale").Raw)
+		}
+	}
+}
+
 func TestNoKeyHashOrBlockValueInLogsOrAnswers(t *testing.T) {
 	var logged bytes.Buffer
 	previousOut, previousLevel := log.StandardLogger().Out, log.GetLevel()
@@ -330,12 +354,12 @@ func TestAuthIDThatIsAnEmailIsNeitherStoredLoggedNorShown(t *testing.T) {
 	budgets.SetLevels([]LoginLevels{{AuthID: authID, Index: "i1", Provider: "claude", Masked: "s…@example.com", ReadAt: testNow}})
 	record := usage.Record{Provider: "claude", AuthID: authID, Source: "someone@example.com", Model: "claude-opus-5-5", Detail: usage.Detail{InputTokens: 1}}
 	budgets.HandleUsage(context.Background(), record)
-	if entries := budgets.ledger.hours[hourOf(testNow)].lines; len(entries) != 1 {
+	if entries := budgets.ledger.hours[hourOf(testNow)].lines.rows; len(entries) != 1 {
 		t.Fatalf("%d entries", len(entries))
 	} else {
-		for entry := range entries {
-			if entry.login != "" {
-				t.Errorf("a record without an index is booked on the login %q", entry.login)
+		for _, entry := range entries {
+			if login := budgets.ledger.texts[entry.of.login]; login != "" {
+				t.Errorf("a record without an index is booked on the login %q", login)
 			}
 		}
 	}

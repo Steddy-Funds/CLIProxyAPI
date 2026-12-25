@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -101,17 +102,22 @@ const (
 	loadBatch   = 48
 )
 
+type nameID uint32
+
+const neverSeen = nameID(math.MaxUint32)
+
 type line struct {
-	key, provider, login, model string
-	band                        uint8
-	tier                        string
+	key, provider, login, model, tier nameID
+	band                              uint8
 }
 
-type spender struct{ key, provider, login string }
+type spender struct{ key, provider, login nameID }
+
+func (l line) spender() spender { return spender{l.key, l.provider, l.login} }
 
 type hourBook struct {
-	lines  map[line]Tokens
-	spends map[spender]Spend
+	lines  tally[line, Tokens]
+	spends tally[spender, Spend]
 	dirty  bool
 }
 
@@ -121,7 +127,8 @@ type Book struct {
 	mu     sync.RWMutex
 	prices *Prices
 	hours  map[int64]*hourBook
-	names  map[string]string
+	ids    map[string]nameID
+	texts  []string
 	models map[[2]string]int64
 	recent map[[2]string]*recentCosts
 	oldest int64
@@ -140,7 +147,7 @@ func NewBook(store *KV, prices *Prices) *Book {
 		store:  store,
 		prices: prices,
 		hours:  map[int64]*hourBook{},
-		names:  map[string]string{},
+		ids:    map[string]nameID{},
 		models: map[[2]string]int64{},
 		recent: map[[2]string]*recentCosts{},
 	}
@@ -151,9 +158,9 @@ func hourOf(t time.Time) int64 { return t.Unix() - t.Unix()%hourSeconds }
 func (b *Book) Add(entry EntryKey, tokens Tokens) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	at, cost := b.add(entry, tokens, true)
-	if tokens.Calls > 0 && tokens.used() {
-		who := [2]string{at.key, at.provider}
+	at, cost, counted := b.add(entry, tokens, true)
+	if counted && tokens.Calls > 0 && tokens.used() {
+		who := [2]string{b.texts[at.key], b.texts[at.provider]}
 		costs := b.recent[who]
 		if costs == nil {
 			costs = &recentCosts{}
@@ -163,47 +170,48 @@ func (b *Book) Add(entry EntryKey, tokens Tokens) {
 	}
 }
 
-func (b *Book) add(entry EntryKey, tokens Tokens, dirty bool) (line, Cost) {
+func (b *Book) add(entry EntryKey, tokens Tokens, dirty bool) (at line, cost Cost, counted bool) {
 	entry.Hour -= entry.Hour % hourSeconds
 	if entry.Hour < b.oldest {
-		return line{}, Cost{}
+		return line{}, Cost{}, false
 	}
-	at := line{
-		key:      b.name(entry.Key),
-		provider: b.name(entry.Provider),
-		login:    b.name(entry.Login),
-		model:    b.name(entry.Model),
+	at = line{
+		key:      b.id(entry.Key),
+		provider: b.id(entry.Provider),
+		login:    b.id(entry.Login),
+		model:    b.id(entry.Model),
 		band:     entry.Band,
-		tier:     b.name(entry.Tier),
+		tier:     b.id(entry.Tier),
 	}
 	hour := b.hours[entry.Hour]
 	if hour == nil {
-		hour = &hourBook{lines: map[line]Tokens{}, spends: map[spender]Spend{}}
+		hour = &hourBook{}
 		b.hours[entry.Hour] = hour
 	}
-	sum := hour.lines[at]
-	sum.add(tokens)
-	hour.lines[at] = sum
+	hour.lines.sumOf(at).add(tokens)
 	hour.dirty = hour.dirty || dirty
 
-	cost := b.prices.Cost(at.provider, at.model, at.band, at.tier, tokens)
-	who := spender{at.key, at.provider, at.login}
-	spend := hour.spends[who]
-	spend.add(tokens, cost)
-	hour.spends[who] = spend
+	cost = b.cost(at, tokens)
+	hour.spends.sumOf(at.spender()).add(tokens, cost)
 
-	used := [2]string{at.provider, at.model}
+	used := [2]string{b.texts[at.provider], b.texts[at.model]}
 	b.models[used] = max(b.models[used], entry.Hour)
-	return at, cost
+	return at, cost, true
 }
 
-func (b *Book) name(text string) string {
-	if kept, ok := b.names[text]; ok {
-		return kept
+func (b *Book) id(text string) nameID {
+	if id, ok := b.ids[text]; ok {
+		return id
 	}
 	text = strings.Clone(text)
-	b.names[text] = text
-	return text
+	id := nameID(len(b.texts))
+	b.texts = append(b.texts, text)
+	b.ids[text] = id
+	return id
+}
+
+func (b *Book) cost(at line, tokens Tokens) Cost {
+	return b.prices.Cost(b.texts[at.provider], b.texts[at.model], at.band, b.texts[at.tier], tokens)
 }
 
 func (b *Book) SetPrices(prices *Prices) {
@@ -214,7 +222,7 @@ func (b *Book) SetPrices(prices *Prices) {
 		hours = append(hours, hour)
 	}
 	for _, costs := range b.recent {
-		costs.reprice(prices)
+		costs.reprice(b.cost)
 	}
 	b.mu.Unlock()
 	for _, at := range hours {
@@ -235,13 +243,11 @@ func (b *Book) reprice(at int64) {
 	if hour == nil {
 		return
 	}
-	spends := make(map[spender]Spend, len(hour.spends))
-	for entry, tokens := range hour.lines {
-		who := spender{entry.key, entry.provider, entry.login}
-		spend := spends[who]
-		spend.add(tokens, b.prices.Cost(entry.provider, entry.model, entry.band, entry.tier, tokens))
-		spends[who] = spend
+	var spends tally[spender, Spend]
+	for _, used := range hour.lines.rows {
+		spends.sumOf(used.of.spender()).add(used.sum, b.cost(used.of, used.sum))
 	}
+	spends.pack()
 	hour.spends = spends
 }
 
@@ -258,8 +264,8 @@ func (b *Book) each(since, until time.Time, visit func(spender, Spend)) {
 		}
 		for at := from; at < to; at += hourSeconds {
 			if hour := b.hours[at]; hour != nil {
-				for who, spend := range hour.spends {
-					visit(who, spend)
+				for _, spent := range hour.spends.rows {
+					visit(spent.of, spent.sum)
 				}
 			}
 		}
@@ -269,8 +275,8 @@ func (b *Book) each(since, until time.Time, visit func(spender, Spend)) {
 		if at < from || at >= to {
 			continue
 		}
-		for who, spend := range hour.spends {
-			visit(who, spend)
+		for _, spent := range hour.spends.rows {
+			visit(spent.of, spent.sum)
 		}
 	}
 }
@@ -280,11 +286,12 @@ func (b *Book) Sum(filter Filter, now time.Time) Spend {
 	if until.IsZero() {
 		until = now.Add(time.Second)
 	}
+	wanted := b.spenderOf(filter)
 	var sum Spend
 	b.each(filter.Since, until, func(who spender, spend Spend) {
-		if filter.Key != "" && filter.Key != who.key ||
-			filter.Provider != "" && filter.Provider != who.provider ||
-			filter.Login != "" && filter.Login != who.login {
+		if filter.Key != "" && wanted.key != who.key ||
+			filter.Provider != "" && wanted.provider != who.provider ||
+			filter.Login != "" && wanted.login != who.login {
 			return
 		}
 		sum.merge(spend)
@@ -292,17 +299,30 @@ func (b *Book) Sum(filter Filter, now time.Time) Spend {
 	return sum
 }
 
+func (b *Book) spenderOf(filter Filter) spender {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	idOf := func(text string) nameID {
+		if id, ok := b.ids[text]; ok {
+			return id
+		}
+		return neverSeen
+	}
+	return spender{idOf(filter.Key), idOf(filter.Provider), idOf(filter.Login)}
+}
+
 func (b *Book) ByKey(since, now time.Time) map[string]map[string]Spend {
 	sums := map[string]map[string]Spend{}
 	b.each(since, now.Add(time.Second), func(who spender, spend Spend) {
-		providers := sums[who.key]
+		key, provider := b.texts[who.key], b.texts[who.provider]
+		providers := sums[key]
 		if providers == nil {
 			providers = map[string]Spend{}
-			sums[who.key] = providers
+			sums[key] = providers
 		}
-		sum := providers[who.provider]
+		sum := providers[provider]
 		sum.merge(spend)
-		providers[who.provider] = sum
+		providers[provider] = sum
 	})
 	return sums
 }
@@ -360,11 +380,10 @@ func (c *recentCosts) add(call recentCall) {
 	c.rank()
 }
 
-func (c *recentCosts) reprice(prices *Prices) {
+func (c *recentCosts) reprice(costOf func(line, Tokens) Cost) {
 	for i := range c.calls {
 		call := &c.calls[i]
-		at := call.line
-		call.meterUSD = prices.Cost(at.provider, at.model, at.band, at.tier, call.tokens).MeterUSD / float64(call.tokens.Calls)
+		call.meterUSD = costOf(call.line, call.tokens).MeterUSD / float64(call.tokens.Calls)
 	}
 	c.rank()
 }
@@ -427,6 +446,7 @@ func (b *Book) load(ctx context.Context, now time.Time) error {
 		b.toLoad = b.toLoad[len(batch):]
 	}
 	b.loaded = true
+	b.packBefore(hourOf(now))
 	return nil
 }
 
@@ -504,6 +524,7 @@ func (b *Book) flush(ctx context.Context, now time.Time) error {
 		return err
 	}
 	b.forget(hourOf(now) - keepHours*hourSeconds)
+	b.packBefore(hourOf(now))
 	client, err := b.store.current()
 	if err != nil {
 		return err
@@ -544,17 +565,29 @@ func (b *Book) takeHour(at int64) []storedLine {
 	defer b.mu.Unlock()
 	hour := b.hours[at]
 	hour.dirty = false
-	lines := make([]storedLine, 0, len(hour.lines))
-	for entry, tokens := range hour.lines {
+	lines := make([]storedLine, 0, len(hour.lines.rows))
+	for _, used := range hour.lines.rows {
+		entry, tokens := used.of, used.sum
 		lines = append(lines, storedLine{
-			Key: entry.key, Provider: entry.provider, Login: entry.login, Model: entry.model,
-			Band: entry.band, Tier: entry.tier,
+			Key: b.texts[entry.key], Provider: b.texts[entry.provider], Login: b.texts[entry.login], Model: b.texts[entry.model],
+			Band: entry.band, Tier: b.texts[entry.tier],
 			Calls: tokens.Calls, Failed: tokens.Failed, Uncached: tokens.Uncached, CacheRead: tokens.CacheRead,
 			CacheWrite5m: tokens.CacheWrite5m, CacheWrite1h: tokens.CacheWrite1h, Output: tokens.Output,
 			Unclassified: tokens.Unclassified, WebSearches: tokens.WebSearches,
 		})
 	}
 	return lines
+}
+
+func (b *Book) packBefore(open int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for at, hour := range b.hours {
+		if at < open {
+			hour.lines.pack()
+			hour.spends.pack()
+		}
+	}
 }
 
 func (b *Book) markDirty(at int64) {
