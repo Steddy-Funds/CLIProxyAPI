@@ -51,6 +51,8 @@ type spareSpells struct {
 	loaded  bool
 	unsaved bool
 	at      map[string]spareSpell
+
+	countsAnew bool
 }
 
 type potView struct {
@@ -65,7 +67,7 @@ type potView struct {
 func (c *Control) Spare(provider string, now time.Time) bool {
 	c.spare.mu.Lock()
 	spell := c.spare.at[provider]
-	open := c.spare.loaded && spell.Open && spell.drainedBy == ""
+	open := c.spare.loaded && !c.spare.countsAnew && spell.serves()
 	c.spare.mu.Unlock()
 	if !open {
 		return false
@@ -78,7 +80,7 @@ func (c *Control) Spare(provider string, now time.Time) bool {
 		return true
 	}
 	c.spare.mu.Lock()
-	if spell = c.spare.at[provider]; spell.Open && spell.drainedBy == "" {
+	if spell = c.spare.at[provider]; spell.serves() {
 		spell.drainedBy, spell.drainedAt = view.whoDrainedIt(), now
 		c.spare.at[provider] = spell
 	}
@@ -97,7 +99,7 @@ func (c *Control) look(provider string, now time.Time) (view potView) {
 	c.mu.RLock()
 	cfg, changesKnown := c.cfg, c.loaded
 	c.mu.RUnlock()
-	if cfg == nil || c.deps.Enforcing == nil || !c.deps.Enforcing(provider, now) {
+	if !enforces(cfg) || c.deps.Enforcing == nil || !c.deps.Enforcing(provider, now) {
 		return view
 	}
 	view.enforcing = true
@@ -105,7 +107,7 @@ func (c *Control) look(provider string, now time.Time) (view potView) {
 		return view
 	}
 	pot := c.n.Pots.Pot(provider, now)
-	for _, number := range []float64{pot.USD, pot.PaceUSDPerHour, pot.LimitedUSDLastHour} {
+	for _, number := range []float64{pot.USD, pot.CapUSD, pot.PaceUSDPerHour, pot.LimitedUSDLastHour} {
 		if math.IsNaN(number) || math.IsInf(number, 0) {
 			return view
 		}
@@ -171,6 +173,7 @@ func (c *Control) tickSpare(now time.Time) {
 	if !c.loadSpare() {
 		return
 	}
+	s.closeWhatCountsAnew(now)
 	for _, provider := range c.spareProviders() {
 		view := c.look(provider, now)
 		s.mu.Lock()
@@ -211,6 +214,31 @@ func (c *Control) tickSpare(now time.Time) {
 		s.mu.Unlock()
 	}
 }
+
+func (s *spareSpells) countAnew() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.countsAnew = true
+}
+
+func (s *spareSpells) closeWhatCountsAnew(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.countsAnew {
+		return
+	}
+	s.countsAnew = false
+	for provider, spell := range s.at {
+		s.unsaved = s.unsaved || !spell.CountedSince.IsZero()
+		spell.CountedSince = time.Time{}
+		if spell.serves() {
+			spell.drainedBy, spell.drainedAt = ClosedStale, now
+		}
+		s.at[provider] = spell
+	}
+}
+
+func (s spareSpell) serves() bool { return s.Open && s.drainedBy == "" }
 
 func (s spareSpell) step(view potView, now time.Time) spareSpell {
 	if s.Open && s.drainedBy != "" {
@@ -350,7 +378,7 @@ func (c *Control) nextMorning(now time.Time) time.Time {
 }
 
 func (v potView) now(spell spareSpell) float64 {
-	if !spell.Open || spell.drainedBy != "" {
+	if !spell.serves() || !v.isAboveTheKeep() {
 		return 0
 	}
 	return max(0, v.pot.USD-v.closesAtUSD)
@@ -359,11 +387,11 @@ func (v potView) now(spell spareSpell) float64 {
 func (v potView) expect(spell spareSpell, ahead time.Duration, now time.Time) (usd float64, opens time.Time) {
 	fills := v.pot.PaceUSDPerHour - v.pot.LimitedUSDLastHour
 	serves, everServes := v.servesIn(now)
-	if !everServes || !v.anyPace() || !spell.Open && v.neverHoldsEnoughToOpen() {
+	if !everServes || !v.anyPace() || !spell.serves() && v.neverHoldsEnoughToOpen() {
 		return 0, time.Time{}
 	}
 	wait := serves
-	if !spell.Open {
+	if !spell.serves() {
 		wait = max(wait, v.waits(spell, now))
 		if missing := v.opensAtUSD - v.pot.USD; missing > 0 {
 			if fills <= 0 {
@@ -379,11 +407,11 @@ func (v potView) expect(spell spareSpell, ahead time.Duration, now time.Time) (u
 	if v.pot.CapUSD > 0 {
 		usdThen = min(usdThen, max(v.pot.CapUSD, v.pot.USD))
 	}
-	drainedBeforeItOpens := !spell.Open && fills < 0 && usdThen < v.opensAtUSD
+	drainedBeforeItOpens := !spell.serves() && fills < 0 && usdThen < v.opensAtUSD
 	if drainedBeforeItOpens {
 		return 0, time.Time{}
 	}
-	if !spell.Open || serves > 0 {
+	if !spell.serves() || serves > 0 {
 		opens = now.Add(wait)
 	}
 	return max(0, usdThen+fills*(ahead-wait).Hours()-v.closesAtUSD), opens
@@ -402,7 +430,7 @@ func (v potView) neverHoldsEnoughToOpen() bool {
 
 func (v potView) earliest(spell spareSpell, now time.Time) *time.Time {
 	serves, everServes := v.servesIn(now)
-	if spell.Open || !everServes || !v.anyPace() || v.neverHoldsEnoughToOpen() {
+	if spell.serves() || !everServes || !v.anyPace() || v.neverHoldsEnoughToOpen() {
 		return nil
 	}
 	missing := max(0, v.opensAtUSD-v.pot.USD) / v.pot.PaceUSDPerHour

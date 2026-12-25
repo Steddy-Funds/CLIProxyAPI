@@ -3,7 +3,6 @@ package cliproxy
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -16,6 +15,7 @@ const (
 	keyBudgetsUsagePlugin      = "key-budgets"
 	keyBudgetsShutdownTimeout  = 5 * time.Second
 	keyBudgetPartsFlushTimeout = 3 * time.Second
+	keyBudgetFeedFlushTimeout  = time.Second
 )
 
 func (s *Service) newKeyBudgets() *keybudget.Budgets {
@@ -74,7 +74,7 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 	if s.keyBudgets.Counting() != counted {
 		s.keyBudgetRates.CountingSwitched()
 	}
-	if block != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
+	if s.keyBudgets.Block() != nil && s.keyBudgetsCounting.CompareAndSwap(false, true) {
 		s.usageMgr().RegisterNamed(keyBudgetsUsagePlugin, s.keyBudgets)
 		s.startKeyBudgetGate()
 	}
@@ -130,32 +130,33 @@ func (s *Service) flushBeforeKeyBudgetLedger(name string, flush func(context.Con
 	s.keyBudgetParts = append(s.keyBudgetParts, keyBudgetPart{name: name, flush: flush})
 }
 
-func (s *Service) keyBudgetPartsThenTheFeed() []keyBudgetPart {
+func (s *Service) keyBudgetChangesThenTheFeed() []keyBudgetPart {
 	if !s.keyBudgetsCounting.Load() {
-		return s.keyBudgetParts
+		return nil
 	}
-	return append(slices.Clip(s.keyBudgetParts),
-		keyBudgetPart{name: "the last changes and spare", flush: func(context.Context) error {
+	return []keyBudgetPart{
+		{name: "the last changes and spare", flush: func(context.Context) error {
 			s.keyBudgetControl.Finish(time.Now())
 			return nil
 		}},
-		keyBudgetPart{name: "the last events", flush: func(ctx context.Context) error {
+		{name: "the last events", flush: func(ctx context.Context) error {
 			return s.keyBudgetFeed.Flush(ctx, time.Now())
 		}},
-	)
+	}
 }
 
 func (s *Service) flushKeyBudgetsBeforeStoreCloses() {
 	ctx, cancel := context.WithTimeout(context.Background(), keyBudgetsShutdownTimeout)
 	defer cancel()
-	s.flushKeyBudgetParts(ctx)
+	flushKeyBudgetParts(ctx, keyBudgetPartsFlushTimeout, s.keyBudgetParts)
+	flushKeyBudgetParts(ctx, keyBudgetFeedFlushTimeout, s.keyBudgetChangesThenTheFeed())
 	s.keyBudgets.Shutdown(ctx)
 }
 
-func (s *Service) flushKeyBudgetParts(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, keyBudgetPartsFlushTimeout)
+func flushKeyBudgetParts(ctx context.Context, within time.Duration, parts []keyBudgetPart) {
+	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
-	for _, part := range s.keyBudgetPartsThenTheFeed() {
+	for _, part := range parts {
 		flushed := make(chan error, 1)
 		go func() {
 			defer func() {

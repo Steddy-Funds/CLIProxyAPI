@@ -826,6 +826,24 @@ func TestWithoutABlockNothingIsInForce(t *testing.T) {
 	}
 }
 
+func TestWithoutABlockARefusalIsNeitherToldNorRead(t *testing.T) {
+	b := &bench{t: t, store: newDiskStore(), events: &eventLog{}}
+	b.store.failLoad = errors.New("asked")
+	b.c = NewControl(Neighbours{Store: b.store, Feed: b.events}, ControlDeps{})
+	b.refused(limitsOff(60), noon, CodeNotReady)
+	if refusal := b.c.Malformed("swarm", "", "no JSON"); refusal.Code != CodeNotReady {
+		t.Errorf("malformed: %+v", refusal)
+	}
+	if told := b.events.reasons(EventChangeRefused); len(told) != 0 || b.c.saidUnreadable {
+		t.Errorf("told %v, store read: %v", told, b.c.saidUnreadable)
+	}
+	b.c.Apply(budgetBlock(), noon)
+	b.c.Malformed("swarm", "", "no JSON")
+	if told := b.events.reasons(EventChangeRefused); len(told) != 1 || told[0] != CodeNotManager {
+		t.Errorf("with a block: %v", told)
+	}
+}
+
 func TestAChangeIsMadeThoughItsCallerHangsUp(t *testing.T) {
 	b := newBench(t)
 	hungUp, hangUp := context.WithCancel(t.Context())

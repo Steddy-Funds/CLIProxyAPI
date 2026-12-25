@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 type tank struct {
@@ -254,6 +255,40 @@ func TestAPotThatStartsFullIsNotSpare(t *testing.T) {
 	b.tick(noon.Add(5 * time.Hour))
 	if b.c.Spare("claude", noon.Add(5*time.Hour)) {
 		t.Error("open at once after the limits came back")
+	}
+}
+
+func TestARestartWithTheLimitsOffForgetsWhatWasCounted(t *testing.T) {
+	b := newSpareBench(t)
+	b.pot.state.USD = 12 * pace
+	b.tick(noon)
+	if !b.c.Spare("claude", noon) {
+		t.Fatal("not open")
+	}
+	off := budgetBlock()
+	off.Enforce = config.KeyBudgetEnforceOff
+	b.c = NewControl(Neighbours{Store: b.store, Pots: b.pot}, b.c.deps)
+	b.c.Apply(off, noon)
+	b.tick(noon)
+	b.store.kill()
+	b.start(noon.Add(time.Minute))
+	b.tick(noon.Add(time.Hour))
+	if status := b.status(noon.Add(time.Hour)); status.Open || *status.ClosedReason != ClosedStale || !status.EarliestOpenAt.Equal(noon.Add(time.Minute+3*time.Hour)) {
+		t.Errorf("back on: %+v", status)
+	}
+}
+
+func TestASpellThatWaitsToBeClosedIsClosedInTheForecast(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	b.store.failSave = errors.New("disk full")
+	b.fill(keep, noon)
+	anHourOfPaceLater := noon.Add(time.Hour)
+	if status := b.status(noon); !status.Open || *status.USDNow != 0 || status.EarliestOpenAt == nil || !status.EarliestOpenAt.Equal(anHourOfPaceLater) {
+		t.Errorf("status: %+v", status)
+	}
+	if item := b.c.Forecast(1, noon).Providers[0]; *item.SpareNowUSD != 0 || item.SpareOpensAt == nil || !item.SpareOpensAt.Equal(anHourOfPaceLater) {
+		t.Errorf("forecast: %+v", item)
 	}
 }
 

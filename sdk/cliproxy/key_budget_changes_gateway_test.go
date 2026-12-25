@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -167,11 +168,14 @@ func TestTheManagersChangesOpenALimitedKeyWithinTheDaysBounds(t *testing.T) {
 	e.refusal("pace")
 
 	e.mustChange(`"id":"off-1","op":"limits","state":"off","minutes":60`)
+	added = e.addedByAgents()
 	e.restart(syscall.SIGKILL)
+	if got := e.addedByAgents(); got != added {
+		t.Errorf("$%v were added today before the kill and $%v after", added, got)
+	}
 	if limits := e.status("client-manager").Get("limits"); limits.Get("on").Bool() || limits.Get("set_by_thread").String() != "thread:made-up" {
 		t.Errorf("the change is lost in a kill: %s", limits.Raw)
 	}
-	added = e.addedByAgents()
 	callsUntilTheDayIsUsedUp := int((100-added)/enforcedUSDPerCall) + 1
 	e.spend("agent", callsUntilTheDayIsUsedUp)
 	eventually(t, "the limits are back on by themselves", func() bool { return e.status("client-manager").Get("limits.on").Bool() }, func() string { return e.status("client-manager").Raw })
@@ -427,6 +431,34 @@ func TestAnEventOfAnyEarlierPartIsOnDiskAfterTheShutdown(t *testing.T) {
 	page, err := feed.Page("", 10, func(keybudget.Event) bool { return true }, time.Now())
 	if err != nil || len(page.Events) != 1 || page.Events[0].ID != "told-last" {
 		t.Errorf("after the shutdown: %+v %v", page.Events, err)
+	}
+}
+
+func TestAStuckPartLeavesTheLastEventsTheirTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var flushed []string
+		stuck := keyBudgetPart{name: "stuck", flush: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}
+		last := keyBudgetPart{name: "last", flush: func(ctx context.Context) error {
+			flushed = append(flushed, "last")
+			return ctx.Err()
+		}}
+		ctx, cancel := context.WithTimeout(t.Context(), keyBudgetsShutdownTimeout)
+		defer cancel()
+		flushKeyBudgetParts(ctx, keyBudgetPartsFlushTimeout, []keyBudgetPart{stuck})
+		flushKeyBudgetParts(ctx, keyBudgetFeedFlushTimeout, []keyBudgetPart{last})
+		if len(flushed) != 1 || ctx.Err() != nil {
+			t.Errorf("flushed %v, and the ledger's time is over: %v", flushed, ctx.Err())
+		}
+	})
+}
+
+func TestABlockThatNeverWasValidStartsNothing(t *testing.T) {
+	service, block := serviceWithAStore(t)
+	service.keyBudgets = service.newKeyBudgets()
+	block.Enforce = "sometimes"
+	service.applyKeyBudgetsConfig(&internalconfig.Config{KeyBudgets: block})
+	if service.keyBudgets.Block() != nil || service.keyBudgetsCounting.Load() {
+		t.Error("an invalid block starts the budgets")
 	}
 }
 

@@ -128,6 +128,9 @@ func (c *Control) Apply(cfg *config.KeyBudgetsConfig, now time.Time) {
 	c.cfg, c.zone, c.files = cfg, zone, files
 	c.settle(withoutMonotonic(now))
 	c.mu.Unlock()
+	if potsStartAnewAfterThis := !enforces(cfg); potsStartAnewAfterThis {
+		c.spare.countAnew()
+	}
 	c.wakeUp()
 }
 
@@ -536,13 +539,21 @@ func (c *Control) Change(ctx context.Context, caller string, request ChangeReque
 	afterTheWait := withoutMonotonic(clock())
 	change, refusal := c.change(ctx, caller, request, afterTheWait)
 	if refusal != nil {
-		c.n.Feed.Add(changeRefused(caller, request.Thread, refusal))
+		c.tellRefusal(caller, request.Thread, refusal)
 	}
 	return change, refusal
 }
 
+func (c *Control) tellRefusal(caller, thread string, refusal *APIError) {
+	if c.Enabled() {
+		c.n.Feed.Add(changeRefused(caller, thread, refusal))
+	}
+}
+
 func (c *Control) change(ctx context.Context, caller string, request ChangeRequest, now time.Time) (Change, *APIError) {
-	c.load(now)
+	if c.Enabled() {
+		c.load(now)
+	}
 	c.mu.RLock()
 	refusal := c.admit(caller)
 	c.mu.RUnlock()
@@ -614,7 +625,7 @@ func (c *Control) Malformed(caller, thread, why string) *APIError {
 	if refusal == nil {
 		refusal = &APIError{Code: CodeBadRequest, Message: why}
 	}
-	c.n.Feed.Add(changeRefused(caller, thread, refusal))
+	c.tellRefusal(caller, thread, refusal)
 	return refusal
 }
 

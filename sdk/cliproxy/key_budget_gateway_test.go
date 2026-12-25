@@ -601,8 +601,8 @@ func TestStuckPartLeavesTheLedgerItsTime(t *testing.T) {
 	service.flushBeforeKeyBudgetLedger("stuck", func(context.Context) error { <-release; return nil })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	service.flushKeyBudgetParts(ctx)
-	if keyBudgetPartsFlushTimeout >= keyBudgetsShutdownTimeout {
+	flushKeyBudgetParts(ctx, keyBudgetPartsFlushTimeout, service.keyBudgetParts)
+	if keyBudgetPartsFlushTimeout+keyBudgetFeedFlushTimeout >= keyBudgetsShutdownTimeout {
 		t.Error("the parts may take all of the shutdown's time")
 	}
 }

@@ -200,7 +200,7 @@ func (e *enforcedGateway) checkLog() {
 		if strings.Contains(line, upstreamsOwnLineNamesTheLoginFile) {
 			continue
 		}
-		for _, never := range []string{"panic", "DATA RACE", "made-up-token", "anna@", "client-agent", "client-manager"} {
+		for _, never := range []string{"panic", "DATA RACE", "made-up-token", "anna@", "client-agent", "client-manager", "client-product", "client-long"} {
 			if strings.Contains(line, never) {
 				e.t.Errorf("%q is in the log: %s", never, line)
 			}

@@ -228,7 +228,7 @@ refused. `next` is the cursor for the next call. A `control` key sees every even
 key its own.
 
 `GET /v1/budgets/forecast?hours=<1 to 168>` says per provider what `spare` keys can use now
-and in the next hours, when spare capacity opens, what the `limited` keys will use, and which
+and in the next hours, when spare capacity opens, what the `limited` keys may use, and which
 free resets expire.
 
 ## Prices
@@ -247,9 +247,10 @@ past as well. Prices that depend on the time of day are left out.
 
 Sums per hour, key, provider, login, model, prompt size and service tier, for 35 days, in
 the proxy's KV store (`server.kv-store`) under `kb:v1:`. A login is stored by its index,
-never by its email. The pots, the day's refusals, the changes and the feed are kept there too. All of it is written
-every 10 seconds and at shutdown, after the last usage records are in. A crash loses up to
-10 seconds. When the store is off or can't be read, counting goes on in memory, `problems`
+never by its email. The pots, the day's refusals, the changes and the feed are kept there too. A change is
+written before it is answered, spare's opening before it counts, and an event before it is
+shown. The rest is written every 10 seconds and at shutdown, after the last usage records are
+in, so a crash loses up to 10 seconds of it. When the store is off or can't be read, counting goes on in memory, `problems`
 says so, and calls aren't affected. In Home mode the ledger is off, and no call is refused.
 
 ## Switching a login on or off

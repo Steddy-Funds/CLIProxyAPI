@@ -163,6 +163,88 @@ func TestSpareStaysOpenWhenNoLoginServesForFiveMinutes(t *testing.T) {
 	}
 }
 
+func (w *wholeBench) switchTo(enforce string, now time.Time) {
+	block := w.block
+	block.Enforce = enforce
+	w.control.Apply(&block, now)
+	w.gate.SetConfig(&block)
+}
+
+func TestAPotThatIsFullBecauseTheLimitsWereOffIsNotSpare(t *testing.T) {
+	for name, openBefore := range map[string]bool{"spare was open": true, "the limited keys had used it up": false} {
+		t.Run(name, func(t *testing.T) {
+			w := newWholeBench(t)
+			login := halfUsed("a", "claude")
+			off := gateNoon.Add(4 * time.Hour)
+			w.runs(gateNoon, off, login)
+			if !openBefore {
+				w.setPot("claude", 0, off)
+				w.control.Tick(off)
+			}
+			if w.spare(off).Open != openBefore {
+				t.Fatalf("before: %+v", w.spare(off))
+			}
+			on := off.Add(5 * time.Minute)
+			w.switchTo(config.KeyBudgetEnforceOff, off)
+			w.runs(off, on, login)
+			w.switchTo(w.block.Enforce, on)
+			w.gate.Refresh(on)
+			if pot := w.gate.Pot("claude", on); pot.USD != pot.CapUSD {
+				t.Fatalf("the pot doesn't start anew: %+v", pot)
+			}
+			lastClosed := on.Add(3*time.Hour - time.Minute)
+			w.runs(on, lastClosed, login)
+			if status := w.spare(lastClosed); status.Open || w.servesSpare(lastClosed) || !status.EarliestOpenAt.Equal(on.Add(3*time.Hour)) {
+				t.Errorf("open before three hours were counted: %+v", status)
+			}
+			w.runs(on.Add(3*time.Hour), on.Add(3*time.Hour), login)
+			if !w.spare(on.Add(3 * time.Hour)).Open {
+				t.Error("closed after three hours")
+			}
+		})
+	}
+}
+
+func TestSpareIsRefusedFromTheMomentTheLimitsAreSwitchedOff(t *testing.T) {
+	w := newWholeBench(t)
+	login := halfUsed("a", "claude")
+	now := gateNoon.Add(4 * time.Hour)
+	w.runs(gateNoon, now, login)
+	if !w.servesSpare(now) {
+		t.Fatal("not open")
+	}
+	w.switchTo(config.KeyBudgetEnforceOff, now)
+	w.switchTo(w.block.Enforce, now)
+	w.gate.Refresh(now)
+	if w.servesSpare(now) {
+		t.Error("served from the new pot before the next tick")
+	}
+	w.control.Tick(now)
+	if status := w.spare(now); status.Open || *status.ClosedReason != ClosedStale {
+		t.Errorf("after the tick: %+v", status)
+	}
+}
+
+func TestAStoreThatNeverAnswersKeepsSpareClosedAndTheLimitedKeyServed(t *testing.T) {
+	w := newWholeBench(t)
+	w.store.broken = errors.New("no answer")
+	broken := newDiskStore()
+	broken.failLoad, broken.failSave = errors.New("no answer"), errors.New("no answer")
+	w.control.n.Store = broken
+	last := gateNoon.Add(4 * time.Hour)
+	for now := gateNoon; !now.After(last); now = now.Add(time.Hour) {
+		w.runs(now, now, halfUsed("a", "claude"))
+		if w.servesSpare(now) {
+			t.Errorf("a spare key is served at %v", now)
+		}
+		view, reason := w.serves("swarm", "claude", now)
+		view.End()
+		if reason != "" {
+			t.Errorf("the limited key is refused at %v: %s", now, reason)
+		}
+	}
+}
+
 func TestManyCallersStopAtTheKeepLineOfTheRealChanges(t *testing.T) {
 	const callUSD, fit = 2.0, 5
 	w := newWholeBench(t)
