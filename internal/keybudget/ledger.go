@@ -50,6 +50,10 @@ func (t *Tokens) add(more Tokens) {
 	t.Failed += more.Failed
 }
 
+func (t Tokens) used() bool {
+	return t != Tokens{Calls: t.Calls, Failed: t.Failed}
+}
+
 type Ledger interface {
 	Add(EntryKey, Tokens)
 	Sum(filter Filter, now time.Time) Spend
@@ -148,7 +152,7 @@ func (b *Book) Add(entry EntryKey, tokens Tokens) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	at, cost := b.add(entry, tokens, true)
-	if cost.USD > 0 && tokens.Calls > 0 {
+	if tokens.Calls > 0 && tokens.used() {
 		who := [2]string{at.key, at.provider}
 		costs := b.recent[who]
 		if costs == nil {

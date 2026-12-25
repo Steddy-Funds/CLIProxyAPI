@@ -95,11 +95,11 @@ func (s *KV) SaveNow(ctx context.Context, key string, value any, ttl time.Durati
 	if err != nil {
 		return err
 	}
-	s.writing.Lock()
-	defer s.writing.Unlock()
 	s.mu.Lock()
 	before := s.order
 	s.mu.Unlock()
+	s.writing.Lock()
+	defer s.writing.Unlock()
 	client, err := s.current()
 	if err != nil {
 		return err

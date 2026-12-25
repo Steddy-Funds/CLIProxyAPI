@@ -46,11 +46,11 @@ func (c *flakyClient) KVMGet(ctx context.Context, keys ...string) ([][]byte, []b
 }
 
 func (c *flakyClient) KVSet(ctx context.Context, key string, value []byte, opts kvstore.KVSetOptions) (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.onWrite != nil {
 		c.onWrite()
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.setErr != nil {
 		return false, c.setErr
 	}
@@ -272,6 +272,23 @@ func TestRecentIsThe90thPercentileOfTheLastCalls(t *testing.T) {
 	}
 	if got := ledger.Recent("a", "claude", testNow); !closeTo(got, 180) {
 		t.Errorf("p90 of 1 to 200 dollars: %v", got)
+	}
+}
+
+func TestRecentLeavesOutRecordsWithoutTokens(t *testing.T) {
+	ledger := NewBook(storeOn(nil), testPrices(t, nil))
+	for range 5 {
+		ledger.Add(use("a", "claude", "1", testNow), million(1))
+	}
+	for range 3 * recentCalls {
+		ledger.Add(use("a", "claude", "1", testNow), Tokens{Calls: 1})
+		ledger.Add(use("a", "claude", "1", testNow), Tokens{Calls: 1, Failed: 1})
+	}
+	if got := ledger.Recent("a", "claude", testNow); !closeTo(got, 4) {
+		t.Errorf("after many disconnects: %v", got)
+	}
+	if calls := ledger.Sum(Filter{}, testNow).Calls; calls != 5+6*recentCalls {
+		t.Errorf("%d records counted", calls)
 	}
 }
 
