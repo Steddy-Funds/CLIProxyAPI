@@ -1,6 +1,7 @@
 package cliproxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -111,6 +112,11 @@ func fakeUpstream(t *testing.T) (url string, attempts *atomic.Int64) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+		case strings.HasSuffix(r.URL.Path, "/messages") && strings.Contains(string(body), stalls):
+			opening, _, _ := strings.Cut(claudeStream, "event: content_block_stop")
+			send("text/event-stream", opening)
+			_ = http.NewResponseController(w).Flush()
+			<-r.Context().Done()
 		case strings.HasSuffix(r.URL.Path, "/messages") && stream:
 			send("text/event-stream", claudeStream)
 		case strings.HasSuffix(r.URL.Path, "/messages"):
@@ -314,6 +320,8 @@ func (g *gateway) used(name string) ojson.Result {
 	return g.status("client-manager").Get(`keys.#(key=="` + name + `")`)
 }
 
+const stalls = "stop halfway"
+
 const (
 	claudeCall       = `{"model":"claude-opus-5-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`
 	claudeStreamCall = `{"model":"claude-opus-5-5","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`
@@ -417,6 +425,50 @@ func TestGatewayCountsEveryKindOfCallAndKeepsItOverARestart(t *testing.T) {
 				t.Errorf("%s is in the log or the status", secret)
 			}
 		}
+	}
+}
+
+func (g *gateway) leaveMidStream(key string, header map[string]string) {
+	g.t.Helper()
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+g.address+"/v1/messages", strings.NewReader(strings.Replace(claudeStreamCall, `"hi"`, `"`+stalls+`"`, 1)))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("Content-Type", "application/json")
+	for name, value := range header {
+		request.Header.Set(name, value)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	for lines := bufio.NewScanner(response.Body); lines.Scan(); {
+		if strings.Contains(lines.Text(), "hello") {
+			return
+		}
+	}
+	g.t.Fatal("the stream ended before the client left")
+}
+
+func TestAClientThatLeavesMidStreamIsChargedForTheTokensSeen(t *testing.T) {
+	upstream, _ := fakeUpstream(t)
+	files := gatewayIn(t, upstream, "")
+	files.write(t, upstream, files.block())
+	g := files.start(t)
+	g.leaveMidStream("client-agent", nil)
+	g.leaveMidStream("client-agent", map[string]string{"X-Claude-Code-Agent-Id": "a1"})
+	for _, name := range []string{"agent", "swarm"} {
+		eventually(t, name+" is charged", func() bool {
+			today := g.used(name).Get("today")
+			return today.Get("tokens.uncached").Int() == 1000 && today.Get("tokens.cache_read").Int() == 2000 && today.Get("tokens.output").Int() == 1 && today.Get("usd").Float() > 0
+		}, func() string { return g.used(name).Raw })
+	}
+	if used := g.used("product").Get("today.tokens.uncached").Int(); used != 0 {
+		t.Errorf("another key is charged %d tokens", used)
 	}
 }
 
