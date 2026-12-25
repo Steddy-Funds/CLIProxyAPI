@@ -426,6 +426,57 @@ func TestTheAnswerToARedirectIsntTheRedemptions(t *testing.T) {
 	}
 }
 
+func TestAStoreThatDoesntAnswerMeansNoRedemption(t *testing.T) {
+	b := newRedeemBench(t)
+	b.refused()
+	b.wantRedeemed("the store answers", "a")
+	b.fake.logins["a"].used = 100
+	b.fake.logins["b"].resets = testNow.Add(200 * time.Hour)
+
+	answers := make(chan struct{})
+	b.stop()
+	b.kv.getErr = func(key string) error {
+		if strings.Contains(key, redeemKey("")) {
+			<-answers
+		}
+		return nil
+	}
+	b.restart()
+	b.redeemer.patience = 10 * time.Millisecond
+	for hours := range 3 {
+		b.at(testNow.Add(time.Duration(24+hours) * time.Hour))
+		b.poll()
+		b.refused()
+	}
+	b.wantRedeemed("the store is silent", "a")
+
+	close(answers)
+	b.redeemer.loading <- <-b.redeemer.loading
+	b.at(testNow.Add(time.Hour))
+	b.poll()
+	b.refused()
+	b.wantRedeemed("the store tells of the one that day", "a")
+	b.at(testNow.Add(27 * time.Hour))
+	b.poll()
+	b.refused()
+	b.wantRedeemed("the next day", "a", "b")
+}
+
+func TestAStoreThatPanicsMeansNoRedemption(t *testing.T) {
+	b := newRedeemBench(t)
+	b.stop()
+	b.kv.getErr = func(key string) error {
+		if strings.Contains(key, redeemKey("")) {
+			panic("the store broke")
+		}
+		return nil
+	}
+	b.restart()
+	b.poll()
+	b.refused()
+	b.wantRedeemed("the store broke")
+}
+
 func TestNoPollLeavesTheEndUnknown(t *testing.T) {
 	b := newRedeemBench(t)
 	b.fake.answers = answering(502, "")
