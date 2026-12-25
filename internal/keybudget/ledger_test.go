@@ -22,6 +22,8 @@ type flakyClient struct {
 	setErr  error
 	sets    []string
 	synced  int
+	syncErr error
+	bounded bool
 	onWrite func()
 }
 
@@ -54,13 +56,14 @@ func (c *flakyClient) KVSet(ctx context.Context, key string, value []byte, opts 
 	if c.setErr != nil {
 		return false, c.setErr
 	}
+	_, c.bounded = ctx.Deadline()
 	c.sets = append(c.sets, key)
 	return c.KVClient.KVSet(ctx, key, value, opts)
 }
 
 func (c *flakyClient) KVSync(context.Context) error {
 	c.synced++
-	return nil
+	return c.syncErr
 }
 
 func openStore(t testing.TB) *flakyClient {

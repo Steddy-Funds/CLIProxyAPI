@@ -311,7 +311,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		}()
 	}
 
-	responses := newCallUsage(detachedUsageContext(ctx, c), model, selected)
+	responses := newCallUsage(detachedUsageContext(ctx, c), model, selected).heldToTheChildsCap(h.authManager)
 	if mediaRelay != nil {
 		clientOffer, errSDP := callRequestSDP(upstreamBody, upstreamContentType)
 		if errSDP != nil {
@@ -324,7 +324,11 @@ func (h *Handler) Handle(c *gin.Context) {
 			credential: mediaCredentialName(selected, selectedIndex),
 			authIndex:  selectedIndex,
 
-			observeUpstream: responses.observe,
+			observeUpstream: func(event []byte) {
+				if errRefused := responses.observe(event); errRefused != nil {
+					go h.endMediaOfARefusedChild(mediaSession, responses)
+				}
+			},
 		})
 		if errSDP != nil {
 			writeLiveError(c, clienterror.HTTPStatusFromErrorOr(errSDP, http.StatusBadGateway), errSDP.Error())
@@ -376,6 +380,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		return
 	}
 	reporter := helps.NewUsageReporter(ctx, "codex", model, selected)
+	defer reporter.LeavesTheReportToOthers()
 	resp, errRequest := performRequest(selected)
 	if errRequest != nil {
 		reporter.PublishFailure(ctx, errRequest)

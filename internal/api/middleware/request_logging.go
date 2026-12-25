@@ -666,7 +666,7 @@ func shouldLogRequest(path string) bool {
 	if path == "/v1/files" {
 		return false
 	}
-	if budgetChangesMayHoldAKey := strings.HasPrefix(path, "/v1/budgets/changes"); budgetChangesMayHoldAKey {
+	if mayHoldAKey := strings.HasPrefix(path, "/v1/budgets/changes") || strings.HasPrefix(path, "/v1/budgets/keys"); mayHoldAKey {
 		return false
 	}
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/management") {

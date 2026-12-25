@@ -10,6 +10,7 @@ import (
 type Manager struct {
 	mu        sync.RWMutex
 	providers []Provider
+	first     Provider
 }
 
 // NewManager constructs an empty manager.
@@ -41,10 +42,39 @@ func (m *Manager) Providers() []Provider {
 	return snapshot
 }
 
+func (m *Manager) SetFirst(provider Provider) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.first = provider
+	m.mu.Unlock()
+}
+
+func (m *Manager) DecidedFirst(ctx context.Context, r *http.Request) (result *Result, authErr *AuthError, decided bool) {
+	if m == nil {
+		return nil, nil, false
+	}
+	m.mu.RLock()
+	first := m.first
+	m.mu.RUnlock()
+	if first == nil {
+		return nil, nil, false
+	}
+	result, authErr = first.Authenticate(ctx, r)
+	if IsAuthErrorCode(authErr, AuthErrorCodeNotHandled) {
+		return nil, nil, false
+	}
+	return result, authErr, true
+}
+
 // Authenticate evaluates providers until one succeeds.
 func (m *Manager) Authenticate(ctx context.Context, r *http.Request) (*Result, *AuthError) {
 	if m == nil {
 		return nil, nil
+	}
+	if result, authErr, decided := m.DecidedFirst(ctx, r); decided {
+		return result, authErr
 	}
 	providers := m.Providers()
 	if len(providers) == 0 {

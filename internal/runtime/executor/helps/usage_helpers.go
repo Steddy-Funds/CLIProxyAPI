@@ -77,6 +77,7 @@ type UsageReporter struct {
 	ttftSet              bool
 	once                 sync.Once
 	streamUsage          *StreamUsageBuffer
+	reported             func()
 
 	responseModelMu sync.RWMutex
 	// responseModel holds the latest model name reported by the upstream response.
@@ -167,6 +168,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		serviceTier:      usage.ServiceTierFromContext(ctx),
 		generate:         usage.GenerateFromContext(ctx),
 		stream:           usage.StreamFromContext(ctx),
+		reported:         cliproxyauth.OpenUseReport(ctx),
 	}
 	if auth != nil {
 		reporter.authID = auth.ID
@@ -834,6 +836,9 @@ func (r *UsageReporter) PublishRelayedResponse(ctx context.Context, statusCode i
 // publishAttemptRecord emits the record for one upstream attempt and the
 // observability warnings that belong to the attempt rather than to a single event.
 func (r *UsageReporter) publishAttemptRecord(ctx context.Context, record usage.Record) {
+	if r.reported != nil {
+		defer r.reported()
+	}
 	r.publishRecord(ctx, record)
 	r.warnModelSubstitution(ctx)
 }

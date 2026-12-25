@@ -76,6 +76,7 @@ type steeredGateway struct {
 	mu     sync.Mutex
 	turns  []string
 	finish chan struct{}
+	refuse map[int]string
 }
 
 const (
@@ -84,6 +85,11 @@ const (
 )
 
 func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
+	t.Helper()
+	return steeredGatewayOf(t, func(*OpenAIResponsesAPIHandler) {}, logins...)
+}
+
+func steeredGatewayOf(t *testing.T, prepare func(*OpenAIResponsesAPIHandler), logins ...string) *steeredGateway {
 	t.Helper()
 	g := &steeredGateway{t: t, budget: &turnBudget{}, model: steeredModel, finish: make(chan struct{}, 16)}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -99,7 +105,12 @@ func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 			}
 			g.mu.Lock()
 			g.turns = append(g.turns, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+			refusal := g.refuse[len(g.turns)]
 			g.mu.Unlock()
+			if refusal != "" {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(refusal))
+				continue
+			}
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":"r%d"}}`, turn)))
 			select {
 			case <-g.finish:
@@ -137,6 +148,7 @@ func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 	h.SettleBudgetKey = func(ctx context.Context, _ string, _ http.Header, frame []byte) (context.Context, error) {
 		return coreauth.WithBudgetKey(ctx, ojson.GetBytes(frame, "client_metadata.name").String()), nil
 	}
+	prepare(h)
 	router := gin.New()
 	router.GET("/v1/responses", func(c *gin.Context) {
 		c.Request = c.Request.WithContext(coreauth.WithBudgetKey(c.Request.Context(), "main"))
