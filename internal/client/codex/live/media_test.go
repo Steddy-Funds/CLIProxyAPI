@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -198,9 +199,12 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 	if errRelay != nil {
 		t.Fatalf("create media relay: %v", errRelay)
 	}
+	observedEvents := make(chan string, 4)
 	session, relayOffer, errSession := relay.NewSession(context.Background(), clientOffer, mediaSessionRoute{
 		credential: "Voice credential",
 		authIndex:  "auth-index",
+
+		observeUpstream: func(event []byte) { observedEvents <- string(event) },
 	})
 	if errSession != nil {
 		t.Fatalf("create media relay session: %v", errSession)
@@ -283,6 +287,14 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 	if got := receiveDataMessage(t, clientMessages); !got.IsString || string(got.Data) != "from-upstream" {
 		t.Fatalf("client DataChannel message = %#v, want text from-upstream", got)
 	}
+	select {
+	case got := <-observedEvents:
+		if got != "from-upstream" {
+			t.Fatalf("observed %q, want only upstream events", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream DataChannel message was not observed")
+	}
 	if errSend := clientData.Send([]byte{0x01, 0x02, 0x03}); errSend != nil {
 		t.Fatalf("send client binary DataChannel message: %v", errSend)
 	}
@@ -311,6 +323,70 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 	assertForwardingLog(t, hook, "direct", "Voice credential", "auth-index", "connected")
 	assertForwardingAfterRemoteConnected(t, hook)
 	assertSessionLog(t, hook, "codex live WebRTC media session closed", "closed", "call-log-test")
+}
+
+func TestPionMediaRelayObservesEveryUpstreamEventOfAnAudioOnlyClient(t *testing.T) {
+	client, errClient := newTestWebRTCAPI(t).NewPeerConnection(webrtc.Configuration{})
+	if errClient != nil {
+		t.Fatalf("create client PeerConnection: %v", errClient)
+	}
+	defer closeTestPeerConnection(t, client)
+	clientAudio, errTrack := webrtc.NewTrackLocalStaticRTP(opusCodec, "client-audio", "client")
+	if errTrack != nil {
+		t.Fatalf("create client audio track: %v", errTrack)
+	}
+	if _, errTrack = client.AddTrack(clientAudio); errTrack != nil {
+		t.Fatalf("add client audio track: %v", errTrack)
+	}
+
+	relay, errRelay := newMediaRelay(config.CodexLiveMediaRelayConfig{Enabled: true, MaxSessions: 1}, &mediaSessionLimiter{})
+	if errRelay != nil {
+		t.Fatalf("create media relay: %v", errRelay)
+	}
+	const events = 2*mediaDataQueueSize + 1
+	observed := make(chan string, events)
+	session, relayOffer, errSession := relay.NewSession(context.Background(), completeOffer(t, client), mediaSessionRoute{
+		observeUpstream: func(event []byte) { observed <- string(event) },
+	})
+	if errSession != nil {
+		t.Fatalf("create media relay session: %v", errSession)
+	}
+	defer func() {
+		if errClose := session.Close(); errClose != nil {
+			t.Errorf("close media relay session: %v", errClose)
+		}
+	}()
+
+	upstream, errUpstream := newTestWebRTCAPI(t).NewPeerConnection(webrtc.Configuration{})
+	if errUpstream != nil {
+		t.Fatalf("create upstream PeerConnection: %v", errUpstream)
+	}
+	defer closeTestPeerConnection(t, upstream)
+	upstreamDataChannels := make(chan *webrtc.DataChannel, 1)
+	upstream.OnDataChannel(func(channel *webrtc.DataChannel) { upstreamDataChannels <- channel })
+	if errRemote := upstream.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: relayOffer}); errRemote != nil {
+		t.Fatalf("set upstream offer: %v", errRemote)
+	}
+	if _, errAnswer := session.AcceptUpstreamAnswer(context.Background(), completeAnswer(t, upstream)); errAnswer != nil {
+		t.Fatalf("accept upstream answer: %v", errAnswer)
+	}
+	upstreamData := receiveDataChannel(t, upstreamDataChannels)
+	waitDataChannelOpen(t, upstreamData)
+	for i := range events {
+		if errSend := upstreamData.SendText(strconv.Itoa(i)); errSend != nil {
+			t.Fatalf("send upstream event %d: %v", i, errSend)
+		}
+	}
+	for i := range events {
+		select {
+		case got := <-observed:
+			if got != strconv.Itoa(i) {
+				t.Fatalf("observed event %q, want %d", got, i)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("observed %d of %d upstream events", i, events)
+		}
+	}
 }
 
 func TestHandlerUpdatesMediaRelayConfig(t *testing.T) {

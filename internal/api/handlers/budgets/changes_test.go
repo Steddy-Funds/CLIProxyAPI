@@ -71,7 +71,7 @@ func newServer(t *testing.T) *server {
 		Levels: func() []keybudget.LoginLevels {
 			return []keybudget.LoginLevels{{
 				AuthID: "claude-" + fullEmail + ".json", Index: "1", Provider: "claude", Masked: "a…@example.com", ReadAt: noon,
-				FreeResets: 1, FreeUntil: noon.Add(time.Hour),
+				FreeResetsKnown: true, FreeResets: 1, FreeUntil: noon.Add(time.Hour),
 			}}
 		},
 	})

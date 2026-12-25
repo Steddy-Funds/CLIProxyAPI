@@ -8058,6 +8058,40 @@ func TestResponsesWebsocketDuplexTurnAuthLeavesContextIdentity(t *testing.T) {
 	}
 }
 
+func TestResponsesWebsocketDuplexTurnIsRefusedOnceItsKeyMayMakeNoCalls(t *testing.T) {
+	access := sdkaccess.NewManager()
+	access.SetProviders([]sdkaccess.Provider{&revocableWebsocketAccessProvider{}})
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil))
+	h.AccessManager = access
+	refused := false
+	h.SettleBudgetKey = func(ctx context.Context, principal string, _ http.Header, frame []byte) (context.Context, error) {
+		if principal != "key-1" || len(frame) == 0 {
+			t.Errorf("settled %q with frame %q", principal, frame)
+		}
+		if refused {
+			return ctx, errors.New("control key")
+		}
+		return coreauth.WithBudgetKey(ctx, "settled"), nil
+	}
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/ping", nil)
+	turn := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	turn.Header.Set("Authorization", "Bearer key-1")
+	frame := []byte(`{"type":"response.create"}`)
+
+	if _, errAuth := h.authenticateResponsesWebsocketTurn(c, turn, frame, "gpt-5.5", false); errAuth != nil {
+		t.Fatalf("turn auth: %v", errAuth.Error)
+	}
+	if name := coreauth.BudgetKeyFromContext(c.Request.Context()); name != "" {
+		t.Errorf("a duplex turn named the context's request %q", name)
+	}
+	refused = true
+	if _, errAuth := h.authenticateResponsesWebsocketTurn(c, turn, frame, "gpt-5.5", false); errAuth == nil || errAuth.StatusCode != http.StatusForbidden {
+		t.Errorf("a key that may make no calls: %+v", errAuth)
+	}
+}
+
 func TestResponsesWebsocketReauthorizesEachTurnAndKeepsSocketOpen(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

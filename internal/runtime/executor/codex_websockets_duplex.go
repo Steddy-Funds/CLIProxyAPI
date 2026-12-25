@@ -639,6 +639,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if !sess.beginDuplexCreate(conn) {
 				extendCodexWebsocketReadDeadline(conn)
 			}
+			metadataMu.Lock()
+			prepared.createWriteBegan = true
+			metadataMu.Unlock()
 			if errWrite := writeCodexWebsocketMessage(sess, conn, payload); errWrite != nil {
 				fail(mapCodexWebsocketWriteError(sess, conn, errWrite))
 				return false
@@ -832,6 +835,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		}
 	}()
 	go func() {
+		reporter := initialReporter
+		var socketEndErr error
+		failStream := func(errStream error) {
+			socketEndErr = errStream
+			reporter.PublishFailure(ctx, errStream)
+		}
 		defer close(out)
 		defer func() {
 			cancel()
@@ -839,6 +848,21 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			// releasing the execution session. No goroutine outlives its socket.
 			e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "duplex_closed", nil)
 			<-writerDone
+			if socketEndErr == nil {
+				socketEndErr = ctx.Err()
+			}
+			reporter.PublishFailure(ctx, socketEndErr)
+			metadataMu.Lock()
+			for _, prepared := range pending {
+				if !prepared.createWriteBegan || (firstResponse && prepared == initial) {
+					continue
+				}
+				unanswered := helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
+				unanswered.SetCodexWebsocketMetadata(prepared.clientBody)
+				sess.inheritEffort(unanswered, prepared.clientBody)
+				unanswered.PublishFailure(ctx, socketEndErr)
+			}
+			metadataMu.Unlock()
 			sess.clearActive(conn, readCh)
 			unlock()
 		}()
@@ -850,7 +874,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 		}
-		reporter := initialReporter
 		outputItems := make(map[int64][]byte)
 		var outputFallback [][]byte
 		// A business rejection followed by EOF with nothing outstanding stays terminal.
@@ -931,7 +954,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 							connectionErr = turnErr
 						}
 					}
-					reporter.PublishFailure(ctx, connectionErr)
+					failStream(connectionErr)
 					send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 				}
 				return
@@ -963,7 +986,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if settings == nil {
 						metadataMu.Unlock()
 						connectionErr := &codexDuplexConnectionError{cause: fmt.Errorf("automatic successor has no retained parent settings")}
-						reporter.PublishFailure(ctx, connectionErr)
+						failStream(connectionErr)
 						send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 						return
 					}
@@ -1012,6 +1035,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Unlock()
 				wakeWriter()
 				if !establishing {
+					errReplacedUnfinished := newCodexIncompleteStreamError()
+					reporter.PublishFailure(ctx, errReplacedUnfinished)
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					reporter.SetCodexWebsocketMetadata(current.clientBody)
 					if automatic {
@@ -1082,7 +1107,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// Account health is independent of which queued request failed.
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
-					reporter.PublishFailure(ctx, credentialErr)
+					trackCodexFailedUsage(reporter, payload, outputItems, outputFallback)
+					failStream(credentialErr)
 					if send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					}
@@ -1119,7 +1145,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// either request. Preserve the event and fail the socket without
 					// guessing a scope, replaying input, or cooling the credential.
 					connectionErr := &codexDuplexConnectionError{cause: fmt.Errorf("cannot associate websocket failure with a response or pending create")}
-					reporter.PublishFailure(ctx, connectionErr)
+					failStream(connectionErr)
 					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
 						send(cliproxyexecutor.StreamChunk{Err: connectionErr})
 					}
@@ -1139,7 +1165,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				terminalErr = streamErr
 				replayErr = clearCodexReasoningReplayOnInvalidSignature(ctx, eventPrepared.replayScope, streamErr.StatusCode(), body)
 			}
+			if terminalErr != nil {
+				trackCodexFailedUsage(eventReporter, payload, outputItems, outputFallback)
+			}
 			if replayErr != nil {
+				socketEndErr = replayErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_clear_error", replayErr)
 				eventReporter.PublishFailure(ctx, replayErr)
 				send(cliproxyexecutor.StreamChunk{Err: replayErr})

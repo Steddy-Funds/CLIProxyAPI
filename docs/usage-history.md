@@ -15,7 +15,7 @@ observability:
 
 Changes apply on a config reload, without a restart. A value out of range falls back to
 its bound or default, so a typo here never keeps the proxy from starting. Home mode does
-not poll.
+not poll: there the logins and their limits belong to the Home server.
 
 ## What it reads
 
@@ -37,19 +37,35 @@ least every half hour. With an `interval` above that, it is asked in every poll.
 | Codex | `GET chatgpt.com/backend-api/wham/usage` |
 | Antigravity | `POST v1internal:retrieveUserQuotaSummary` |
 
+Claude's query adds the free resets and leaves out the spend. Its request names Claude
+Code as the client, since the endpoint answers 429 to any other.
+
 A failed read is recorded as a gap, never as 0%. That login then waits: one interval,
 then twice as long after each further failure up to an hour, or longer when the provider
-sends `Retry-After`. The other logins are not affected.
+sends `Retry-After`. The other logins are not affected. A read that a stop or a reload
+cuts off is no gap.
 
 Polling feeds one thing to [model routing](model-routing.md#free-resets): which logins
 have a free reset left. Those are used to zero, the others keep a reserve. It changes
 nothing else in routing, and no cooldown or header the proxy keeps. It only reads free
 resets and never redeems one.
 
+After every poll the levels of each subscription login, a disabled one too, go to the key
+budgets, with the email masked (`a…@example.com`). Budgets and routing get what was read
+also while the log can't be written, and nothing once polling is off. Both have to take it
+without waiting, because a reload waits for them.
+
+The budgets also get each login's `free_resets`, 0 included, for as long as the last read
+of the endpoint says it. A failed read takes it back, and so does an hour without one.
+
+The budgets learn from these levels what a percent of a login is worth in dollars. That
+needs readings less than an hour apart: with an `interval` of an hour or more they learn
+nothing, and no provider passes the error check.
+
 **Antigravity credits**: with `oauth.providers.antigravity.antigravity-credits` on, any
 authenticated Antigravity request refreshes the login's credits hint when that is due. A
 usage read is such a request, so it can cause one more upstream call, as an inference
-request would.
+request would. The executor also refreshes the login's token for it when that is due.
 
 ## The log
 
@@ -81,11 +97,15 @@ expiry.
 
 `reset` is one of:
 
-- `scheduled`: the window's reset time passed and a new window began
+- `scheduled`: the window's reset time passed, or is under 2 minutes away since clocks
+  differ, and a new window began
 - `early`: the reset time was still ahead, and the level fell 3 points or more, or a used
   window got a later reset time. This is what a redeemed free reset looks like. The reset
   time may stay the same
 - `unknown`: the level fell 3 points or more and the old reset time was not known
+
+A smaller fall is the provider recounting. A window nobody has used has not begun: its
+reset time moves until the first use, and that is no reset.
 
 Each event is recorded once, also across restarts, in the poll that first shows it: up to
 one interval late.

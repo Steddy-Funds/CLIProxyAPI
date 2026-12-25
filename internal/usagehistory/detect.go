@@ -2,66 +2,110 @@ package usagehistory
 
 import (
 	"maps"
+	"slices"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 )
 
 const (
-	// resetMoved is how far a reset time must move to be another window's.
-	resetMoved = 10 * time.Minute
-	// resetSlack allows for clocks that differ around a scheduled reset.
-	resetSlack = 2 * time.Minute
-	// minFall is the smallest fall, in percentage points, that is a reset and not
-	// the provider recounting.
-	minFall = 3
-	// resetSettle is how long after a reset the headers of a response that was open
-	// across it can still show the level before it.
-	resetSettle = 6 * time.Hour
-	// maxUnread is how long a busy login can go without a read of its usage endpoint.
-	// Its headers leave out its free resets, and can leave out a window.
-	maxUnread = 30 * time.Minute
+	resetMoved      = 10 * time.Minute
+	clockDifference = 2 * time.Minute
+	minFall         = 3
+	resetSettle     = 6 * time.Hour
+	maxUnread       = 30 * time.Minute
+	maxFreeResetAge = time.Hour
 )
 
 type windowState struct {
-	used       float64
-	resetsAt   time.Time
-	observedAt time.Time
-	limited    bool      // the limit hit of this window is recorded
-	handled    time.Time // the reset time whose scheduled reset is recorded
-	resetAt    time.Time // when its last reset was seen
+	used          float64
+	resetsAt      time.Time
+	observedAt    time.Time
+	limitRecorded bool
+	resetRecorded time.Time
+	resetSeenAt   time.Time
 }
 
-// loginState is what the log says about one login. It is rebuilt from the log at
-// start, so an event fires once across restarts.
 type loginState struct {
-	windows    map[string]windowState
-	attemptAt  time.Time
-	observedAt time.Time
-	endpointAt time.Time // the last reading that covers every window the login has
-	freeResets *Record   // the last endpoint reading, when it showed a free reset left
-	failures   int
-	retryAt    time.Time
+	windows        map[string]windowState
+	attemptAt      time.Time
+	observedAt     time.Time
+	endpointAt     time.Time
+	freeResetsRead *Record
+	meters         meters
+	failures       int
+	retryAt        time.Time
 }
 
-// advance applies one written record, live or replayed.
+var wholeLoginWindows = []string{keybudget.Window5h, keybudget.Window7d}
+
+type meters struct {
+	login      string
+	windows    map[string]windowState
+	observedAt time.Time
+	refilledAt time.Time
+}
+
+func (m meters) with(rec Record) meters {
+	if rec.Kind != KindReading || rec.Unconfirmed {
+		return m
+	}
+	if m.login != rec.Login {
+		m = meters{login: rec.Login}
+	}
+	if !rec.ObservedAt.After(m.observedAt) {
+		return m
+	}
+	windows := make(map[string]windowState, len(wholeLoginWindows))
+	for _, name := range wholeLoginWindows {
+		last, known := m.windows[name]
+		at := slices.IndexFunc(rec.Windows, func(window Window) bool { return window.Name == name })
+		switch {
+		case at >= 0:
+			window := rec.Windows[at]
+			if known && last.resetKind(window, rec.ObservedAt) == ResetEarly {
+				m.refilledAt = rec.ObservedAt
+			}
+			windows[name] = windowState{used: window.UsedPercent, resetsAt: window.ResetsAt, observedAt: rec.ObservedAt}
+		case known && rec.Source != SourceEndpoint && rec.ObservedAt.Sub(last.observedAt) <= maxUnread:
+			windows[name] = last
+		}
+	}
+	m.windows, m.observedAt = windows, rec.ObservedAt
+	return m
+}
+
+func (m meters) fill(login *keybudget.LoginLevels) {
+	login.ReadAt, login.RefilledAt = m.observedAt, m.refilledAt
+	for _, name := range wholeLoginWindows {
+		if window, known := m.windows[name]; known {
+			login.Levels = append(login.Levels, keybudget.Level{Window: name, Used: window.used, ResetsAt: window.resetsAt})
+			if window.observedAt.Before(login.ReadAt) {
+				login.ReadAt = window.observedAt
+			}
+		}
+	}
+}
+
 func (s *loginState) advance(rec Record) {
 	if s.windows == nil {
 		s.windows = make(map[string]windowState)
 	}
-	s.noteFreeResets(rec)
+	s.note(rec)
 	switch rec.Kind {
 	case KindGap:
 		s.attemptAt = rec.At
 		s.failures, s.retryAt = rec.Failures, rec.RetryAt
 	case KindReset:
 		w := s.windows[rec.Window]
-		w.limited, w.resetAt = false, rec.ObservedAt
+		w.limitRecorded, w.resetSeenAt = false, rec.ObservedAt
 		if rec.Reset == ResetScheduled {
-			w.handled = rec.WasResetsAt
+			w.resetRecorded = rec.WasResetsAt
 		}
 		s.windows[rec.Window] = w
 	case KindLimit:
 		w := s.windows[rec.Window]
-		w.limited = true
+		w.limitRecorded = true
 		s.windows[rec.Window] = w
 	case KindReading:
 		s.attemptAt = rec.At
@@ -80,25 +124,34 @@ func (s *loginState) advance(rec Record) {
 				continue
 			}
 			w.used, w.resetsAt, w.observedAt = window.UsedPercent, window.ResetsAt, rec.ObservedAt
-			w.limited = w.limited || window.full()
+			w.limitRecorded = w.limitRecorded || window.full()
 			s.windows[window.Name] = w
 		}
 	}
 }
 
-// noteFreeResets keeps what the last read of the usage endpoint says about free
-// resets. A read that failed or did not say leaves them unknown.
+func (s *loginState) note(rec Record) {
+	s.noteFreeResets(rec)
+	s.meters = s.meters.with(rec)
+}
+
 func (s *loginState) noteFreeResets(rec Record) {
 	if rec.Kind != KindGap && (rec.Kind != KindReading || rec.Source != SourceEndpoint) {
 		return
 	}
-	s.freeResets = nil
-	if rec.FreeResets != nil && *rec.FreeResets > 0 {
-		s.freeResets = &rec
+	s.freeResetsRead = nil
+	if rec.FreeResets != nil {
+		s.freeResetsRead = &rec
 	}
 }
 
-// after is the state once records are written. The state itself stays as it is.
+func (s *loginState) freeResetsOf(login string) *Record {
+	if s == nil || s.freeResetsRead == nil || s.freeResetsRead.Login != login {
+		return nil
+	}
+	return s.freeResetsRead
+}
+
 func (s *loginState) after(records []Record) *loginState {
 	next := *s
 	next.windows = maps.Clone(s.windows)
@@ -108,13 +161,10 @@ func (s *loginState) after(records []Record) *loginState {
 	return &next
 }
 
-// unread reports whether the usage endpoint has to be asked though the headers are
-// fresh: it never answered, its last read failed, or the next poll would come too late.
-func (s *loginState) unread(now time.Time, interval time.Duration) bool {
+func (s *loginState) needsEndpoint(now time.Time, interval time.Duration) bool {
 	return s.endpointAt.IsZero() || s.failures > 0 || now.Add(interval).Sub(s.endpointAt) > maxUnread
 }
 
-// eventOf starts the event a reading shows in one of its windows.
 func eventOf(kind string, reading Record, window Window) Record {
 	return Record{
 		At: reading.At, Kind: kind, Login: reading.Login, Provider: reading.Provider, Auth: reading.Auth,
@@ -122,7 +172,6 @@ func eventOf(kind string, reading Record, window Window) Record {
 	}
 }
 
-// events lists the resets and limit hits a reading shows against the last one.
 func (s *loginState) events(reading Record) []Record {
 	var out []Record
 	for _, window := range reading.Windows {
@@ -143,7 +192,7 @@ func (s *loginState) events(reading Record) []Record {
 			event.Reset, event.WasResetsAt, event.FromPercent = reset, last.resetsAt, &last.used
 			out = append(out, event)
 		}
-		if window.full() && (reset != "" || !last.limited) {
+		if window.full() && (reset != "" || !last.limitRecorded) {
 			out = append(out, eventOf(KindLimit, reading, window))
 		}
 	}
@@ -159,34 +208,29 @@ func (w windowState) resetKind(next Window, observedAt time.Time) string {
 		return ""
 	}
 	moved := next.ResetsAt.After(w.resetsAt.Add(resetMoved))
-	if !observedAt.Before(w.resetsAt.Add(-resetSlack)) {
-		handled := !w.handled.IsZero() && w.handled.Sub(w.resetsAt).Abs() <= resetMoved
-		if !handled && (moved || fell >= minFall || (fell > 0 && next.ResetsAt.IsZero())) {
+	if !observedAt.Before(w.resetsAt.Add(-clockDifference)) {
+		recorded := !w.resetRecorded.IsZero() && w.resetRecorded.Sub(w.resetsAt).Abs() <= resetMoved
+		if !recorded && (moved || fell >= minFall || (fell > 0 && next.ResetsAt.IsZero())) {
 			return ResetScheduled
 		}
 		return ""
 	}
-	// An unused window has not begun: its reset time moves until the first use.
-	if fell >= minFall || (moved && w.used > 0) {
+	windowHadBegun := w.used > 0
+	if fell >= minFall || (moved && windowHadBegun) {
 		return ResetEarly
 	}
 	return ""
 }
 
-// mayPredateReset reports whether headers can show the level before the last reset:
-// they come soon after it and are clearly above the level since.
 func (w windowState) mayPredateReset(next Window, observedAt time.Time) bool {
-	return !w.resetAt.IsZero() && observedAt.Sub(w.resetAt) < resetSettle && next.UsedPercent-w.used >= minFall
+	return !w.resetSeenAt.IsZero() && observedAt.Sub(w.resetSeenAt) < resetSettle && next.UsedPercent-w.used >= minFall
 }
 
-// refusals lists the limit hits that response headers alone prove: the provider
-// refused a request in the window we know. The endpoint, whose windows are given when
-// it answered, can be a point behind and never show it.
 func (s *loginState) refusals(headers Record, endpoint []Window) []Record {
 	var out []Record
 	for _, window := range headers.Windows {
 		last, known := s.windows[window.Name]
-		if !known || !window.Limited || last.limited || last.resetsAt.IsZero() || !headers.ObservedAt.Before(last.resetsAt) ||
+		if !known || !window.Limited || last.limitRecorded || last.resetsAt.IsZero() || !headers.ObservedAt.Before(last.resetsAt) ||
 			window.ResetsAt.Sub(last.resetsAt).Abs() > resetMoved {
 			continue
 		}
@@ -207,8 +251,6 @@ func agrees(windows []Window, window Window) bool {
 	return false
 }
 
-// contradicts reports whether response headers disagree with the last reading in a
-// way only the usage endpoint can settle: an event, or values that can be older.
 func (s *loginState) contradicts(reading Record) bool {
 	if len(s.events(reading)) > 0 {
 		return true

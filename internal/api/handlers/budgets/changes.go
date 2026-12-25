@@ -41,11 +41,23 @@ type Changes struct {
 	Now     func() time.Time
 }
 
-func (h *Changes) Routes(authenticated gin.IRoutes) {
-	authenticated.POST("/budgets/changes", h.Make)
-	authenticated.GET("/budgets/events", h.Events)
-	authenticated.GET("/budgets/forecast", h.Forecast)
+func NewChanges(control *keybudget.Control, feed *keybudget.EventFeed) *Changes {
+	if control == nil {
+		control = keybudget.NewControl(keybudget.Neighbours{}, keybudget.ControlDeps{})
+	}
+	if feed == nil {
+		feed = keybudget.NewEventFeed(nil, time.Now)
+	}
+	return &Changes{Control: control, Feed: feed, Key: callerOf, Now: time.Now}
 }
+
+func (h *Changes) Routes(authenticated gin.IRoutes) {
+	authenticated.POST("/budgets/changes", neverCached, h.Make)
+	authenticated.GET("/budgets/events", neverCached, h.Events)
+	authenticated.GET("/budgets/forecast", neverCached, h.Forecast)
+}
+
+func neverCached(c *gin.Context) { c.Header("Cache-Control", "no-store") }
 
 func (h *Changes) Make(c *gin.Context) {
 	request, wrong := readChange(c)

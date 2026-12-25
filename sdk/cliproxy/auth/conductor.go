@@ -259,6 +259,7 @@ type Manager struct {
 	selector                  Selector
 	hook                      *hookChain
 	resultPolicy              atomic.Pointer[resultPolicyHolder]
+	keyBudget                 atomic.Pointer[keyBudgetHolder]
 	mu                        sync.RWMutex
 	selectorMu                sync.Mutex
 	configCooldownMu          sync.Mutex

@@ -8,8 +8,6 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-// The names are a contract with the readers of /v1/budgets, and null means that
-// there is no value.
 func TestStatusWritesWhatItLacksAsNull(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 123, time.FixedZone("", -5*3600))
 	data, err := json.Marshal(Status{
@@ -35,7 +33,7 @@ func TestStatusWritesWhatItLacksAsNull(t *testing.T) {
 	if data, err = json.Marshal(Disabled{Version: StatusVersion}); err != nil || string(data) != `{"version":1,"enabled":false}` {
 		t.Errorf("disabled: %s %v", data, err)
 	}
-	if data, err = json.Marshal(LoginStatus{}); err != nil || strings.Count(string(data), "null") != 7 || !strings.Contains(string(data), `"enabled":false`) {
+	if data, err = json.Marshal(LoginStatus{}); err != nil || strings.Count(string(data), "null") != 8 || !strings.Contains(string(data), `"enabled":false`) {
 		t.Errorf("login: %s %v", data, err)
 	}
 }

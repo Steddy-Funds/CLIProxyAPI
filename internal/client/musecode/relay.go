@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -150,6 +151,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	if cfg != nil && auth.RequestScopedErrorConfigFromContext(ctx) == nil {
 		ctx = auth.WithRequestScopedErrorConfig(ctx, cfg)
 	}
+	ctx = auth.WithSingleBudgetAdmission(ctx)
 	selectionOpts := coreexecutor.Options{
 		Headers:         c.Request.Header.Clone(),
 		OriginalRequest: reqBody,
@@ -170,6 +172,9 @@ func (h *Handler) Handle(c *gin.Context) {
 			}
 			if lastErr != nil {
 				c.JSON(clienterror.HTTPStatusFromErrorOr(lastErr, http.StatusBadGateway), gin.H{"error": lastErr.Error()})
+				return
+			}
+			if _, refused := auth.WriteGatewayRefusal(c.Writer, c.Request, errSelect); refused {
 				return
 			}
 			status := clienterror.HTTPStatusFromErrorOr(errSelect, http.StatusServiceUnavailable)
@@ -294,8 +299,10 @@ func (h *Handler) forwardWithCredential(
 		})
 
 		executionSeq := h.authManager.NextExecutionSeq()
+		reporter := newRelayUsageReporter(ctx, method, reqBody, selected)
 		resp, errDo := h.authManager.HttpRequest(ctx, selected, upstreamReq)
 		if errDo != nil {
+			reporter.PublishFailure(ctx, errDo)
 			helps.RecordAPIResponseError(ctx, cfg, errDo)
 			if errCtx := ctx.Err(); errCtx != nil {
 				return nil, "", false, errCtx
@@ -311,6 +318,7 @@ func (h *Handler) forwardWithCredential(
 		helps.RecordAPIResponseMetadata(ctx, cfg, resp.StatusCode, resp.Header.Clone())
 		helps.AppendAPIResponseChunk(ctx, cfg, respBody)
 		if errRespRead != nil {
+			reporter.PublishFailure(ctx, errRespRead)
 			helps.RecordAPIResponseError(ctx, cfg, errRespRead)
 			if errCtx := ctx.Err(); errCtx != nil {
 				return nil, "", false, errCtx
@@ -321,6 +329,8 @@ func (h *Handler) forwardWithCredential(
 			action, okAction := h.markFailure(ctx, selected, errRespRead, nil, executionSeq)
 			return nil, action, okAction, errors.New("Failed to read Meta response")
 		}
+
+		reporter.PublishRelayedResponse(ctx, resp.StatusCode, respBody)
 
 		if resp.StatusCode == http.StatusUnauthorized && !alreadyRefreshed {
 			unauthErr := &auth.Error{HTTPStatus: resp.StatusCode, Message: string(respBody)}
@@ -347,6 +357,14 @@ func (h *Handler) forwardWithCredential(
 			body:       respBody,
 		}, action, okAction, nil
 	}
+}
+
+func newRelayUsageReporter(ctx context.Context, method string, reqBody []byte, selected *auth.Auth) *helps.UsageReporter {
+	fetchesConfigurationOnly := method == http.MethodGet
+	if fetchesConfigurationOnly {
+		return nil
+	}
+	return helps.NewUsageReporter(ctx, "meta", strings.TrimSpace(ojson.GetBytes(reqBody, "model").String()), selected)
 }
 
 func (h *Handler) selectMetaAuthExcluding(ctx context.Context, opts coreexecutor.Options, tried map[string]struct{}) (*auth.Auth, error) {

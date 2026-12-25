@@ -20,7 +20,7 @@ const (
 
 	statusShowsLast = 24 * time.Hour
 	mergeWithin     = 10 * time.Minute
-	flushEvery      = time.Minute
+	feedFlushEvery  = time.Minute
 
 	maxShown              = 10_000
 	maxWaitingForDisk     = 1_000
@@ -79,7 +79,7 @@ func NewEventFeed(store Store, clock func() time.Time) *EventFeed {
 }
 
 func (f *EventFeed) Run(ctx context.Context) {
-	ticker := time.NewTicker(flushEvery)
+	ticker := time.NewTicker(feedFlushEvery)
 	defer ticker.Stop()
 	failing := false
 	for {

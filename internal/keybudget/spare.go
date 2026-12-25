@@ -19,8 +19,8 @@ const (
 
 const (
 	spareKey               = "spare"
-	levelsStaleAfter       = time.Hour
 	closesWhenUnknownFor   = 10 * time.Minute
+	closesWhenUnservedFor  = 10 * time.Minute
 	levelsAheadAtMost      = 5 * time.Minute
 	hoursThatFitATime      = 10 * 365 * 24
 	statusExpectsUntilHour = 8
@@ -33,9 +33,10 @@ type spareSpell struct {
 	ClosedReason string    `json:"closed_reason"`
 	CountedSince time.Time `json:"counted_since"`
 
-	drainedBy    string
-	drainedAt    time.Time
-	unknownSince time.Time
+	drainedBy     string
+	drainedAt     time.Time
+	unknownSince  time.Time
+	unservedSince time.Time
 }
 
 type spareState struct {
@@ -73,7 +74,7 @@ func (c *Control) Spare(provider string, now time.Time) bool {
 	if !view.known {
 		return false
 	}
-	if view.pot.USD > view.closesAtUSD {
+	if view.anyPace() && view.pot.USD > view.closesAtUSD {
 		return true
 	}
 	c.spare.mu.Lock()
@@ -89,7 +90,7 @@ func (c *Control) Spare(provider string, now time.Time) bool {
 func (c *Control) look(provider string, now time.Time) (view potView) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			log.Errorf("key budgets: spare of %s can't be judged: %v", provider, recovered)
+			log.WithField("panic", panicWithoutItsValue(recovered)).Errorf("key budgets: spare of %s can't be judged", provider)
 			view = potView{enforcing: view.enforcing}
 		}
 	}()
@@ -109,7 +110,7 @@ func (c *Control) look(provider string, now time.Time) (view potView) {
 			return view
 		}
 	}
-	if !pot.Known || pot.PaceUSDPerHour <= 0 {
+	if !pot.Known || pot.PaceUSDPerHour < 0 {
 		return view
 	}
 	view.known, view.pot = true, pot
@@ -139,8 +140,10 @@ func (c *Control) freshLevels(provider string, now time.Time) bool {
 	})
 }
 
+func (v potView) anyPace() bool { return v.pot.PaceUSDPerHour > 0 }
+
 func (v potView) whoDrainedIt() string {
-	limitedKeysDrainIt := v.pot.LimitedUSDLastHour > v.pot.PaceUSDPerHour
+	limitedKeysDrainIt := v.anyPace() && v.pot.LimitedUSDLastHour > v.pot.PaceUSDPerHour
 	if limitedKeysDrainIt {
 		return ClosedSwarmBack
 	}
@@ -227,10 +230,17 @@ func (s spareSpell) step(view potView, now time.Time) spareSpell {
 	if s.CountedSince.IsZero() || s.CountedSince.After(now) {
 		s.CountedSince = *At(now)
 	}
+	if view.pot.Servable {
+		s.unservedSince = time.Time{}
+	} else if s.unservedSince.IsZero() || s.unservedSince.After(now) {
+		s.unservedSince = now
+	}
 	switch {
 	case s.Open && view.pot.USD <= view.closesAtUSD:
 		return s.close(view.whoDrainedIt(), now)
-	case !s.Open && view.pot.USD >= view.opensAtUSD && view.pot.USD > view.closesAtUSD && view.waits(s, now) == 0:
+	case s.Open && !view.pot.Servable && now.Sub(s.unservedSince) >= closesWhenUnservedFor:
+		return s.close(ClosedUsed, now)
+	case !s.Open && view.pot.Servable && view.anyPace() && view.pot.USD >= view.opensAtUSD && view.pot.USD > view.closesAtUSD && view.waits(s, now) == 0:
 		opened := *At(now)
 		if sharesATime := !opened.After(s.Since); sharesATime {
 			opened = s.Since.Add(time.Second)
@@ -253,7 +263,7 @@ func (s spareSpell) close(reason string, now time.Time) spareSpell {
 }
 
 func (s spareSpell) stored() spareSpell {
-	s.drainedBy, s.drainedAt, s.unknownSince = "", time.Time{}, time.Time{}
+	s.drainedBy, s.drainedAt, s.unknownSince, s.unservedSince = "", time.Time{}, time.Time{}, time.Time{}
 	return s
 }
 
@@ -346,28 +356,55 @@ func (v potView) now(spell spareSpell) float64 {
 
 func (v potView) expect(spell spareSpell, ahead time.Duration, now time.Time) (usd float64, opens time.Time) {
 	fills := v.pot.PaceUSDPerHour - v.pot.LimitedUSDLastHour
+	serves, everServes := v.servesIn(now)
+	if !everServes || !v.anyPace() || !spell.Open && v.neverHoldsEnoughToOpen() {
+		return 0, time.Time{}
+	}
+	wait := serves
 	if !spell.Open {
-		wait := v.waits(spell, now)
+		wait = max(wait, v.waits(spell, now))
 		if missing := v.opensAtUSD - v.pot.USD; missing > 0 {
 			if fills <= 0 {
 				return 0, time.Time{}
 			}
 			wait = max(wait, hoursLong(missing/fills))
 		}
-		if wait > ahead {
-			return 0, time.Time{}
-		}
+	}
+	if wait > ahead {
+		return 0, time.Time{}
+	}
+	usdThen := v.pot.USD + fills*wait.Hours()
+	if v.pot.CapUSD > 0 {
+		usdThen = min(usdThen, max(v.pot.CapUSD, v.pot.USD))
+	}
+	drainedBeforeItOpens := !spell.Open && fills < 0 && usdThen < v.opensAtUSD
+	if drainedBeforeItOpens {
+		return 0, time.Time{}
+	}
+	if !spell.Open || serves > 0 {
 		opens = now.Add(wait)
 	}
-	return max(0, v.pot.USD+fills*ahead.Hours()-v.closesAtUSD), opens
+	return max(0, usdThen+fills*(ahead-wait).Hours()-v.closesAtUSD), opens
+}
+
+func (v potView) servesIn(now time.Time) (wait time.Duration, ever bool) {
+	if v.pot.Servable {
+		return 0, true
+	}
+	return max(0, v.pot.ServableAt.Sub(now)), !v.pot.ServableAt.IsZero()
+}
+
+func (v potView) neverHoldsEnoughToOpen() bool {
+	return v.pot.CapUSD > 0 && v.pot.CapUSD < v.opensAtUSD
 }
 
 func (v potView) earliest(spell spareSpell, now time.Time) *time.Time {
-	if spell.Open || v.pot.CapUSD > 0 && v.pot.CapUSD < v.opensAtUSD {
+	serves, everServes := v.servesIn(now)
+	if spell.Open || !everServes || !v.anyPace() || v.neverHoldsEnoughToOpen() {
 		return nil
 	}
 	missing := max(0, v.opensAtUSD-v.pot.USD) / v.pot.PaceUSDPerHour
-	return At(now.Add(max(v.waits(spell, now), hoursLong(missing))))
+	return At(now.Add(max(serves, v.waits(spell, now), hoursLong(missing))))
 }
 
 func (c *Control) Forecast(hours int, now time.Time) Forecast {
@@ -377,7 +414,7 @@ func (c *Control) Forecast(hours int, now time.Time) Forecast {
 	for _, provider := range c.spareProviders() {
 		item := ProviderForecast{Provider: provider, ResetsExpiring: []ResetExpiring{}}
 		for _, login := range levels {
-			if login.Provider != provider || login.FreeResets <= 0 || !c.enabled(login) ||
+			if login.Provider != provider || !login.FreeResetsKnown || login.FreeResets <= 0 || !c.enabled(login) ||
 				!login.FreeUntil.After(now) || login.FreeUntil.After(now.Add(ahead)) {
 				continue
 			}

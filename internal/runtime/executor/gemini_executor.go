@@ -444,6 +444,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		scanner.Buffer(nil, streamScannerBuffer)
 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
 		var streamUsage helps.StreamUsageBuffer
+		reporter.TrackStreamUsage(&streamUsage)
 		streamUsage.SetRequestPayload(body)
 		var terminalDelivered bool
 		defer func() {
@@ -1048,7 +1049,9 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 		}
 		claudeInputTokens := helps.NewClaudeInputTokenState(opts.SourceFormat, sdktranslator.FormatInteractions, responseFormat, originalRequest)
 		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		sawTerminal := false
+		reporter.TrackStreamUsage(&streamUsage)
+		defer func() { reporter.PublishStreamEnd(ctx, sawTerminal) }()
 		var param any
 		helps.InitializeApplyPatchStream(ctx, sdktranslator.FormatInteractions, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, &param)
 		var frame []byte
@@ -1071,6 +1074,9 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 				reporter.ObserveResponseModel(payload)
 				if detail, ok := helps.ParseInteractionsStreamUsage(payload); ok {
 					streamUsage.Observe(detail, true)
+				}
+				if isGoogleUltraInteractionsTerminalEvent(payload) {
+					sawTerminal = true
 				}
 			}
 			if responseFormat == sdktranslator.FormatInteractions {
@@ -1136,7 +1142,9 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 			return
 		}
 		if errScan != nil {
-			reporter.PublishFailure(ctx, errScan)
+			if ctx.Err() == nil || !sawTerminal {
+				reporter.PublishFailure(ctx, errScan)
+			}
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():

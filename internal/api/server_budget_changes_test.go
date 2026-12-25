@@ -7,37 +7,26 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/budgets"
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
-	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 func TestTheManagementKeyGetsNoBudgetChange(t *testing.T) {
-	const managementKey, managerKey, readerKey = "management-key", "manager-key", "reader-key"
-	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{managerKey, readerKey}}}
+	const managementKey = "made-up-management-key"
+	cfg := &proxyconfig.Config{}
 	cfg.RemoteManagement.SecretKey = managementKey
 	cfg.RemoteManagement.AllowRemote = true
-	server := newTestServerWithConfig(t, cfg)
 
-	noon := time.Date(2026, 12, 25, 17, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return noon }
+	now := time.Now()
 	block := proxyconfig.DefaultKeyBudgetsConfig()
 	block.Keys = []proxyconfig.KeyBudgetKey{
-		{Name: "production", Mode: proxyconfig.KeyBudgetModeFree},
+		{Name: "product", Mode: proxyconfig.KeyBudgetModeFree},
 		{Name: "manager", Mode: proxyconfig.KeyBudgetModeControl},
 	}
 	control := keybudget.NewControl(keybudget.Neighbours{}, keybudget.ControlDeps{})
-	control.Apply(&block, noon)
-	control.Tick(noon)
-	changes := &budgets.Changes{
-		Control: control, Feed: keybudget.NewEventFeed(nil, clock), Now: clock,
-		Key: func(c *gin.Context) string {
-			return map[string]string{managerKey: "manager"}[c.GetString("userApiKey")]
-		},
-	}
-	changes.Routes(server.engine.Group("/v1", AuthMiddleware(server.accessManager)))
+	control.Apply(&block, now)
+	control.Tick(now)
+	server := budgetServerWith(t, true, cfg, WithKeyBudgetChanges(control, keybudget.NewEventFeed(nil, time.Now)))
 
 	const body = `{"id":"1","op":"limits","state":"off","minutes":60,"reason":"r","thread":"t"}`
 	for _, test := range []struct {
@@ -48,8 +37,8 @@ func TestTheManagementKeyGetsNoBudgetChange(t *testing.T) {
 		{"nobody", nil, http.StatusUnauthorized},
 		{"the management key", map[string]string{"Authorization": "Bearer " + managementKey}, http.StatusUnauthorized},
 		{"the management key in its own header", map[string]string{"X-Management-Key": managementKey}, http.StatusUnauthorized},
-		{"both beside a reader's key", map[string]string{"Authorization": "Bearer " + readerKey, "X-Management-Key": managementKey}, http.StatusForbidden},
-		{"a reader who says it is the manager", map[string]string{"Authorization": "Bearer " + readerKey, "X-Key-Name": "manager"}, http.StatusForbidden},
+		{"both beside a reader's key", map[string]string{"Authorization": "Bearer " + productKey, "X-Management-Key": managementKey}, http.StatusForbidden},
+		{"a reader who says it is the manager", map[string]string{"Authorization": "Bearer " + productKey, "X-Key-Name": "manager"}, http.StatusForbidden},
 		{"the manager, whose change can't be saved without a store", map[string]string{"Authorization": "Bearer " + managerKey}, http.StatusServiceUnavailable},
 	} {
 		request := httptest.NewRequest(http.MethodPost, "/v1/budgets/changes", strings.NewReader(body))

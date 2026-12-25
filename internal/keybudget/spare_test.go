@@ -48,7 +48,7 @@ const (
 func newSpareBench(t *testing.T) *spareBench {
 	b := &spareBench{
 		t: t, store: newDiskStore(), enforcing: true,
-		pot: &tank{state: PotState{Known: true, CapUSD: 12 * pace, PaceUSDPerHour: pace}},
+		pot: &tank{state: PotState{Known: true, Servable: true, CapUSD: 12 * pace, PaceUSDPerHour: pace}},
 	}
 	b.start(noon.Add(-4 * time.Hour))
 	b.c.Tick(noon)
@@ -123,7 +123,7 @@ func TestTheCallThatFindsTheKeepLineClosesSpare(t *testing.T) {
 func TestSpareIsClosedOnAnyDoubt(t *testing.T) {
 	for name, spoil := range map[string]func(*spareBench){
 		"pot unknown":       func(b *spareBench) { b.pot.state.Known = false },
-		"no pace":           func(b *spareBench) { b.pot.state.PaceUSDPerHour = 0 },
+		"a pace below zero": func(b *spareBench) { b.pot.state.PaceUSDPerHour = -1 },
 		"not a number":      func(b *spareBench) { b.pot.state.USD = math.NaN() },
 		"endless":           func(b *spareBench) { b.pot.state.USD = math.Inf(1) },
 		"pot panics":        func(b *spareBench) { b.pot.panics = true },
@@ -152,6 +152,23 @@ func TestSpareIsClosedOnAnyDoubt(t *testing.T) {
 				t.Errorf("after the grace: %+v", b.c.spare.at["claude"])
 			}
 		})
+	}
+}
+
+func TestALoginLessPotIsUsedUpAndExpectsNothing(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	b.pot.state = PotState{Known: true, ServableAt: noon.Add(48 * time.Hour), LimitedUSDLastHour: 1}
+	if b.c.Spare("claude", noon) {
+		t.Error("open with nothing left")
+	}
+	b.tick(noon)
+	status := b.status(noon)
+	if status.Open || *status.ClosedReason != ClosedUsed || *status.USDNow != 0 || *status.USDExpected != 0 || status.EarliestOpenAt != nil {
+		t.Errorf("status: %+v", status)
+	}
+	if item := b.c.Forecast(100, noon).Providers[0]; *item.SpareExpectedUSD != 0 || item.SpareOpensAt != nil {
+		t.Errorf("forecast: %+v", item)
 	}
 }
 
@@ -399,10 +416,11 @@ func TestTheForecast(t *testing.T) {
 	b.pot.state.LimitedUSDLastHour = pace / 2
 	b.fill(open-pace, noon)
 	b.levels = []LoginLevels{
-		{AuthID: "a", Index: "1", Provider: "claude", Masked: "a…@example.com", ReadAt: noon, FreeResets: 1, FreeUntil: noon.Add(8 * time.Hour)},
-		{AuthID: "b", Index: "2", Provider: "claude", Masked: "b…@example.com", ReadAt: noon, FreeResets: 1, FreeUntil: noon.Add(time.Hour)},
-		{AuthID: "c", Index: "3", Provider: "claude", Masked: "c…@example.com", ReadAt: noon, FreeResets: 1, FreeUntil: noon.Add(10 * time.Hour)},
-		{AuthID: "d", Index: "4", Provider: "claude", Masked: "d…@example.com", ReadAt: noon, FreeUntil: noon.Add(time.Hour)},
+		{AuthID: "a", Index: "1", Provider: "claude", Masked: "a…@example.com", ReadAt: noon, FreeResetsKnown: true, FreeResets: 1, FreeUntil: noon.Add(8 * time.Hour)},
+		{AuthID: "b", Index: "2", Provider: "claude", Masked: "b…@example.com", ReadAt: noon, FreeResetsKnown: true, FreeResets: 1, FreeUntil: noon.Add(time.Hour)},
+		{AuthID: "c", Index: "3", Provider: "claude", Masked: "c…@example.com", ReadAt: noon, FreeResetsKnown: true, FreeResets: 1, FreeUntil: noon.Add(10 * time.Hour)},
+		{AuthID: "d", Index: "4", Provider: "claude", Masked: "d…@example.com", ReadAt: noon, FreeResetsKnown: true, FreeUntil: noon.Add(time.Hour)},
+		{AuthID: "f", Index: "6", Provider: "claude", Masked: "f…@example.com", ReadAt: noon, FreeUntil: noon.Add(time.Hour)},
 		{AuthID: "e", Index: "5", Provider: "codex", Masked: "e…@example.com", ReadAt: noon.Add(-2 * time.Hour)},
 	}
 	data, errMarshal := json.Marshal(b.c.Forecast(9, noon))

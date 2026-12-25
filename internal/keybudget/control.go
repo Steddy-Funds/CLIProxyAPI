@@ -135,7 +135,7 @@ func (c *Control) Run(ctx context.Context, clock func() time.Time) {
 	ticker := time.NewTicker(tickEvery)
 	defer ticker.Stop()
 	for {
-		orWhenItPanics(struct{}{}, func() struct{} { c.Tick(clock()); return struct{}{} })
+		c.Finish(clock())
 		select {
 		case <-ctx.Done():
 			return
@@ -143,6 +143,10 @@ func (c *Control) Run(ctx context.Context, clock func() time.Time) {
 		case <-c.wake:
 		}
 	}
+}
+
+func (c *Control) Finish(now time.Time) {
+	orWhenItPanics(struct{}{}, func() struct{} { c.Tick(now); return struct{}{} })
 }
 
 func (c *Control) Tick(now time.Time) {
@@ -735,7 +739,7 @@ func (c *Control) redemptions(now time.Time) *int {
 func orWhenItPanics[T any](fallback T, ask func() T) (answer T) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			log.Errorf("key budgets: a part failed: %v", recovered)
+			log.WithField("panic", panicWithoutItsValue(recovered)).Error("key budgets: a part of the changes failed")
 			answer = fallback
 		}
 	}()

@@ -238,6 +238,7 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 			log.Warnf("local kv store hot-reload did not take effect: %v", errKV)
 		}
 	}
+	s.applyKeyBudgetsConfig(cfg)
 	if errContext := ctx.Err(); errContext != nil {
 		return false
 	}

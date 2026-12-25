@@ -1632,3 +1632,29 @@ plugins:
 #     switch-project: true
 #     switch-preview-model: true
 # antigravity-credits moved to oauth.providers.antigravity.antigravity-credits.
+
+# Count what every client key uses, in tokens and in dollars at API list price, and show it at
+# GET /v1/budgets. Keep what a key is guaranteed, and pace the limited keys. Without this block
+# nothing is counted or refused. See docs/key-budgets.md.
+# key-budgets:
+#   # off counts only. when-ready starts on a provider once its error check has passed.
+#   enforce: "off"
+#   timezone: "America/New_York"
+#   # {"version": 1, "names": {"<sha256 of a client key, lowercase hex>": "app"}}
+#   names-file: "/run/gateway/key-names.json"
+#   # The first key must be free or nitro.
+#   keys:
+#     - name: app
+#       mode: free
+#       guarantee:
+#         claude: {usd-per-day: 40, usd-per-week: 200}
+#     - name: agent
+#       mode: free
+#       # What this key's sub-agents use counts on that key.
+#       subagents-as: swarm
+#     # Shares an even pace with the other limited keys.
+#     - name: swarm
+#       mode: limited
+#     # May call nothing but /v1/budgets, and sees every key there.
+#     - name: budget-reader
+#       mode: control

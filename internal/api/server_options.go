@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagehistory"
@@ -31,6 +32,9 @@ type serverOptionConfig struct {
 	configReloadHook      func(context.Context, *config.Config)
 	exampleAPIKeySafeMode bool
 	usageHistory          *usagehistory.Recorder
+	keyBudgets            *keybudget.Budgets
+	keyBudgetControl      *keybudget.Control
+	keyBudgetFeed         *keybudget.EventFeed
 }
 
 // ServerOption customises HTTP server construction.
@@ -148,6 +152,18 @@ func WithConfigReloadHook(hook func(context.Context, *config.Config)) ServerOpti
 func WithUsageHistory(recorder *usagehistory.Recorder) ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.usageHistory = recorder
+	}
+}
+
+func WithKeyBudgets(budgets *keybudget.Budgets) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.keyBudgets = budgets
+	}
+}
+
+func WithKeyBudgetChanges(control *keybudget.Control, feed *keybudget.EventFeed) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.keyBudgetControl, cfg.keyBudgetFeed = control, feed
 	}
 }
 

@@ -381,6 +381,9 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 	providers = RegisteredModelProviders(resolvedModelName, baseModel)
 
 	if len(providers) == 0 {
+		if off := h.loginsOffForUnroutable(resolvedModelName); off != nil {
+			return nil, "", off
+		}
 		// The client asked for a model this proxy cannot route. Report it as a request
 		// error so streaming clients receive an actionable message instead of a
 		// gateway failure they would keep retrying. 400 is used rather than 404 to keep
@@ -402,6 +405,16 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 	// The thinking suffix is preserved in the model name itself, so no
 	// metadata-based configuration passing is needed.
 	return providers, resolvedModelName, nil
+}
+
+func (h *BaseAPIHandler) loginsOffForUnroutable(model string) *interfaces.ErrorMessage {
+	if h == nil {
+		return nil
+	}
+	if off := h.AuthManager.LoginsOffForUnroutable(model); off != nil {
+		return &interfaces.ErrorMessage{StatusCode: off.StatusCode(), Error: off}
+	}
+	return nil
 }
 
 // RegisteredModelProviders resolves a model and its suffix-free base against

@@ -1233,7 +1233,6 @@ func ValidateV8Config(data []byte) error {
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return errKVStore
 	}
-	// Loading a file tolerates a wrong block, saving one doesn't.
 	if errKeyBudgets := cfg.KeyBudgets.Validate(); errKeyBudgets != nil {
 		return errKeyBudgets
 	}

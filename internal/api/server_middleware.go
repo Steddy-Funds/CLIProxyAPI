@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/budgets"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
@@ -20,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/safemode"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
@@ -486,11 +489,43 @@ func corsAllowHeadersValue(req *http.Request) string {
 // using the configured authentication providers. When no providers are available,
 // it allows all requests (legacy behaviour).
 func AuthMiddleware(manager *sdkaccess.Manager) gin.HandlerFunc {
-	return accessAuthMiddleware(manager, false)
+	return accessAuthMiddleware(manager, false, nil)
 }
 
-func realtimeStandardAuthMiddleware(manager *sdkaccess.Manager) gin.HandlerFunc {
-	return accessAuthMiddleware(manager, true)
+func realtimeStandardAuthMiddleware(manager *sdkaccess.Manager, settle settleFunc) gin.HandlerFunc {
+	return accessAuthMiddleware(manager, true, settle)
+}
+
+type settleFunc func(c *gin.Context) bool
+
+func (f settleFunc) run(c *gin.Context) bool { return f == nil || f(c) }
+
+func (s *Server) settleBudgetKey(c *gin.Context) bool {
+	settled := s.keyBudgets.Settle(c.GetString("userApiKey"), c.Request.Header, nil)
+	if settled.Control && !budgets.Allowed(c.FullPath()) {
+		closeUnconsumedRequestOnAbort(c)
+		budgets.RefuseControlKey(c)
+		return false
+	}
+	if settled.Key != "" {
+		c.Request = c.Request.WithContext(coreauth.WithBudgetKey(c.Request.Context(), settled.Key))
+	}
+	return true
+}
+
+func (s *Server) settleWebsocketTurn(ctx context.Context, principal string, header http.Header, frame []byte) (context.Context, error) {
+	settled := s.keyBudgets.Settle(principal, header, frame)
+	if settled.Control {
+		return ctx, errors.New(budgets.ControlKeyMessage)
+	}
+	if settled.Key != "" && settled.Key != coreauth.BudgetKeyFromContext(ctx) {
+		ctx = coreauth.WithBudgetKey(ctx, settled.Key)
+	}
+	return ctx, nil
+}
+
+func (s *Server) authMiddleware() gin.HandlerFunc {
+	return accessAuthMiddleware(s.accessManager, false, s.settleBudgetKey)
 }
 
 func closeUnconsumedRequestOnAbort(c *gin.Context) {
@@ -503,9 +538,12 @@ func closeUnconsumedRequestOnAbort(c *gin.Context) {
 	}
 }
 
-func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.HandlerFunc {
+func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool, settle settleFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if manager == nil {
+			if !settle.run(c) {
+				return
+			}
 			middleware.CaptureAuthenticatedRequestBody(c)
 			if c.IsAborted() {
 				return
@@ -526,6 +564,9 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 				reqCtx = coreusage.WithAccessProvider(reqCtx, result.Provider)
 				reqCtx = coreusage.WithIsNativeKey(reqCtx, coreusage.IsNativeAccessProvider(result.Provider))
 				c.Request = c.Request.WithContext(reqCtx)
+			}
+			if !settle.run(c) {
+				return
 			}
 			middleware.CaptureAuthenticatedRequestBody(c)
 			if c.IsAborted() {
@@ -562,8 +603,8 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 	}
 }
 
-func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handler) gin.HandlerFunc {
-	fallback := realtimeStandardAuthMiddleware(manager)
+func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handler, settle settleFunc) gin.HandlerFunc {
+	fallback := realtimeStandardAuthMiddleware(manager, settle)
 	return func(c *gin.Context) {
 		authorization, matched, errAuthenticate := handler.AuthenticateClientSecret(c.Request)
 		if !matched {
@@ -596,6 +637,9 @@ func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handl
 		c.Request = c.Request.WithContext(reqCtx)
 		c.Set(codexlive.ClientSecretSessionContextKey, authorization.Session)
 		c.Set(codexlive.ClientSecretPrincipalContextKey, authorization.Principal)
+		if !settle.run(c) {
+			return
+		}
 		middleware.CaptureAuthenticatedRequestBody(c)
 		if c.IsAborted() {
 			return

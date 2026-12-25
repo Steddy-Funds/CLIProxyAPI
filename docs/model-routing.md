@@ -141,6 +141,20 @@ normal reserve while its free resets are not known:
 - the last of the free resets it had has expired since
 - its provider has none to read, such as Antigravity
 
+### Key budgets
+
+Where a [`key-budgets`](key-budgets.md) block holds guaranteed capacity on a provider,
+that hold replaces the reserve above: no login of the provider is set aside for being
+low. With `enforce: off`, without a `key-budgets` block, or on usage levels over an hour
+old, the reserve applies as described.
+
+A step whose logins are all withheld from the client key is passed over like one
+without logins. When no step serves the request, the answer is the budget's own
+refusal with the earliest time a step opens. A quota error that a provider sent
+goes before it.
+
+### Passes
+
 The first pass skips low credentials. If no step succeeds and the errors allow
 fallback, the proxy revisits providers where it set aside at least one low
 credential, in the same order. This includes providers whose other logins were
@@ -157,13 +171,34 @@ stream startup also ends the routed request, so the handler cannot restart
 the chain on an error such as a 403 or 503. A successful switch logs the
 requested model, serving model and provider, and reason.
 
-Unmatched requests, pinned logins, credential-bound continuations, forced
-providers, plugin routing decisions, Home mode, image, speech, decisions, and
-token counting use their existing execution paths. SDK clients can opt an
-individual request out with `auth.WithModelRoutingExempt`. Handlers supply
+Unmatched requests, pinned logins, continuations bound to a login of any of the
+request's providers, forced providers, plugin routing decisions, Home mode, image,
+speech, decisions, and token counting use their existing execution paths. SDK clients
+can opt an individual request out with `auth.WithModelRoutingExempt`. Handlers supply
 `auth.WithModelRouteProviderResolver` to apply entry-protocol rules. Without
 that resolver the SDK uses the registry and omits `gemini-interactions` for
 fallback targets.
 
 To turn off model routing, set `model-routing.enabled` to `false` or remove the
 block and reload the configuration.
+
+## Every login switched off
+
+When no login can serve a call, and each login that otherwise could is switched off in the
+dashboard, the error says so and names the providers:
+
+> Gateway: every Claude login is switched off in the gateway's dashboard. Switch one on to
+> go on. Signing in again won't help.
+
+Its code is `gateway_logins_off`, with the providers' ids in `provider`. It carries
+`x-should-retry: false` and no `Retry-After`. The status is the one the client of each path
+stops at:
+
+| Path | Status | `error.type` |
+| --- | --- | --- |
+| `/v1/messages` | 403 | `permission_error` |
+| `/v1/responses`, `/v1/responses/compact`, `/backend-api/codex/*` | 400, on a websocket a frame with it | `invalid_request_error` |
+| any other | 503 | `api_error` |
+
+A login that is signed out, cooling down, withheld by a budget or removed keeps the error
+it had, and so does a model that no login has, on or off.

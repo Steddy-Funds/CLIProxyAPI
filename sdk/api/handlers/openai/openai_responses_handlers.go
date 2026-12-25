@@ -865,8 +865,9 @@ func responsesSSEDataEndsInsideJSONString(chunk []byte) bool {
 // It holds a pool of clients to interact with the backend service.
 type OpenAIResponsesAPIHandler struct {
 	*handlers.BaseAPIHandler
-	AccessManager *sdkaccess.Manager
-	videos        *codexvideo.Store
+	AccessManager   *sdkaccess.Manager
+	SettleBudgetKey func(ctx context.Context, principal string, header http.Header, frame []byte) (context.Context, error)
+	videos          *codexvideo.Store
 }
 
 // NewOpenAIResponsesAPIHandler creates a new OpenAIResponses API handlers instance.

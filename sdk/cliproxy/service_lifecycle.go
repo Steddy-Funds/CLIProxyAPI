@@ -140,7 +140,10 @@ func (s *Service) Run(ctx context.Context) error {
 
 	// handlers no longer depend on legacy clients; pass nil slice initially
 	s.usageHistory = s.newUsageHistory()
-	serverOptions := append([]api.ServerOption{api.WithUsageHistory(s.usageHistory)}, s.serverOptions...)
+	s.keyBudgets = s.newKeyBudgets()
+	s.applyKeyBudgetsConfig(cfg)
+	s.startKeyBudgetRates()
+	serverOptions := append([]api.ServerOption{api.WithUsageHistory(s.usageHistory), api.WithKeyBudgets(s.keyBudgets), api.WithKeyBudgetChanges(s.keyBudgetControl, s.keyBudgetFeed)}, s.serverOptions...)
 	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, serverOptions...)
 	s.syncPluginRuntimeConfig(ctx)
 	if homeEnabled {
@@ -440,6 +443,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 				s.accessManager.SetProviders(sdkaccess.RegisteredProviders())
 			}
 		}
+
+		s.flushKeyBudgetsBeforeStoreCloses()
 
 		if errShutdownKV := s.shutdownKVStore(); errShutdownKV != nil {
 			log.Errorf("failed to stop local kv store: %v", errShutdownKV)

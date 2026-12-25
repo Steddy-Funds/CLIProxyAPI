@@ -96,6 +96,9 @@ type dataChannelBridge struct {
 	downstream   *webrtc.DataChannel
 	upstreamMu   sync.Mutex
 	upstream     *webrtc.DataChannel
+
+	observeUpstream        func([]byte)
+	clientHasNoDataChannel bool
 }
 
 func newMediaRelay(relayConfig config.CodexLiveMediaRelayConfig, limiter *mediaSessionLimiter) (mediaRelayFactory, error) {
@@ -289,6 +292,8 @@ func (r *pionMediaRelay) NewSession(ctx context.Context, clientOffer string, rou
 	session.bridge = newDataChannelBridge(session.done, func(err error) {
 		session.fail("data_channel_failed", err)
 	})
+	session.bridge.observeUpstream = route.observeUpstream
+	session.bridge.clientHasNoDataChannel = !strings.Contains(clientOffer, "\nm=application ")
 	session.installStateHandlers()
 	log.WithFields(session.logFields("session")).Info("codex live WebRTC media session created")
 
@@ -746,6 +751,14 @@ func (b *dataChannelBridge) bindSource(channel *webrtc.DataChannel, destination 
 			return
 		}
 		payload := append([]byte(nil), message.Data...)
+		if destination == b.upToDown {
+			if b.observeUpstream != nil && message.IsString {
+				b.observeUpstream(payload)
+			}
+			if b.clientHasNoDataChannel {
+				return
+			}
+		}
 		select {
 		case destination.queue <- dataChannelMessage{data: payload, isString: message.IsString}:
 		case <-b.done:
