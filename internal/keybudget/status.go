@@ -22,6 +22,8 @@ const (
 	CodeOverDailyRedemptions = "over_daily_redemptions"
 	CodeModeNotAllowed       = "mode_not_allowed"
 	CodeNotReady             = "not_ready"
+	CodeNoChildKeys          = "child_keys_not_allowed"
+	CodeNoSuchChildKey       = "not_found"
 )
 
 const (
@@ -285,6 +287,44 @@ type APIError struct {
 	Message string   `json:"message"`
 	Bound   *float64 `json:"bound"`
 	Asked   *float64 `json:"asked"`
+}
+
+type ChildKeyAnswer struct {
+	ID      string  `json:"id"`
+	UsedUSD float64 `json:"used_usd"`
+}
+
+type ChildKeysAnswer struct {
+	Now    time.Time        `json:"now"`
+	Next   string           `json:"next"`
+	Parent ChildKeysParent  `json:"parent"`
+	Keys   []ChildKeyStatus `json:"keys"`
+}
+
+type ChildKeysParent struct {
+	UsedUSDToday float64 `json:"used_usd_today"`
+}
+
+type ChildKeyStatus struct {
+	ID             string         `json:"id"`
+	Label          string         `json:"label"`
+	CapUSD         *float64       `json:"cap_usd"`
+	ExpiresAt      time.Time      `json:"expires_at"`
+	Ended          bool           `json:"ended"`
+	UsedUSD        float64        `json:"used_usd"`
+	Calls          int64          `json:"calls"`
+	Tokens         ChildKeyTokens `json:"tokens"`
+	UnpricedModels []string       `json:"unpriced_models"`
+	Refused        int64          `json:"refused"`
+	CountingSince  time.Time      `json:"counting_since"`
+}
+
+type ChildKeyTokens struct {
+	Input        int64 `json:"input"`
+	CachedInput  int64 `json:"cached_input"`
+	CacheWrite5m int64 `json:"cache_write_5m"`
+	CacheWrite1h int64 `json:"cache_write_1h"`
+	Output       int64 `json:"output"`
 }
 
 func At(t time.Time) *time.Time {

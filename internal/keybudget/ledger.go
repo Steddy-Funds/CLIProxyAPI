@@ -218,6 +218,12 @@ func (b *Book) cost(at line, tokens Tokens) Cost {
 	return b.prices.Cost(b.texts[at.provider], b.texts[at.model], at.band, b.texts[at.tier], tokens)
 }
 
+func (b *Book) ListPrice(entry EntryKey, tokens Tokens) (usd float64, priced bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.prices.Cost(entry.Provider, entry.Model, entry.Band, entry.Tier, tokens).USD, b.prices.Known(entry.Provider, entry.Model)
+}
+
 func (b *Book) SetPrices(prices *Prices) {
 	for _, at := range b.replacePrices(prices) {
 		b.reprice(at)

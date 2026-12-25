@@ -20,6 +20,7 @@ type BudgetTurn struct {
 	loginID string
 	view    View
 	closed  bool
+	child   *ChildCall
 
 	askedModel, servedModel string
 }
@@ -27,7 +28,7 @@ type BudgetTurn struct {
 type budgetTurnContextKey struct{}
 
 func WithBudgetTurn(ctx context.Context) (context.Context, *BudgetTurn) {
-	turn := &BudgetTurn{}
+	turn := &BudgetTurn{child: childCallFrom(ctx)}
 	context.AfterFunc(ctx, turn.close)
 	return context.WithValue(ctx, budgetTurnContextKey{}, turn), turn
 }
@@ -80,6 +81,7 @@ func (t *BudgetTurn) End() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.view.End()
+	t.child.End()
 }
 
 func (t *BudgetTurn) close() {
@@ -87,6 +89,19 @@ func (t *BudgetTurn) close() {
 	defer t.mu.Unlock()
 	t.closed = true
 	t.view.End()
+	t.child.End()
+}
+
+func (t *BudgetTurn) goesOnAs(next *ChildCall) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if next != t.child {
+		t.child.End()
+	}
+	t.child = next
+	if t.closed {
+		next.End()
+	}
 }
 
 func (t *BudgetTurn) current() View {
@@ -111,10 +126,23 @@ func (m *Manager) AdmitNextTurn(ctx context.Context, turn *BudgetTurn) error {
 	if m == nil {
 		return nil
 	}
+	child := childCallFrom(ctx)
+	loginID, provider := m.loginOf(turn)
+	if err := m.admitChild(ctx, []string{provider}); err != nil {
+		return err
+	}
+	if err := m.admitParentsNextTurn(ctx, turn, loginID, provider); err != nil {
+		child.End()
+		return err
+	}
+	turn.goesOnAs(child)
+	return nil
+}
+
+func (m *Manager) admitParentsNextTurn(ctx context.Context, turn *BudgetTurn, loginID, provider string) error {
 	if m.runsOnAFallbackNotForItsKey(ctx, turn) {
 		return errBoundToAFallback
 	}
-	loginID, provider := m.loginOf(turn)
 	if provider == "" {
 		return nil
 	}

@@ -636,8 +636,9 @@ type Plugin interface {
 }
 
 type queueItem struct {
-	ctx    context.Context
-	record Record
+	ctx     context.Context
+	record  Record
+	reached func()
 }
 
 var closedDoneCh = func() chan struct{} {
@@ -867,6 +868,18 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	cond.Signal()
 }
 
+func (m *Manager) AfterPublished(reached func()) {
+	m.mu.Lock()
+	if !m.started || m.closed {
+		m.mu.Unlock()
+		reached()
+		return
+	}
+	m.queue = append(m.queue, queueItem{reached: reached})
+	m.mu.Unlock()
+	m.cond.Signal()
+}
+
 func (m *Manager) run(ctx context.Context) {
 	defer func() {
 		m.mu.Lock()
@@ -886,6 +899,10 @@ func (m *Manager) run(ctx context.Context) {
 		m.queue[0] = queueItem{}
 		m.queue = m.queue[1:]
 		m.mu.Unlock()
+		if item.reached != nil {
+			item.reached()
+			continue
+		}
 		m.dispatch(item)
 	}
 }

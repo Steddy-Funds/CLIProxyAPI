@@ -32,6 +32,12 @@ const (
 	ProblemLedgerNotSaved  = "ledger_not_saved"
 	ProblemPrices          = "prices_missing"
 	ProblemInternal        = "internal_error"
+
+	ProblemChildKeysNotLoaded = "child_keys_not_loaded"
+	ProblemChildKeysNotSaved  = "child_keys_not_saved"
+
+	childKeysNotLoaded = "the child keys can't be read yet, so their calls are answered with 503"
+	childKeysNotSaved  = "the latest use of child keys isn't written, and a restart would lose it"
 )
 
 type Budgets struct {
@@ -39,6 +45,10 @@ type Budgets struct {
 	now    func() time.Time
 	ledger *Book
 	store  *KV
+
+	children   *ChildKeys
+	clientKeys atomic.Pointer[[]string]
+	dayIsWhole atomic.Bool
 
 	state    atomic.Pointer[state]
 	names    atomic.Pointer[keyNames]
@@ -66,12 +76,17 @@ func (s *state) mode(key string) string {
 	return config.KeyBudgetModeFree
 }
 
+func (s *state) midnight(now time.Time) time.Time {
+	local := now.In(s.zone)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, s.zone)
+}
+
 func New(deps Deps) *Budgets { return newBudgets(deps, NewKV(nil), time.Now) }
 
 func newBudgets(deps Deps, store *KV, now func() time.Time) *Budgets {
 	prices, err := NewPrices(nil, everyCacheReadCounts)
-	budgets := &Budgets{deps: deps, now: now, store: store, ledger: NewBook(store, prices)}
-	budgets.others.Store(&Neighbours{Ledger: budgets.ledger, Store: store})
+	budgets := &Budgets{deps: deps, now: now, store: store, ledger: NewBook(store, prices), children: newStoredChildKeys(store)}
+	budgets.others.Store(&Neighbours{Ledger: budgets.ledger, Store: store, Children: budgets.children})
 	budgets.reportPrices(err)
 	return budgets
 }
@@ -154,6 +169,7 @@ func (b *Budgets) Apply(block *config.KeyBudgetsConfig) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if block == nil {
+		b.children.SetParents(nil)
 		b.state.Store(nil)
 		b.problems.clear(ProblemBadBlock)
 		return
@@ -174,9 +190,15 @@ func (b *Budgets) Apply(block *config.KeyBudgetsConfig) {
 		zone = time.UTC
 	}
 	next := &state{block: block, zone: zone, keys: make(map[string]config.KeyBudgetKey, len(block.Keys))}
+	var parents []string
 	for _, key := range block.Keys {
 		next.keys[key.Name] = key
+		if key.MayHaveChildren {
+			parents = append(parents, key.Name)
+		}
 	}
+	b.children.SetParents(parents)
+	b.loadChildKeys(context.Background())
 	prices, errPrices := NewPrices(block.Prices, block.CacheReadWeight)
 	b.reportPrices(errPrices)
 	b.ledger.SetPrices(prices)
@@ -297,6 +319,7 @@ func (b *Budgets) flush(ctx context.Context) {
 	if _, lost := b.ledger.Loaded(); lost > 0 {
 		b.problems.set(ProblemLedgerDamaged, "some hours of earlier use can't be read and are missing", now)
 	}
+	b.flushChildKeys(ctx, now)
 	errFlush := b.store.Flush(ctx)
 	if errLoad == nil {
 		errFlush = errors.Join(b.ledger.flush(ctx, now), errFlush)

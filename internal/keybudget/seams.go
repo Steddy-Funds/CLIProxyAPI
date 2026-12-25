@@ -47,6 +47,7 @@ type Neighbours struct {
 	Pots     Pots
 	Controls Controls
 	Feed     Feed
+	Children Children
 }
 
 func (n Neighbours) OrNone() Neighbours {
@@ -67,6 +68,9 @@ func (n Neighbours) OrNone() Neighbours {
 	}
 	if n.Feed == nil {
 		n.Feed = NoFeed{}
+	}
+	if n.Children == nil {
+		n.Children = NoChildren{}
 	}
 	return n
 }
