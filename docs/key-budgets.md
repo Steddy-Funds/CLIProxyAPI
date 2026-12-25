@@ -170,7 +170,7 @@ While the pot isn't known, `spare` keys are refused at once.
 - `id` is yours. The same `id` again gets the first answer and changes nothing.
 - A change past a bound is refused whole, with the bound in the answer.
 - Changes and the day's sums survive a restart. A change that can't be stored gets a `503`
-  `not_ready` and isn't made.
+  `not_ready` and isn't made. So does one while the store doesn't answer a read within 2 seconds.
 - A client key of `access.api-keys`, another key with a vendor's prefix or an email address in
   `reason` or `thread` is stored as `[key]` or `[email]`. An `id` that holds one is refused.
 
