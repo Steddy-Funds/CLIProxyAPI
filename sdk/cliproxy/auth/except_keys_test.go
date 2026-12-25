@@ -88,3 +88,50 @@ func TestARouteHasNoFallbacksForItsExceptKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestExceptKeysStayOnTheProvidersOfTheRoute(t *testing.T) {
+	r := newModelRouteTest(t, budgetModel, codexModel)
+	r.cfg.ModelRouting.Routes[0].Providers = []string{"claude"}
+	r.cfg.ModelRouting.Routes[0].ExceptKeys = []string{"agents"}
+	r.manager.SetConfig(r.cfg)
+	r.login("elsewhere", "antigravity", budgetModel)
+	r.loginAs("two", "codex", nil)
+	request := cliproxyexecutor.Request{Model: budgetModel}
+	_, err := r.manager.Execute(WithBudgetKey(context.Background(), "agents"), []string{"antigravity"}, request, cliproxyexecutor.Options{})
+	if modelRouteFallbackReason(err) != routeNoCredentials {
+		t.Errorf("%T %v", err, err)
+	}
+	r.wantCalls()
+}
+
+func TestATurnOfAnExceptKeyLeavesTheFallbackItsConnectionRunsOn(t *testing.T) {
+	for served, first := range map[string]struct{ fails, refused error }{
+		"two": {modelRouteQuotaError(), errBoundToAFallback},
+		"one": {nil, nil},
+	} {
+		t.Run(served, func(t *testing.T) {
+			r := newModelRouteTest(t, budgetModel, codexModel)
+			r.cfg.ModelRouting.Routes[0].ExceptKeys = []string{"agents"}
+			r.manager.SetConfig(r.cfg)
+			r.loginAs("one", "claude", nil)
+			r.loginAs("two", "codex", nil)
+			r.fail["one"] = first.fails
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx, turn := WithBudgetTurn(WithBudgetKey(ctx, "app"))
+			result, err := r.manager.ExecuteStream(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range result.Chunks {
+			}
+			turn.RunsOn(served)
+			if err := r.manager.AdmitNextTurn(ctx, turn); err != nil {
+				t.Error(err)
+			}
+			if err := r.manager.AdmitNextTurn(WithBudgetKey(ctx, "agents"), turn); !errors.Is(err, first.refused) {
+				t.Error(err)
+			}
+		})
+	}
+}

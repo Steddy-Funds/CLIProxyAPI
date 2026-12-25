@@ -63,7 +63,8 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 	if m.modelRoutingExempt(ctx, providers, req, opts) {
 		return modelRoutePlan{}, false
 	}
-	if slices.Contains(route.ExceptKeys, BudgetKeyFromContext(ctx)) {
+	goesOn := !slices.Contains(route.ExceptKeys, BudgetKeyFromContext(ctx))
+	if !goesOn {
 		route.Fallbacks = nil
 	}
 
@@ -71,6 +72,9 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 	plan.reserve.low, plan.reserve.recoverAbove = cfg.ModelRouting.QuotaThresholds()
 	plan.reserve.resetSoon = cfg.ModelRouting.ResetSoon()
 	m.addModelToPlan(&plan, req.Model, providers, route.Providers)
+	if !goesOn && len(plan.steps) == 0 {
+		plan.addModel(req.Model, route.Providers, route.Providers)
+	}
 	resolve, _ := ctx.Value(modelRouteResolverKey{}).(func(string) []string)
 	for _, target := range route.Fallbacks {
 		model := target.Model
@@ -360,6 +364,7 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			if step.provider == "antigravity" {
 				stepCtx = withAntigravityRequestCredentialTracking(stepCtx, stepReq, stepOpts)
 			}
+			noteModelOfTurn(ctx, req.Model, step.model)
 			response, err := direct(stepCtx, []string{step.provider}, stepReq, stepOpts)
 			if err == nil {
 				if step != plan.steps[0] || step.model != req.Model {
