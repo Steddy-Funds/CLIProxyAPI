@@ -392,6 +392,96 @@ func TestWithoutTheNamesAChildIsNeitherKnownNorUnknown(t *testing.T) {
 	}
 }
 
+func TestWithoutTheNamesTheEndpointsAskToWaitOnlyWhereChildrenMayBe(t *testing.T) {
+	b := newChildBench(t)
+	b.names += ".missing"
+	for code, parents := range map[string][]string{CodeNotReady: {"agents"}, CodeNoChildKeys: nil} {
+		b.boot()
+		b.Apply(b.block(parents...))
+		_, put := b.PutChildKey(context.Background(), "k-agents", Child{ID: "a", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("1")))
+		_, list := b.ChildKeys(context.Background(), "k-agents", "")
+		if put == nil || put.Code != code || list == nil || list.Code != code {
+			t.Errorf("with %v: PUT %+v, GET %+v, want %s", parents, put, list, code)
+		}
+	}
+	b.boot()
+	b.Apply(b.block())
+	if _, refused := b.ask(madeUpChildKey("1")); refusalCode(refused) != "child_key_unknown" {
+		t.Errorf("no key may have children: %v", refused)
+	}
+}
+
+func TestTheBlockCanGoWhileTheChildrenAreListed(t *testing.T) {
+	b := newChildBench(t)
+	b.mustPut("a", "1", nil)
+	b.boot()
+	went := false
+	b.client.getErr = func(string) error {
+		went = true
+		b.state.Store(nil)
+		return nil
+	}
+	if ids, _ := b.list(""); !went || !slices.Equal(ids, []string{"a"}) {
+		t.Errorf("the block went: %v, %v", went, ids)
+	}
+}
+
+func TestAPutWithAnExpiryLongPastKeepsTheChildsUse(t *testing.T) {
+	b := newChildBench(t)
+	b.mustPut("a", "1", nil)
+	b.used("a", 1_000_000)
+	_, before := b.list("")
+	long := Child{ID: "a", ExpiresAt: time.Unix(0, 0)}
+	answer, refusal := b.PutChildKey(context.Background(), "k-agents", long, hashOfKey(madeUpChildKey("1")))
+	if refusal != nil || answer.UsedUSD == 0 {
+		t.Fatalf("%+v, %+v", answer, refusal)
+	}
+	b.used("a", 1_000_000)
+	if _, changed := b.list(before.Next); len(changed.Keys) != 1 || changed.Keys[0].UsedUSD != 2*answer.UsedUSD {
+		t.Errorf("a poller sees %+v", changed.Keys)
+	}
+	b.flush(context.Background())
+	b.now = b.now.Add(keepFor - time.Minute)
+	b.boot()
+	if _, refused := b.ask(madeUpChildKey("1")); refusalCode(refused) != "child_key_ended" {
+		t.Errorf("%v", refused)
+	}
+	if _, refusal = b.PutChildKey(context.Background(), "k-agents", long, hashOfKey(madeUpChildKey("2"))); refusal == nil || refusal.Code != CodeIDReused {
+		t.Errorf("the id with another key: %+v", refusal)
+	}
+}
+
+func TestAPutIsKeptWhenItsCallerHangsUpAndTriedAgainWhenTheSyncFails(t *testing.T) {
+	b := newChildBench(t)
+	hungUp, hangUp := context.WithCancel(context.Background())
+	hangUp()
+	if _, refusal := b.PutChildKey(hungUp, "k-agents", Child{ID: "a", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("1"))); refusal != nil || problemCodes(b.Budgets) != "" {
+		t.Errorf("%+v, problems %q", refusal, problemCodes(b.Budgets))
+	}
+	b.client.syncErr = errors.New("disk trouble")
+	if _, refusal := b.PutChildKey(context.Background(), "k-agents", Child{ID: "b", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("2"))); refusal == nil || refusal.Code != CodeNotReady {
+		t.Errorf("%+v", refusal)
+	}
+	b.client.syncErr, b.client.sets = nil, nil
+	b.flush(context.Background())
+	if !slices.Contains(b.client.sets, storePrefix+childStoreKey("b")) || !slices.Contains(b.client.sets, storePrefix+childIndexKey) || problemCodes(b.Budgets) != "" {
+		t.Errorf("wrote %v, problems %q", b.client.sets, problemCodes(b.Budgets))
+	}
+}
+
+func TestChildrenInMemoryAreForgottenToo(t *testing.T) {
+	b := newChildBench(t)
+	b.Budgets = b.withoutItsFlusher(storeOn(nil))
+	b.SetClientKeys([]string{"k-agents"})
+	b.Apply(b.block("agents"))
+	b.mustPut("a", "1", nil)
+	b.now = b.now.Add(24*time.Hour + keepFor)
+	b.flush(context.Background())
+	if left := len(b.children.byID) + len(b.children.idOf); left != 0 {
+		t.Errorf("%d left", left)
+	}
+}
+
 func (b *childBench) damage(key string, raw []byte) {
 	b.t.Helper()
 	store := b.client.KVClient.(*kvstore.BoltStore)
