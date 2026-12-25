@@ -165,13 +165,11 @@ func TestARouteGoesOnWhenItsFirstLoginIsOnHold(t *testing.T) {
 		files.env = []string{"SSL_CERT_FILE=" + fake.certFile}
 		files.edit(t, strings.Replace(claudeKeysPart, "UPSTREAM", upstream, 1), "")
 		files.addLogin(t, "claude", "anna@example.com", fake.proxyURL, false)
-		heldSince := func() string {
+		heldSince := func(g *gateway) string {
 			t.Helper()
-			login := files.readLogin(t, claudeLogin)
-			if ojson.GetBytes(login, "given_up.reason").String() != "account_on_hold" {
-				t.Fatalf("%s", login)
-			}
-			return ojson.GetBytes(login, "given_up.since").String()
+			noted := func() ojson.Result { return ojson.GetBytes(files.readLogin(t, claudeLogin), "given_up") }
+			eventually(t, "it is noted", func() bool { return noted().Get("reason").String() == "account_on_hold" }, g.log.String)
+			return noted().Get("since").String()
 		}
 		served := func(g *gateway) {
 			t.Helper()
@@ -188,12 +186,12 @@ func TestARouteGoesOnWhenItsFirstLoginIsOnHold(t *testing.T) {
 			return ojson.GetBytes(files.readLogin(t, claudeLogin), "disabled").Bool()
 		}, g.log.String)
 		served(g)
-		since := heldSince()
+		since := heldSince(g)
 		g.end(syscall.SIGTERM)
 
 		g = files.startServing(t, "house-model", "gpt-6.2-sol")
 		served(g)
-		if after := heldSince(); after != since || since == "" {
+		if after := heldSince(g); after != since || since == "" {
 			t.Errorf("held since %q, after a restart since %q", since, after)
 		}
 		g.end(syscall.SIGTERM)

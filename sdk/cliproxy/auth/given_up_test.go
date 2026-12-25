@@ -435,19 +435,24 @@ func TestANoteOutlivesAnUpdateThatDidNotKnowIt(t *testing.T) {
 	}
 }
 
-func TestASaveThatHasToMakeWayWritesNothing(t *testing.T) {
+func TestASaveThatHasToMakeWayWritesNothingAndGoesAgain(t *testing.T) {
 	file := madeUpLogin("claude", nil)
 	file.onDisk(t, func(map[string]any) {})
 	m, id := file.loaded(t), file.saved.ID
 	m.change(t, id, refusedForGood)
-	read := readAuthSnapshotFileFunc
+	read, reads := readAuthSnapshotFileFunc, 0
 	defer func() { readAuthSnapshotFileFunc = read }()
 	readAuthSnapshotFileFunc = func(path string) ([]byte, error) {
-		m.metadataPersistPreempt(id).cancel()
+		if reads++; reads < 3 {
+			m.metadataPersistPreempt(id).cancel()
+		}
+		if file.saves != 0 {
+			t.Error("saved before it made way")
+		}
 		return read(path)
 	}
-	if _, needed := m.LoginNeedsSignInSince(id); !needed || file.saves != 0 {
-		t.Errorf("needed %t, saved %d times", needed, file.saves)
+	if _, needed := m.LoginNeedsSignInSince(id); !needed || reads != 3 || file.saves != 1 {
+		t.Errorf("needed %t, tried %d times, saved %d times", needed, reads, file.saves)
 	}
 }
 
@@ -709,5 +714,27 @@ func TestARemovedLoginTakesItsNoteAlong(t *testing.T) {
 				t.Error("the note stays")
 			}
 		})
+	}
+}
+
+func TestAHoldSavedWhileItsNoteLooksForItIsNoted(t *testing.T) {
+	file := madeUpLogin("claude", nil)
+	file.onDisk(t, func(map[string]any) {})
+	m, id := file.loaded(t), file.saved.ID
+	m.change(t, id, heldByAnthropic)
+	onHold, _ := m.GetByID(id)
+	onHold.Metadata["disabled"] = true
+	read, reads := readAuthSnapshotFileFunc, 0
+	defer func() { readAuthSnapshotFileFunc = read }()
+	readAuthSnapshotFileFunc = func(path string) ([]byte, error) {
+		before, err := read(path)
+		if reads++; reads == 1 {
+			writeLogin(t, path, onHold.Metadata)
+			m.LoginHeldByProvider(id)
+		}
+		return before, err
+	}
+	if _, _, held := m.LoginHeldByProvider(id); !held || reads != 2 || file.saves != 1 {
+		t.Errorf("held %t, read %d times, saved %d times", held, reads, file.saves)
 	}
 }

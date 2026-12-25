@@ -137,40 +137,55 @@ func (m *Manager) noteGivingUpLocked(authID string, now time.Time) (note givenUp
 func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.Time) givenUpNote {
 	m.mu.Lock()
 	note, isSaved := m.noteGivingUpLocked(authID, now)
-	isMine := !isSaved && !m.savingGivenUp[authID]
-	if isMine {
-		if m.savingGivenUp == nil {
-			m.savingGivenUp = map[string]bool{}
-		}
-		m.savingGivenUp[authID] = true
+	_, isSaving := m.askedToSaveGivenUp[authID]
+	if !isSaved {
+		m.askToSaveGivenUpLocked(authID)
 	}
 	m.mu.Unlock()
-	for tried := note; isMine; {
-		m.saveGivingUp(ctx, authID, now)
-		m.mu.Lock()
-		wanted, isSaved := m.noteGivingUpLocked(authID, now)
-		if isSaved || wanted == tried {
-			delete(m.savingGivenUp, authID)
-			isMine = false
+	if isSaved || isSaving {
+		return note
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for m.takeAskedSave(authID) {
+		saving, stop := context.WithCancel(withMetadataPersistContext(WithoutSkipPersist(context.WithoutCancel(ctx))))
+		m.saveGivingUp(saving, stop, authID, now)
+		if hadToMakeWay := saving.Err() != nil; hadToMakeWay {
+			m.mu.Lock()
+			m.askToSaveGivenUpLocked(authID)
+			m.mu.Unlock()
 		}
-		m.mu.Unlock()
-		tried = wanted
+		stop()
 	}
 	return note
 }
 
-func (m *Manager) saveGivingUp(ctx context.Context, authID string, now time.Time) {
-	if ctx == nil {
-		ctx = context.Background()
+func (m *Manager) askToSaveGivenUpLocked(authID string) {
+	if m.askedToSaveGivenUp == nil {
+		m.askedToSaveGivenUp = map[string]bool{}
 	}
-	saving, stop := context.WithCancel(withMetadataPersistContext(WithoutSkipPersist(context.WithoutCancel(ctx))))
-	defer stop()
-	releaseMutation, err := m.lockAuthMutationWithPersistCancel(saving, authID, stop)
+	m.askedToSaveGivenUp[authID] = true
+}
+
+func (m *Manager) takeAskedSave(authID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.askedToSaveGivenUp[authID] {
+		delete(m.askedToSaveGivenUp, authID)
+		return false
+	}
+	m.askedToSaveGivenUp[authID] = false
+	return true
+}
+
+func (m *Manager) saveGivingUp(saving context.Context, makeWay context.CancelFunc, authID string, now time.Time) {
+	releaseMutation, err := m.lockAuthMutationWithPersistCancel(saving, authID, makeWay)
 	if err != nil {
 		return
 	}
 	defer releaseMutation()
-	releaseSaveGate, ok := m.acquireMetadataSaveGate(saving, stop)
+	releaseSaveGate, ok := m.acquireMetadataSaveGate(saving, makeWay)
 	if !ok {
 		return
 	}
