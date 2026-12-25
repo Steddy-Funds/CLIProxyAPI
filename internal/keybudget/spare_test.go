@@ -421,3 +421,15 @@ func TestTheForecast(t *testing.T) {
 		t.Errorf("expected though the swarm uses more than its pace: %+v", item)
 	}
 }
+
+func TestTwoSpellsNeverShareATime(t *testing.T) {
+	b := newSpareBench(t)
+	b.fill(open, noon)
+	first := *b.status(noon).Since
+	b.fill(0, noon.Add(time.Minute))
+	clockSetBack := noon
+	b.fill(open, clockSetBack)
+	if second := b.status(noon); !second.Open || !second.Since.After(first) {
+		t.Errorf("the second spell: %+v, the first since %v", second, first)
+	}
+}

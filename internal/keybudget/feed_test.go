@@ -128,12 +128,18 @@ func TestEventsWaitForTheDisk(t *testing.T) {
 	if len(b.page("", 10).Events) != 0 {
 		t.Error("shown though a restart would take it back")
 	}
+	b.store.failSave = nil
+	b.flush()
+	if kept := b.page("", 10).Events; len(kept) != 1 || kept[0].Reason != "worked" {
+		t.Errorf("after the disk is back: %+v", kept)
+	}
+	b.store.failSave = errors.New("disk full")
 	for range 3 * maxWaitingForDisk {
 		b.feed.Add(Event{Kind: EventRedemption, Reason: "failed"})
 	}
 	b.store.failSave = nil
 	b.flush()
-	if got := len(b.page("", 5000).Events); got != maxWaitingForDisk {
+	if got := len(b.page("", 5000).Events); got != 1+maxWaitingForDisk {
 		t.Errorf("%d events", got)
 	}
 

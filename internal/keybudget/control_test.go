@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -17,11 +18,13 @@ import (
 )
 
 type diskStore struct {
-	mu           sync.Mutex
-	disk, queued map[string][]byte
-	failSave     error
-	failLoad     error
-	beforeSave   func(key string)
+	mu               sync.Mutex
+	disk, queued     map[string][]byte
+	failSave         error
+	failLoad         error
+	beforeSave       func(key string)
+	beforeLoad       func(key string)
+	failsAfterSaving error
 }
 
 func newDiskStore() *diskStore {
@@ -29,6 +32,9 @@ func newDiskStore() *diskStore {
 }
 
 func (s *diskStore) Load(key string, into any) (bool, error) {
+	if s.beforeLoad != nil {
+		s.beforeLoad(key)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failLoad != nil {
@@ -72,7 +78,7 @@ func (s *diskStore) SaveNow(ctx context.Context, key string, value any, _ time.D
 	}
 	delete(s.queued, key)
 	s.disk[key] = data
-	return nil
+	return s.failsAfterSaving
 }
 
 func (s *diskStore) batch() {
@@ -847,4 +853,55 @@ func TestReadersDontWaitForTheDisk(t *testing.T) {
 		<-answered
 	}
 	b.must(extra(100, 60), noon)
+}
+
+func TestAChangeWaitsForTheOneBeingSaved(t *testing.T) {
+	b := newBench(t)
+	second := make(chan *APIError, 1)
+	b.store.beforeSave = func(string) {
+		b.store.beforeSave = nil
+		go func() {
+			request := extra(200, 60)
+			request.ID, request.Reason, request.Thread = "second", "r", "t"
+			_, refusal := b.c.Change(context.Background(), "manager", request, noon)
+			second <- refusal
+		}()
+		for range 100_000 {
+			if len(second) > 0 {
+				break
+			}
+			runtime.Gosched()
+		}
+	}
+	b.must(extra(200, 60), noon)
+	if refusal := <-second; refusal == nil || refusal.Code != CodeOverDailyUSD {
+		t.Errorf("the second took what the first was being saved for: %+v", refusal)
+	}
+	if got := b.c.ExtraUSD(noon); got != 200 {
+		t.Errorf("granted: %v", got)
+	}
+}
+
+func TestARefusedChangeThatReachedTheDiskIsTakenBack(t *testing.T) {
+	b := newBench(t)
+	b.store.failsAfterSaving = errors.New("no answer from the disk")
+	b.refused(limitsOff(60), noon, CodeNotReady)
+	b.store.failsAfterSaving = nil
+	b.store.batch()
+	b.restart(noon)
+	if !b.c.LimitsOn(noon) {
+		t.Error("a change that was refused is in force after a restart")
+	}
+}
+
+func TestAKeyThatLosesControlWhileItAsksChangesNothing(t *testing.T) {
+	b := newBench(t)
+	b.store.beforeLoad = func(key string) {
+		if strings.HasPrefix(key, changeKey) {
+			demoted := budgetBlock()
+			demoted.Keys[len(demoted.Keys)-1].Mode = config.KeyBudgetModeFree
+			b.c.Apply(demoted, noon)
+		}
+	}
+	b.refused(limitsOff(60), noon, CodeNotManager)
 }
