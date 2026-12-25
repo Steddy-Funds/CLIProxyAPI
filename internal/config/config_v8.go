@@ -776,7 +776,7 @@ func IsV8ConfigLayout(root *yaml.Node) bool {
 }
 
 func v8AllowedRoots() map[string]bool {
-	allowed := map[string]bool{"models": true, "config-version": true, "api-keys": true, "plugins": true, "quota-exceeded": true, "model-routing": true, "client": true}
+	allowed := map[string]bool{"models": true, "config-version": true, "api-keys": true, "plugins": true, "quota-exceeded": true, "model-routing": true, "client": true, keyBudgetsSection: true}
 	for _, path := range v8Paths {
 		section, _, _ := strings.Cut(path.current, ".")
 		allowed[section] = true
@@ -1232,6 +1232,10 @@ func ValidateV8Config(data []byte) error {
 	}
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return errKVStore
+	}
+	// Loading a file tolerates a wrong block, saving one doesn't.
+	if errKeyBudgets := cfg.KeyBudgets.Validate(); errKeyBudgets != nil {
+		return errKeyBudgets
 	}
 	return nil
 }
