@@ -369,7 +369,7 @@ func (r *Redeemer) claim(ctx context.Context, access RedeemableLogin, login Logi
 }
 
 func (r *Redeemer) publish(index string, after claudeReading, at time.Time) {
-	at = at.UTC().Truncate(time.Second)
+	at = at.UTC()
 	r.replaceLevels(func(last []LoginLevels) []LoginLevels {
 		levels := slices.Clone(last)
 		for i := range levels {
@@ -624,6 +624,7 @@ type loadedRedemptions struct {
 var (
 	errStoreSilent = errors.New("the store doesn't answer")
 	errStoreBroke  = errors.New("the store broke down")
+	errStoreNewer  = errors.New("another version wrote them")
 )
 
 func (r *Redeemer) loadLocked(now time.Time) error {
@@ -677,7 +678,11 @@ func loadRedemptions(store Store, today time.Time, answer chan<- loadedRedemptio
 	var attempts []redemption
 	for days := -attemptsReadBefore; days <= attemptsReadAfter; days++ {
 		var saved savedRedemptions
-		if _, err := store.Load(redeemKey(today.AddDate(0, 0, days).Format(time.DateOnly)), &saved); err != nil {
+		found, err := store.Load(redeemKey(today.AddDate(0, 0, days).Format(time.DateOnly)), &saved)
+		if err == nil && found && saved.V != recordsVersion {
+			err = errStoreNewer
+		}
+		if err != nil {
 			read.err = err
 			return
 		}
@@ -691,7 +696,7 @@ func redeemKey(day string) string { return "redeem:" + day }
 func (r *Redeemer) saveLocked(ctx context.Context, attempts []redemption, day string) error {
 	ctx, cancel := context.WithTimeout(ctx, savingTimeout)
 	defer cancel()
-	saved := savedRedemptions{V: 1}
+	saved := savedRedemptions{V: recordsVersion}
 	for _, attempt := range attempts {
 		if attempt.Day == day {
 			saved.Attempts = append(saved.Attempts, attempt)
