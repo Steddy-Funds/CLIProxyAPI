@@ -90,6 +90,7 @@ type ProviderStatus struct {
 	PaceUSDPerHour *float64      `json:"pace_usd_per_hour"`
 	Pot            *Pot          `json:"pot"`
 	Spare          *Spare        `json:"spare"`
+	Week           WeekLeft      `json:"week"`
 	Logins         []LoginStatus `json:"logins,omitzero"`
 }
 

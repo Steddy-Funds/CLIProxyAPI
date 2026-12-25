@@ -39,9 +39,12 @@ type loginState struct {
 
 var wholeLoginWindows = []string{keybudget.Window5h, keybudget.Window7d}
 
+const geminiScope = ":gemini"
+
 type meters struct {
 	login      string
 	windows    map[string]windowState
+	gemini     []keybudget.Level
 	observedAt time.Time
 	refilledAt time.Time
 }
@@ -71,12 +74,22 @@ func (m meters) with(rec Record) meters {
 			windows[name] = last
 		}
 	}
-	m.windows, m.observedAt = windows, rec.ObservedAt
+	m.windows, m.gemini, m.observedAt = windows, geminiLevels(rec), rec.ObservedAt
 	return m
 }
 
+func geminiLevels(rec Record) (levels []keybudget.Level) {
+	for _, length := range wholeLoginWindows {
+		at := slices.IndexFunc(rec.Windows, func(window Window) bool { return window.Name == length+geminiScope })
+		if at >= 0 {
+			levels = append(levels, keybudget.Level{Window: length, Used: rec.Windows[at].UsedPercent, ResetsAt: rec.Windows[at].ResetsAt})
+		}
+	}
+	return levels
+}
+
 func (m meters) fill(login *keybudget.LoginLevels) {
-	login.ReadAt, login.RefilledAt = m.observedAt, m.refilledAt
+	login.ReadAt, login.RefilledAt, login.GeminiLevels = m.observedAt, m.refilledAt, m.gemini
 	for _, name := range wholeLoginWindows {
 		if window, known := m.windows[name]; known {
 			login.Levels = append(login.Levels, keybudget.Level{Window: name, Used: window.used, ResetsAt: window.resetsAt})

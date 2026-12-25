@@ -21,6 +21,8 @@ type LoginLevels struct {
 	Levels     []Level
 	RefilledAt time.Time
 
+	GeminiLevels []Level
+
 	FreeResetsKnown bool
 	FreeResets      int
 	FreeUntil       time.Time

@@ -39,7 +39,7 @@ func (b *Budgets) Report(caller string) any {
 		USDBasis:       USDBasis,
 		PricesAt:       At(b.ledger.PricesAt()),
 		UnpricedModels: b.ledger.Unpriced(week),
-		Providers:      b.providerReports(current, readings, lastWeek, parts.Rates, manager),
+		Providers:      b.providerReports(current, readings, lastWeek, parts.Rates, manager, now),
 		Events:         []Event{},
 		Next:           "0",
 		Problems:       b.problems.list(),
@@ -139,7 +139,7 @@ func byProvider(today, week map[string]Spend) map[string]ProviderUsage {
 	return usage
 }
 
-func (b *Budgets) providerReports(current *state, readings []LoginLevels, used map[string]map[string]Spend, rates Rates, manager bool) []ProviderStatus {
+func (b *Budgets) providerReports(current *state, readings []LoginLevels, used map[string]map[string]Spend, rates Rates, manager bool, now time.Time) []ProviderStatus {
 	logins := map[string][]LoginStatus{}
 	for _, providers := range used {
 		for provider := range providers {
@@ -162,7 +162,7 @@ func (b *Budgets) providerReports(current *state, readings []LoginLevels, used m
 	slices.Sort(names)
 	reports := make([]ProviderStatus, 0, len(names))
 	for _, provider := range names {
-		report := ProviderStatus{Provider: provider, ErrorCheck: errorCheck(rates, provider), RatesSince: At(current.block.RatesCountFrom(provider))}
+		report := ProviderStatus{Provider: provider, ErrorCheck: errorCheck(rates, provider), RatesSince: At(current.block.RatesCountFrom(provider)), Week: b.weekLeft(provider, readings, now)}
 		if manager {
 			report.Logins = logins[provider]
 			if report.Logins == nil {
