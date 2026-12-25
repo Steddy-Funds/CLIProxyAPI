@@ -256,9 +256,7 @@ func (m *Manager) admitToBudget(ctx context.Context, providers []string) (contex
 	if denied != nil {
 		return ctx, View{}, denied
 	}
-	if turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn); ok {
-		turn.reserve(view)
-	}
+	reserveForTheTurnOf(ctx, view)
 	return context.WithValue(ctx, budgetViewContextKey{}, &view), view, nil
 }
 

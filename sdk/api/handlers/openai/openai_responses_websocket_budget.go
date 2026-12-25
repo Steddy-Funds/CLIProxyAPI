@@ -14,10 +14,11 @@ func (h *OpenAIResponsesAPIHandler) admitNextResponsesWebsocketTurn(ctx context.
 			return nil, err
 		}
 	}
+	admit := h.AuthManager.AdmitNextTurn
 	if ojson.GetBytes(payload, "type").String() == "response.steer" {
-		coreauth.ThisTurnSteers(ctx)
+		admit = h.AuthManager.AdmitSteer
 	}
-	err = h.AuthManager.AdmitNextTurn(ctx, turn)
+	err = admit(ctx, turn)
 	if frame, refused := coreauth.GatewayRefusalFrame(err); refused {
 		return frame, nil
 	}

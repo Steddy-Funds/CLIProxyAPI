@@ -236,7 +236,7 @@ func (m *Manager) reportingStreamFailures(ctx context.Context, view View, steps 
 	return context.WithValue(ctx, streamFailureContextKey{}, func(err error) {
 		current := view
 		if turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn); ok {
-			current = turn.current()
+			current = turn.turns.reservationOfTheLatest()
 		}
 		current.ReportFailure(m.usedUpOr(ctx, current, err, steps, whatSelectionNeeds), time.Now())
 	})

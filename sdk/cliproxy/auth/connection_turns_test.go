@@ -2,11 +2,14 @@ package auth
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func TestEachTurnOfAConnectionEndsItsOwnCall(t *testing.T) {
+func TestEachTurnOfAConnectionEndsItsOwnCallAndReservation(t *testing.T) {
 	for name, test := range map[string]struct{ events, underWay string }{
 		"one after another":                         {"create started ended create started ended", ""},
 		"the second waits behind the first":         {"create started create ended", "2"},
@@ -38,20 +41,19 @@ func TestEachTurnOfAConnectionEndsItsOwnCall(t *testing.T) {
 		"a turn admitted while the connection ends": {"create started close create", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			turns, underWay := &childTurns{}, map[int]bool{}
+			turns, underWay, reserved := &connectionTurns{}, map[int]bool{}, map[int]bool{}
 			var admitted int
 			for _, event := range strings.Fields(test.events) {
 				switch event {
 				case "create", "steer", "create-unsent", "steer-unsent":
 					admitted++
 					number := admitted
-					underWay[number] = true
-					ctx, call := WithChildCall(context.Background(), "child-1")
+					underWay[number], reserved[number] = true, true
+					_, call := WithChildCall(context.Background(), "child-1")
 					call.end = func() { delete(underWay, number) }
-					if strings.HasPrefix(event, "steer") {
-						ThisTurnSteers(ctx)
-					}
-					turns.admitted(call)
+					turn := &admittedTurn{child: call, steers: strings.HasPrefix(event, "steer")}
+					turn.reserve(NewView(nil, func() { delete(reserved, number) }))
+					turns.admitted(turn)
 					if !strings.HasSuffix(event, "-unsent") {
 						turns.Sent()
 					}
@@ -77,24 +79,20 @@ func TestEachTurnOfAConnectionEndsItsOwnCall(t *testing.T) {
 					turns.close()
 				}
 			}
-			var left []string
-			for number := 1; number <= admitted; number++ {
-				if underWay[number] {
-					left = append(left, string(rune('0'+number)))
+			for what, left := range map[string]map[int]bool{"under way": underWay, "reserved": reserved} {
+				if got := strings.Trim(fmt.Sprint(slices.Sorted(maps.Keys(left))), "[]"); got != test.underWay {
+					t.Errorf("%s %q, want %q", what, got, test.underWay)
 				}
-			}
-			if got := strings.Join(left, " "); got != test.underWay {
-				t.Errorf("under way %q, want %q", got, test.underWay)
 			}
 		})
 	}
 }
 
 func TestAResponseReportsItsUseToTheCallItRunsOn(t *testing.T) {
-	turns := &childTurns{}
+	turns := &connectionTurns{}
 	for range 2 {
 		_, call := WithChildCall(t.Context(), "child-1")
-		turns.admitted(call)
+		turns.admitted(&admittedTurn{child: call})
 		turns.Sent()
 		if turn := turns.Started(t.Context()); childCallFrom(turn) != call {
 			t.Error("the response doesn't run on the call it was admitted as")
@@ -102,5 +100,35 @@ func TestAResponseReportsItsUseToTheCallItRunsOn(t *testing.T) {
 	}
 	if turn := turns.Started(t.Context()); childCallFrom(turn) != nil {
 		t.Error("a response nobody admitted runs on another one's call")
+	}
+}
+
+func TestAReservationMadeAgainForTheSameTurnTakesTheFirstOnesPlace(t *testing.T) {
+	var ended []string
+	reservation := func(name string) View { return NewView(nil, func() { ended = append(ended, name) }) }
+	turn := &admittedTurn{}
+	first := reservation("first")
+	turn.reserve(first)
+	turn.reserve(first)
+	if len(ended) != 0 {
+		t.Errorf("ended %v by reserving the same again", ended)
+	}
+	turn.reserve(reservation("second"))
+	if !slices.Equal(ended, []string{"first"}) {
+		t.Errorf("ended %v once the turn asks again", ended)
+	}
+	turn.end()
+	turn.reserve(reservation("too late"))
+	if !slices.Equal(ended, []string{"first", "second", "too late"}) {
+		t.Errorf("ended %v after the turn", ended)
+	}
+}
+
+func TestAConnectionWithoutAChildRunsItsResponsesOnItsOwnContext(t *testing.T) {
+	turns := &connectionTurns{}
+	turns.admitted(&admittedTurn{})
+	turns.Sent()
+	if turn := turns.Started(t.Context()); turn != t.Context() {
+		t.Error("the response of a key without a child doesn't run on the connection's context")
 	}
 }
