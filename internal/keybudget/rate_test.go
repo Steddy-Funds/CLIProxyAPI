@@ -629,18 +629,22 @@ func TestTheWorthChangesOverByTheClockThatEndsTheAnnouncement(t *testing.T) {
 	r := newRig(m)
 	r.poll()
 	r.elevenPoints(m, 57)
+	r.use(m, 0, 10)
+	r.poll()
 	date := r.now.Add(time.Hour)
 	r.since = date
 	for _, tc := range []struct {
-		at     time.Duration
-		ahead  bool
-		worth  float64
-		blocks int
-	}{{-time.Second, true, 57, 1}, {0, false, 28, 0}, {time.Second, false, 28, 0}} {
+		at      time.Duration
+		ahead   bool
+		worth   float64
+		blocks  int
+		outside int
+	}{{-time.Second, true, 57, 2, 1}, {0, false, 28, 0, 0}, {time.Second, false, 28, 0, 0}} {
 		r.now = date.Add(tc.at)
 		_, _, ahead := r.book.ChangeAhead("claude", r.now)
-		if got, check := r.rate(t, m), r.book.Check("claude"); ahead != tc.ahead || !near(got, tc.worth, 0.01) || check.Blocks != tc.blocks {
-			t.Errorf("%s from the date, with no reading since: ahead %v, worth %v, check %+v", tc.at, ahead, got, check)
+		got, check, outside := r.rate(t, m), r.book.Check("claude"), r.book.OutsideUse("a")
+		if ahead != tc.ahead || !near(got, tc.worth, 0.01) || check.Blocks != tc.blocks || outside != tc.outside {
+			t.Errorf("%s from the date, with no reading since: ahead %v, worth %v, use outside %d, check %+v", tc.at, ahead, got, outside, check)
 		}
 	}
 }

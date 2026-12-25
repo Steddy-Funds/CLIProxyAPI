@@ -84,7 +84,8 @@ Until then nothing changes. From then on nothing learned earlier counts, neither
 starts as it would without a history. The check counts from zero, and a provider that
 enforces goes on enforcing meanwhile. For Codex, which has no start value, that means no
 holds and no pace until one login has used 10 percent. A moment in the past works too: what
-the logins taught after it stays. What it drops doesn't come back when the setting goes.
+the logins taught after it stays. What it drops doesn't come back when the setting goes,
+or is moved to an earlier moment: only a later one counts again.
 `providers[].rates_since` shows it. A gateway from before this setting refuses the whole
 block, so take it out before you go back to one.
 
