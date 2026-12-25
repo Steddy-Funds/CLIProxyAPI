@@ -3,8 +3,6 @@ package auth
 import (
 	"cmp"
 	"context"
-	"maps"
-	"reflect"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -20,12 +18,17 @@ const (
 )
 
 const (
-	givenUpKey        = "given_up"
-	givenUpReasonKey  = "reason"
-	givenUpSinceKey   = "since"
-	givenUpGrantKey   = "grant"
-	givenUpUnsavedKey = "unsaved"
+	givenUpKey       = "given_up"
+	givenUpReasonKey = "reason"
+	givenUpSinceKey  = "since"
+	givenUpGrantKey  = "grant"
 )
+
+type givenUpNote struct {
+	reason givenUpReason
+	since  time.Time
+	grant  string
+}
 
 func (m *Manager) LoginNeedsSignInSince(authID string) (since time.Time, needed bool) {
 	reason, since := m.givenUpSince(authID)
@@ -47,21 +50,8 @@ func (m *Manager) givenUpSince(authID string) (givenUpReason, time.Time) {
 	if m == nil {
 		return "", time.Time{}
 	}
-	now := time.Now()
-	m.rememberGivingUp(context.Background(), authID, now)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	auth := m.auths[authID]
-	reason := whyGivenUp(auth, now)
-	if reason == "" {
-		return "", time.Time{}
-	}
-	if !noteTells(auth, reason) {
-		noteGivingUp(auth, reason, now)
-		markNoteUnsaved(auth)
-	}
-	_, since := givenUpNote(auth)
-	return reason, since
+	note := m.rememberGivingUp(context.Background(), authID, time.Now())
+	return note.reason, note.since
 }
 
 func whyGivenUp(auth *Auth, now time.Time) givenUpReason {
@@ -75,7 +65,7 @@ func whyGivenUp(auth *Auth, now time.Time) givenUpReason {
 }
 
 func isSignInStillNeeded(auth *Auth) bool {
-	return isLogin(auth) && noteTells(auth, signInNeeded) && grantInUse(auth) != ""
+	return isLogin(auth) && grantInUse(auth) != "" && savedNote(auth).isAbout(signInNeeded, grantInUse(auth))
 }
 
 func isLogin(auth *Auth) bool {
@@ -83,15 +73,24 @@ func isLogin(auth *Auth) bool {
 }
 
 func whyGivenUpNow(auth *Auth, now time.Time) givenUpReason {
-	switch {
-	case !isLogin(auth):
+	if !isLogin(auth) {
 		return ""
+	}
+	if reason := whyHeld(auth); reason != "" {
+		return reason
+	}
+	if !isAuthDisabled(auth) && isSignInRefused(auth, now) {
+		return signInNeeded
+	}
+	return ""
+}
+
+func whyHeld(auth *Auth) givenUpReason {
+	switch {
 	case hasClaudeAccountOnHoldDisabled(auth):
 		return accountOnHold
 	case hasAntigravityTOSViolation(auth):
 		return againstTerms
-	case !isAuthDisabled(auth) && isSignInRefused(auth, now):
-		return signInNeeded
 	}
 	return ""
 }
@@ -100,15 +99,69 @@ func isSignInRefused(auth *Auth, now time.Time) bool {
 	return hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn && !auth.HasValidAccessToken(now)
 }
 
-func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.Time) {
+func (m *Manager) noteResult(ctx context.Context, auth *Auth, served bool, now time.Time) {
+	if served && !isAuthDisabled(auth) && !isSignInRefused(auth, now) {
+		delete(auth.Metadata, givenUpKey)
+		delete(m.givenUp, auth.ID)
+		return
+	}
+	if _, isSaved := m.noteGivingUpLocked(auth.ID, now); !isSaved {
+		go m.rememberGivingUp(ctx, auth.ID, now)
+	}
+}
+
+func (m *Manager) noteGivingUpLocked(authID string, now time.Time) (note givenUpNote, isSaved bool) {
+	auth := m.auths[authID]
+	reason := whyGivenUp(auth, now)
+	if reason == "" && isSignInStillNeeded(auth) {
+		return givenUpNote{}, true
+	}
+	if reason == "" {
+		delete(m.givenUp, authID)
+		return givenUpNote{}, !hasSavedNote(auth)
+	}
+	note = givenUpNote{reason, now.UTC().Truncate(time.Second), grantInUse(auth)}
+	saved := savedNote(auth)
+	for _, known := range []givenUpNote{saved, m.givenUp[authID]} {
+		if known.isAbout(reason, note.grant) {
+			note.since = known.since
+		}
+	}
+	if m.givenUp == nil {
+		m.givenUp = map[string]givenUpNote{}
+	}
+	m.givenUp[authID] = note
+	return note, saved == note
+}
+
+func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.Time) givenUpNote {
+	m.mu.Lock()
+	note, isSaved := m.noteGivingUpLocked(authID, now)
+	isMine := !isSaved && !m.savingGivenUp[authID]
+	if isMine {
+		if m.savingGivenUp == nil {
+			m.savingGivenUp = map[string]bool{}
+		}
+		m.savingGivenUp[authID] = true
+	}
+	m.mu.Unlock()
+	for tried := note; isMine; {
+		m.saveGivingUp(ctx, authID, now)
+		m.mu.Lock()
+		wanted, isSaved := m.noteGivingUpLocked(authID, now)
+		if isSaved || wanted == tried {
+			delete(m.savingGivenUp, authID)
+			isMine = false
+		}
+		m.mu.Unlock()
+		tried = wanted
+	}
+	return note
+}
+
+func (m *Manager) saveGivingUp(ctx context.Context, authID string, now time.Time) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	m.mu.RLock()
-	remembered := isNoteUpToDate(m.auths[authID], now)
-	m.mu.RUnlock()
-	if remembered {
-		return
 	}
 	saving, stop := context.WithCancel(withMetadataPersistContext(WithoutSkipPersist(context.WithoutCancel(ctx))))
 	defer stop()
@@ -122,138 +175,98 @@ func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.
 		return
 	}
 	defer releaseSaveGate()
-	m.mu.RLock()
-	loaded := m.auths[authID].Clone()
-	m.mu.RUnlock()
-	if isNoteUpToDate(loaded, now) || isFileChangedSinceLoaded(loaded) {
+	m.mu.Lock()
+	note, isSaved := m.noteGivingUpLocked(authID, now)
+	auth := m.auths[authID].Clone()
+	m.mu.Unlock()
+	if isSaved {
+		return
+	}
+	inFile, ok := asItsFileHasIt(auth, note.reason)
+	if !ok || saving.Err() != nil {
+		return
+	}
+	putNote(inFile, note)
+	if err := m.persist(saving, inFile); err != nil {
+		if saving.Err() == nil {
+			log.WithField("auth_index", auth.Index).Warn("key budgets: why a login was given up couldn't be saved yet, so a restart now forgets since when")
+		}
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	auth := m.auths[authID]
-	if isNoteUpToDate(auth, now) {
-		return
-	}
-	if err := m.persistLocked(saving, auth); err != nil && saving.Err() == nil {
-		log.WithField("auth_index", auth.Index).Warn("key budgets: why a login was given up couldn't be saved yet, so a restart now forgets since when")
+	if live := m.auths[authID]; live != nil && live.Metadata != nil && live.RegistrationEpoch == auth.RegistrationEpoch {
+		putNote(live, note)
 	}
 }
 
-func isFileChangedSinceLoaded(auth *Auth) bool {
+func asItsFileHasIt(auth *Auth, reason givenUpReason) (*Auth, bool) {
 	path := auth.Attributes[AttributePath]
+	isNotInAFileYet := path == "" && auth.Storage != nil
+	if isNotInAFileYet || auth.CodexRefreshPatch.Pending() {
+		return nil, false
+	}
+	inFile := auth.Clone()
+	inFile.Storage, inFile.CodexRefreshPatch = nil, nil
 	if path == "" {
-		return false
+		return inFile, true
 	}
-	onDisk, err := readAuthSnapshotFileFunc(path)
+	content, err := readAuthSnapshotFileFunc(path)
 	if err != nil {
-		return true
+		return nil, false
 	}
-	auth.Metadata["disabled"] = auth.Disabled
-	inMemory, err := json.Marshal(auth.Metadata)
-	if err != nil {
-		return true
+	inFile.Metadata = nil
+	if json.Unmarshal(content, &inFile.Metadata) != nil || inFile.Metadata == nil {
+		return nil, false
 	}
-	saved, loaded := map[string]any{"disabled": false}, map[string]any{}
-	if json.Unmarshal(onDisk, &saved) != nil || json.Unmarshal(inMemory, &loaded) != nil {
-		return true
+	inFile.Disabled, _ = ParseCredentialBool(inFile.Metadata["disabled"])
+	var hold givenUpReason
+	if inFile.Disabled {
+		hold = whyHeld(&Auth{Provider: inFile.Provider, Disabled: true, Metadata: inFile.Metadata})
 	}
-	NormalizeCredentialMetadata(saved)
-	NormalizeCredentialMetadata(loaded)
-	delete(saved, givenUpKey)
-	for key, value := range saved {
-		if !reflect.DeepEqual(value, loaded[key]) {
-			return true
-		}
-	}
-	return false
+	isSameHold := hold == reason || hold == "" && reason == signInNeeded
+	isSameLogin := grantInUse(inFile) == grantInUse(auth) && !secretGrantChanged(auth, inFile)
+	return inFile, isSameHold && isSameLogin
 }
 
-func isNoteUpToDate(auth *Auth, now time.Time) bool {
-	if auth == nil || auth.Metadata == nil {
-		return true
-	}
-	reason := whyGivenUpNow(auth, now)
-	if _, noted := auth.Metadata[givenUpKey]; !noted {
-		return reason == ""
-	}
-	if isNoteUnsaved(auth) {
-		return false
-	}
-	if reason == "" {
-		return isSignInStillNeeded(auth)
-	}
-	return noteTells(auth, reason)
+func (n givenUpNote) isAbout(reason givenUpReason, grant string) bool {
+	return n.reason == reason && n.grant == grant && !n.since.IsZero()
 }
 
-func updateGivenUpNote(ctx context.Context, auth *Auth, now time.Time) {
-	if shouldSkipPersist(ctx) || isNoteUpToDate(auth, now) {
-		return
-	}
-	reason := whyGivenUpNow(auth, now)
-	if reason == "" && isSignInStillNeeded(auth) {
-		reason = signInNeeded
-	}
-	if reason == "" {
+func putNote(auth *Auth, note givenUpNote) {
+	if note.reason == "" {
 		delete(auth.Metadata, givenUpKey)
 		return
 	}
-	noteGivingUp(auth, reason, now)
-}
-
-func noteGivingUp(auth *Auth, reason givenUpReason, now time.Time) {
-	since := now
-	if noteTells(auth, reason) {
-		_, since = givenUpNote(auth)
-	}
-	note := map[string]any{givenUpReasonKey: string(reason), givenUpSinceKey: since.UTC().Format(time.RFC3339)}
-	if reason == signInNeeded {
-		note[givenUpGrantKey] = grantInUse(auth)
-	}
-	auth.Metadata[givenUpKey] = note
-}
-
-func isNoteUnsaved(auth *Auth) bool {
-	note, _ := auth.Metadata[givenUpKey].(map[string]any)
-	return note[givenUpUnsavedKey] == true
-}
-
-func markNoteUnsaved(auth *Auth) {
-	if note, _ := auth.Metadata[givenUpKey].(map[string]any); note != nil {
-		note = maps.Clone(note)
-		note[givenUpUnsavedKey] = true
-		auth.Metadata[givenUpKey] = note
+	auth.Metadata[givenUpKey] = map[string]any{
+		givenUpReasonKey: string(note.reason), givenUpSinceKey: note.since.Format(time.RFC3339), givenUpGrantKey: note.grant,
 	}
 }
 
-func forgetRefusedSignIn(auth *Auth, now time.Time) {
-	if reason, _ := givenUpNote(auth); reason == signInNeeded && !isSignInRefused(auth, now) {
-		delete(auth.Metadata, givenUpKey)
+func hasSavedNote(auth *Auth) bool {
+	if auth == nil {
+		return false
 	}
+	_, saved := auth.Metadata[givenUpKey]
+	return saved
 }
 
-func noteTells(auth *Auth, reason givenUpReason) bool {
-	noted, since := givenUpNote(auth)
-	return noted == reason && !since.IsZero() && (reason != signInNeeded || noteText(auth, givenUpGrantKey) == grantInUse(auth))
-}
-
-func givenUpNote(auth *Auth) (givenUpReason, time.Time) {
-	since, err := time.Parse(time.RFC3339, noteText(auth, givenUpSinceKey))
+func savedNote(auth *Auth) givenUpNote {
+	saved, _ := auth.Metadata[givenUpKey].(map[string]any)
+	reason, _ := saved[givenUpReasonKey].(string)
+	sinceText, _ := saved[givenUpSinceKey].(string)
+	grant, _ := saved[givenUpGrantKey].(string)
+	since, err := time.Parse(time.RFC3339, sinceText)
 	if err != nil {
-		return "", time.Time{}
+		return givenUpNote{}
 	}
-	return givenUpReason(noteText(auth, givenUpReasonKey)), since
-}
-
-func noteText(auth *Auth, key string) string {
-	note, _ := auth.Metadata[givenUpKey].(map[string]any)
-	text, _ := note[key].(string)
-	return text
+	return givenUpNote{givenUpReason(reason), since.UTC(), grant}
 }
 
 func grantInUse(auth *Auth) string {
-	accessToken, refreshToken := cmp.Or(authAccessToken(auth), AntigravityAccessToken(auth)), cmp.Or(authRefreshToken(auth), AntigravityRefreshGrant(auth))
 	if IsCodexUseSIWC(auth) {
-		refreshToken = authSIWCTokenField(auth, "refresh_token")
+		return OAuthGrantFingerprint(authSIWCTokenField(auth, "access_token"), authSIWCTokenField(auth, "refresh_token"), "", "")
 	}
+	accessToken, refreshToken := cmp.Or(authAccessToken(auth), AntigravityAccessToken(auth)), cmp.Or(authRefreshToken(auth), AntigravityRefreshGrant(auth))
 	return OAuthGrantFingerprint(accessToken, refreshToken, "", "")
 }

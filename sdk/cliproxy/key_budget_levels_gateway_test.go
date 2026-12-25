@@ -34,8 +34,8 @@ type fakeProviders struct {
 	noFreeReset           atomic.Bool
 	codexTellsZeroResets  atomic.Bool
 	claudeSays, codexSays atomic.Int32
-	resets                fakeResets
 	accountOnHold         atomic.Bool
+	resets                fakeResets
 	opensAt               time.Time
 }
 
