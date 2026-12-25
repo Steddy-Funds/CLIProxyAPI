@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -152,9 +154,16 @@ func (h *Handler) Handle(c *gin.Context) {
 		ctx = auth.WithRequestScopedErrorConfig(ctx, cfg)
 	}
 	ctx = auth.WithBudgetModel(auth.WithSingleBudgetAdmission(ctx), ojson.GetBytes(reqBody, "model").String())
+	var selectionMetadata map[string]any
+	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
+		selectionMetadata = map[string]any{
+			coreexecutor.CallerScopeMetadataKey: callerScope,
+		}
+	}
 	selectionOpts := coreexecutor.Options{
 		Headers:         c.Request.Header.Clone(),
 		OriginalRequest: reqBody,
+		Metadata:        selectionMetadata,
 	}
 	sanitizedQuery := sanitizeQuery(c.Request.URL.RawQuery)
 	baseReqHeaders := relayRequestHeaders(c.Request.Header)
@@ -379,7 +388,11 @@ func (h *Handler) selectMetaAuthExcluding(ctx context.Context, opts coreexecutor
 
 	var firstErr error
 	for _, modelID := range models {
-		selected, errSelect := h.authManager.SelectAuthExcluding(ctx, "meta", modelID, opts, tried)
+		callOpts := opts
+		if opts.Metadata != nil {
+			callOpts.Metadata = maps.Clone(opts.Metadata)
+		}
+		selected, errSelect := h.authManager.SelectAuthExcluding(ctx, "meta", modelID, callOpts, tried)
 		if errSelect == nil && selected != nil {
 			return selected, nil
 		}
