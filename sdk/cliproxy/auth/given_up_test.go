@@ -348,6 +348,55 @@ func TestAHoldThatEndedAndCameBackBeforeItsFileWasWrittenHasANewTime(t *testing.
 	}
 }
 
+func TestAnotherSignInBringsItsOwnNote(t *testing.T) {
+	longAgo := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	other := madeUpLogin("claude", func(auth *Auth) {
+		auth.Metadata["access_token"], auth.Metadata["refresh_token"] = "another-token", "another-refresh-token"
+		auth.Metadata[givenUpKey] = map[string]any{
+			givenUpReasonKey: string(signInNeeded), givenUpSinceKey: longAgo.Format(time.RFC3339), givenUpGrantKey: grantInUse(auth),
+		}
+	}).saved
+	for name, before := range map[string]func(*Auth){
+		"after one that needed a person": refusedForGood,
+		"after a hold that ended":        func(auth *Auth) { auth.Metadata[givenUpKey] = "of a hold that ended" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin("claude", nil)
+			m, id := file.loaded(t), file.saved.ID
+			m.change(t, id, before)
+			file.refuse = func(context.Context) error { return errors.New("no room on the disk") }
+			m.signInNeededOnceSaved(id)
+			file.refuse = nil
+			m.change(t, id, func(auth *Auth) {
+				auth.Metadata, auth.LastError, auth.Status, auth.Unavailable = CloneMetadata(other.Metadata), nil, StatusActive, false
+			})
+			if since, needed := m.signInNeededOnceSaved(id); !needed || !since.Equal(longAgo) {
+				t.Errorf("%v %t", since, needed)
+			}
+		})
+	}
+}
+
+func TestANoteThatIsGoneFromTheFileIsGoneFromMemory(t *testing.T) {
+	for name, note := range map[string]any{
+		"another shape": "since yesterday",
+		"only a time":   map[string]any{givenUpSinceKey: "2026-12-01T08:00:00Z"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin("claude", func(auth *Auth) { auth.Metadata[givenUpKey] = note })
+			m, id := file.loaded(t), file.saved.ID
+			for range 3 {
+				if _, needed := m.signInNeededOnceSaved(id); needed {
+					t.Error("needs a sign-in")
+				}
+				if _, stays := m.givenUp[id]; stays || hasSavedNote(file.saved) || file.saves != 1 {
+					t.Errorf("stays in memory %t, in the file %t, saved %d times", stays, hasSavedNote(file.saved), file.saves)
+				}
+			}
+		})
+	}
+}
+
 func TestALoginSwitchedOffBeforeItsNoteIsSavedKeepsItsTime(t *testing.T) {
 	longAgo := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	file := madeUpLogin("claude", nil)
@@ -593,8 +642,15 @@ func TestASaveThatAlwaysHasToMakeWayWaitsForTheNextQuestion(t *testing.T) {
 }
 
 func TestEachQuestionGetsAllItsTries(t *testing.T) {
-	const lastTry = 1 + savesAgainAfterMakingWay
-	for name, isFirstSaved := range map[string]bool{"asked while the note before it is saved": true, "asked while the note before it is given up on": false} {
+	const allTries = 1 + savesAgainAfterMakingWay
+	for name, test := range map[string]struct {
+		askedDuringTry int
+		isFirstSaved   bool
+	}{
+		"asked while the note before it is saved":       {allTries, true},
+		"asked while the note before it is given up on": {allTries, false},
+		"asked while the note before it still goes on":  {allTries - 1, false},
+	} {
 		t.Run(name, func(t *testing.T) {
 			file := madeUpLogin("claude", nil)
 			file.onDisk(t, func(map[string]any) {})
@@ -605,20 +661,20 @@ func TestEachQuestionGetsAllItsTries(t *testing.T) {
 			readAuthSnapshotFileFunc = func(path string) ([]byte, error) {
 				reads++
 				before, err := read(path)
-				if reads == lastTry {
+				if reads == test.askedDuringTry {
 					m.change(t, id, heldByAnthropic)
 					onHold, _ := m.GetByID(id)
 					onHold.Metadata["disabled"] = true
 					writeLogin(t, path, onHold.Metadata)
 					m.LoginHeldByProvider(id)
 				}
-				if goesThrough := reads == 2*lastTry || reads == lastTry && isFirstSaved; !goesThrough {
+				if goesThrough := reads == test.askedDuringTry+allTries || reads == test.askedDuringTry && test.isFirstSaved; !goesThrough {
 					m.metadataPersistPreempt(id).cancel()
 				}
 				return before, err
 			}
 			m.signInNeededOnceSaved(id)
-			if note := savedNote(file.saved); reads != 2*lastTry || note.reason != accountOnHold {
+			if note := savedNote(file.saved); reads != test.askedDuringTry+allTries || note.reason != accountOnHold {
 				t.Errorf("tried %d times, saved %+v", reads, note)
 			}
 		})

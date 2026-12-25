@@ -125,24 +125,22 @@ func (m *Manager) noteGivingUpLocked(authID string, now time.Time) (note givenUp
 	if auth == nil {
 		return givenUpNote{}, true
 	}
-	saved := savedNote(auth)
+	grant, saved := grantInUse(auth), savedNote(auth)
 	known, isKnown := m.givenUp[authID]
-	if !isKnown {
+	if !isKnown || known.grant != grant {
 		known = saved
 	}
 	reason := whyGivenUp(auth, known, now)
 	if reason == "" && known.isSignInStillNeeded(auth) {
 		return givenUpNote{}, true
 	}
-	if reason != "" {
-		note = givenUpNote{reason, now.UTC().Truncate(time.Second), grantInUse(auth)}
-	}
-	if known.isAbout(reason, note.grant) {
-		note.since = known.since
-	}
-	if note == (givenUpNote{}) && !hasSavedNote(auth) {
+	if reason == "" && !hasSavedNote(auth) {
 		delete(m.givenUp, authID)
 		return givenUpNote{}, true
+	}
+	note = givenUpNote{reason, now.UTC().Truncate(time.Second), grant}
+	if known.isAbout(reason, grant) {
+		note.since = known.since
 	}
 	if m.givenUp == nil {
 		m.givenUp = map[string]givenUpNote{}
@@ -187,7 +185,11 @@ func (m *Manager) saveGivenUp(ctx context.Context, authID string) {
 		madeWay++
 		time.Sleep(pauseAfterMakingWay)
 		m.mu.Lock()
-		m.askToSaveGivenUpLocked(authID, asked)
+		if isAskedAnew := !m.askedToSaveGivenUp[authID].IsZero(); isAskedAnew {
+			madeWay = 0
+		} else {
+			m.askToSaveGivenUpLocked(authID, asked)
+		}
 		m.mu.Unlock()
 	}
 }
@@ -243,6 +245,9 @@ func (m *Manager) saveGivenUpOnce(saving context.Context, makeWay context.Cancel
 	defer m.mu.Unlock()
 	if live := m.auths[authID]; live != nil && live.Metadata != nil && live.RegistrationEpoch == auth.RegistrationEpoch {
 		putNote(live, note)
+		if m.givenUp[authID].reason == "" {
+			delete(m.givenUp, authID)
+		}
 	}
 }
 
