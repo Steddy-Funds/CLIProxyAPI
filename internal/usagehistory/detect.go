@@ -14,6 +14,7 @@ const (
 	minFall         = 3
 	resetSettle     = 6 * time.Hour
 	maxUnread       = 30 * time.Minute
+	maxFreeResetAge = time.Hour
 )
 
 type windowState struct {
@@ -26,14 +27,14 @@ type windowState struct {
 }
 
 type loginState struct {
-	windows            map[string]windowState
-	attemptAt          time.Time
-	observedAt         time.Time
-	endpointAt         time.Time
-	readWithFreeResets *Record
-	meters             meters
-	failures           int
-	retryAt            time.Time
+	windows        map[string]windowState
+	attemptAt      time.Time
+	observedAt     time.Time
+	endpointAt     time.Time
+	freeResetsRead *Record
+	meters         meters
+	failures       int
+	retryAt        time.Time
 }
 
 var wholeLoginWindows = []string{keybudget.Window5h, keybudget.Window7d}
@@ -138,10 +139,17 @@ func (s *loginState) noteFreeResets(rec Record) {
 	if rec.Kind != KindGap && (rec.Kind != KindReading || rec.Source != SourceEndpoint) {
 		return
 	}
-	s.readWithFreeResets = nil
-	if rec.FreeResets != nil && *rec.FreeResets > 0 {
-		s.readWithFreeResets = &rec
+	s.freeResetsRead = nil
+	if rec.FreeResets != nil {
+		s.freeResetsRead = &rec
 	}
+}
+
+func (s *loginState) freeResetsOf(login string) *Record {
+	if s == nil || s.freeResetsRead == nil || s.freeResetsRead.Login != login {
+		return nil
+	}
+	return s.freeResetsRead
 }
 
 func (s *loginState) after(records []Record) *loginState {

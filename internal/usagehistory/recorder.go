@@ -297,14 +297,15 @@ func (p *poller) freeResets() map[string]coreauth.FreeReset {
 	out := make(map[string]coreauth.FreeReset)
 	for _, auth := range p.pollable() {
 		base := baseRecord(auth)
-		if state := p.logins[base.loginKey()]; state != nil && state.readWithFreeResets != nil && state.readWithFreeResets.Login == base.Login {
-			out[auth.ID] = coreauth.FreeReset{ReadAt: state.readWithFreeResets.ObservedAt, Until: state.readWithFreeResets.FreeResetsUntil}
+		if free := p.logins[base.loginKey()].freeResetsOf(base.Login); free != nil && *free.FreeResets > 0 {
+			out[auth.ID] = coreauth.FreeReset{ReadAt: free.ObservedAt, Until: free.FreeResetsUntil}
 		}
 	}
 	return out
 }
 
 func (p *poller) levels() []keybudget.LoginLevels {
+	now := p.now()
 	out := []keybudget.LoginLevels{}
 	for _, auth := range p.deps.Auths() {
 		if !subscription(auth) {
@@ -316,7 +317,7 @@ func (p *poller) levels() []keybudget.LoginLevels {
 			if state.meters.login == base.Login {
 				state.meters.fill(&login)
 			}
-			if free := state.readWithFreeResets; free != nil && free.Login == base.Login {
+			if free := state.freeResetsOf(base.Login); free != nil && now.Sub(free.ObservedAt).Abs() <= maxFreeResetAge {
 				login.FreeResetsKnown, login.FreeResets, login.FreeUntil = true, *free.FreeResets, free.FreeResetsUntil
 			}
 		}

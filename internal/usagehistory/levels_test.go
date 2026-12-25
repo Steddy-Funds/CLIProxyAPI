@@ -47,6 +47,68 @@ func freeResetsOf(login keybudget.LoginLevels) string {
 	return fmt.Sprint(login.FreeResets)
 }
 
+func TestZeroFreeResetsAreKnownAndLeaveRoutingAlone(t *testing.T) {
+	codexHeaders := func(observedAt time.Time) coreauth.QuotaState {
+		return coreauth.QuotaState{ObservedAt: observedAt, Signals: map[string]string{
+			"X-Codex-Primary-Used-Percent": "50", "X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Reset-At": "1767873600",
+		}}
+	}
+	claudeHeadersAt := func(observedAt time.Time) coreauth.QuotaState { return claudeHeaders("0.5", "1767873600", observedAt) }
+	for name, tc := range map[string]struct {
+		provider string
+		answer   reply
+		headers  func(time.Time) coreauth.QuotaState
+		shown    string
+		routed   bool
+	}{
+		"Claude, none left":    {"claude", claudeResets(grants(redeemedGrant)), claudeHeadersAt, "0", false},
+		"Claude, not eligible": {"claude", claudeResets(`{"eligible":false,"grants":[]}`), claudeHeadersAt, "0", false},
+		"Claude, one left":     {"claude", claudeResets(grants(usableGrant)), claudeHeadersAt, "1", true},
+		"Claude, not told":     {"claude", claudeResets(""), claudeHeadersAt, "unknown", false},
+		"Codex, none left":     {"codex", codexResets(`{"available_count":0}`), codexHeaders, "0", false},
+		"Codex, two left":      {"codex", codexResets(`{"available_count":2}`), codexHeaders, "2", true},
+		"Codex, not told":      {"codex", codexResets(""), codexHeaders, "unknown", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(login(tc.provider, "a"))
+			w.replies["a"] = tc.answer
+			dir := t.TempDir()
+			p := w.open(t, dir)
+			expect := func(when string, p *poller, shown string, routed bool) {
+				t.Helper()
+				if got := freeResetsOf(levelOf(t, p, "a")); got != shown {
+					t.Errorf("%s: free resets %s, want %s", when, got, shown)
+				}
+				free, published := p.freeResets()["a"]
+				if published != routed || routed && !free.ReadAt.Equal(t0) {
+					t.Errorf("%s: routing gets %v %+v, want %v from the first read", when, published, free, routed)
+				}
+			}
+			w.tick(p, 0)
+			expect("read", p, tc.shown, tc.routed)
+			for range 3 {
+				w.auths[0].Quota = tc.headers(w.now.Add(5*time.Minute - time.Second))
+				w.tick(p, 5*time.Minute)
+			}
+			if w.calls["a"] != 1 || len(all(t, p.store, KindReading)) != 4 {
+				t.Fatalf("%d endpoint reads, %d readings: the headers weren't used", w.calls["a"], len(all(t, p.store, KindReading)))
+			}
+			expect("after readings from headers", p, tc.shown, tc.routed)
+
+			restarted := w.open(t, dir)
+			w.now = t0.Add(time.Hour)
+			expect("an hour old", restarted, tc.shown, tc.routed)
+			w.now = w.now.Add(time.Second)
+			expect("too old", restarted, "unknown", tc.routed)
+
+			w.now = t0.Add(15 * time.Minute)
+			w.replies["a"] = reply{status: http.StatusInternalServerError}
+			w.tick(p, 15*time.Minute)
+			expect("after a gap", p, "unknown", false)
+		})
+	}
+}
+
 func TestLevelsListEverySubscriptionLogin(t *testing.T) {
 	off, keyed := login("claude", "b-off"), login("claude", "keyed")
 	off.Disabled = true

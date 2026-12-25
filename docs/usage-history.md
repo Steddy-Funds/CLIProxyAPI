@@ -55,6 +55,9 @@ budgets, with the email masked (`a…@example.com`). Budgets and routing get wha
 also while the log can't be written, and nothing once polling is off. Both have to take it
 without waiting, because a reload waits for them.
 
+The budgets also get each login's `free_resets`, 0 included, for as long as the last read
+of the endpoint says it. A failed read takes it back, and so does an hour without one.
+
 The budgets learn from these levels what a percent of a login is worth in dollars. That
 needs readings less than an hour apart: with an `interval` of an hour or more they learn
 nothing, and no provider passes the error check.
