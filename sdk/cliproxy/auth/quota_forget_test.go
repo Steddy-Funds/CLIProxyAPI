@@ -135,6 +135,10 @@ func TestAForgottenQuotaReadingStaysForgotten(t *testing.T) {
 		}
 	}
 	check("at once")
+	now, _ := manager.GetByID("login")
+	if merged := mergeQuotaObservation(now.Quota, older.Quota); len(merged.Signals) != 0 {
+		t.Errorf("an older copy wins a merge: %+v", merged)
+	}
 	if _, err := manager.Update(context.Background(), older); err != nil {
 		t.Fatal(err)
 	}

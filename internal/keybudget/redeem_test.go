@@ -410,6 +410,22 @@ func TestALostAnswerThatWorkedIsSeen(t *testing.T) {
 	})
 }
 
+func TestTheAnswerToARedirectIsntTheRedemptions(t *testing.T) {
+	b := newRedeemBench(t)
+	b.fake.answers = func(w http.ResponseWriter, r *http.Request, login *fakeLogin) {
+		b.fake.mu.Lock()
+		login.usage = `{"result":"reset"}`
+		b.fake.mu.Unlock()
+		http.Redirect(w, r, "/elsewhere", http.StatusSeeOther)
+	}
+	b.refused()
+	b.wantRedeemed("sent elsewhere", "a")
+	b.wantTold("sent elsewhere", RedeemedAttempted)
+	if got := b.clearedLogins(); len(got) != 0 {
+		t.Errorf("cleared %v", got)
+	}
+}
+
 func TestNoPollLeavesTheEndUnknown(t *testing.T) {
 	b := newRedeemBench(t)
 	b.fake.answers = answering(502, "")
@@ -693,6 +709,7 @@ func TestASecondRedemptionWaitsUntilTheFirstIsRead(t *testing.T) {
 	b.fake.answers = nil
 	b.refused()
 	b.wantRedeemed("the first one failed", "a", "b")
+	b.wantTold("two on one day", RedeemedAttempted, RedeemedFailed, RedeemedAttempted, RedeemedWorked)
 	b.at(testNow.Add(time.Hour))
 	b.fake.logins["b"].used = 99
 	b.poll()
