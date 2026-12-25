@@ -499,7 +499,7 @@ func TestBudgetTroubleNeverFailsACall(t *testing.T) {
 				if err := os.Remove(files.names); err != nil {
 					t.Fatal(err)
 				}
-				files.write(t, upstream, files.block())
+				files.write(t, upstream, strings.Replace(files.block(), `"off"`, `"on"`, 1)+"    - {name: other, mode: spare}\n")
 			},
 			problem: "names_file_missing", counted: true,
 		},

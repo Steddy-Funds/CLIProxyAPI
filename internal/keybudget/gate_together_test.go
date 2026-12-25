@@ -3,6 +3,7 @@ package keybudget
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -190,6 +191,20 @@ func TestGuaranteesAboveThePoolAreFilledInOrderAndShown(t *testing.T) {
 		t.Error("a pool that covers every guarantee is shown as a problem")
 	}
 	bench.disable("b", true)
+	bench.gate.Refresh(gateNoon)
+	if !problem() {
+		t.Error("a pool too small for the guarantees isn't shown")
+	}
+	unrated := full("b")
+	unrated.rate = 0
+	bench.disable("b", false)
+	bench.read(gateNoon, full("a"), unrated)
+	bench.gate.Refresh(gateNoon)
+	if problem() {
+		t.Error("a pool nobody can size is still shown as too small")
+	}
+	bench.read(gateNoon, full("a"), full("b"))
+	bench.disable("b", true)
 	b := bench.gate.read("claude", gateNoon)
 	if !problem() {
 		t.Error("a pool too small for the guarantees isn't shown")
@@ -316,6 +331,18 @@ func TestBrokenPartsServeEveryKeyButSpare(t *testing.T) {
 	}
 }
 
+func TestACallWhoseKeyNameIsLostIsServedWhereAnUnlistedKeyIsNot(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free", "claude", 900.0, 0.0), gateKey("swarm", "limited"))
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.setPot("claude", 0, gateNoon)
+	if withheld := bench.withheld("someone else", "claude", gateNoon); len(withheld) != 1 {
+		t.Fatalf("an unlisted key at a hold: %v", withheld)
+	}
+	if view, reason := bench.serves("", "claude", gateNoon); reason != "" || len(view.Withheld)+len(view.RefusedProviders) > 0 {
+		t.Errorf("a call without a name: %q %v", reason, view.Withheld)
+	}
+}
+
 func TestEnforcingAsksForNoGuarantee(t *testing.T) {
 	for name, test := range map[string]struct {
 		enforce              string
@@ -415,6 +442,60 @@ func TestARestartKeepsThePotAndTheRefusals(t *testing.T) {
 	bench.gate.Describe(&status, gateNoon)
 	if status.Keys[0].Refused.Pace != 1 {
 		t.Errorf("refused: %+v", status.Keys[0].Refused)
+	}
+}
+
+func TestAStoreThatIsReadLateGivesBackThePotAndTheRefusals(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.rates.ready["claude"] = true
+	bench.setPot("claude", 0, gateNoon)
+	if _, reason := bench.serves("swarm", "claude", gateNoon); reason != auth.BudgetReasonPace {
+		t.Fatalf("an empty pot: %q", reason)
+	}
+	bench.gate.SaveBeforeShutdown(gateNoon)
+	kept := maps.Clone(bench.store.kept)
+
+	bench.store.broken = errors.New("locked")
+	bench.rates.ready["claude"] = false
+	bench.restart().read(gateNoon, halfUsed("a", "claude"))
+	bench.gate.Refresh(gateNoon)
+	if pot := bench.gate.Pot("claude", gateNoon); !pot.Known || pot.USD != pot.CapUSD {
+		t.Errorf("while it can't be read: %+v", pot)
+	}
+	bench.gate.SaveBeforeShutdown(gateNoon)
+	if !maps.EqualFunc(kept, bench.store.kept, bytes.Equal) {
+		t.Errorf("what couldn't be read is written over: %s", bench.store.kept)
+	}
+
+	bench.store.broken = nil
+	later := gateNoon.Add(loadAgainAfter)
+	bench.ledger.spend("swarm", "claude", 5, gateNoon)
+	bench.read(later, halfUsed("a", "claude"))
+	bench.gate.Refresh(later)
+	if pot := bench.gate.Pot("claude", later); pot.USD > 0 || !pot.OpensAt.After(later) {
+		t.Errorf("once it is read: %+v", pot)
+	}
+	status := Status{Keys: []KeyStatus{{Key: "swarm"}}}
+	bench.gate.Describe(&status, later)
+	if status.Keys[0].Refused.Pace != 1 {
+		t.Errorf("refused: %+v", status.Keys[0].Refused)
+	}
+	bench.gate.mu.Lock()
+	defer bench.gate.mu.Unlock()
+	if !bench.gate.provider("claude").ready {
+		t.Error("a provider that was ready isn't any more")
+	}
+}
+
+func TestASavedPotNobodyCanReadIsReplaced(t *testing.T) {
+	bench := newGateBench(gateKey("prod", "free"), gateKey("swarm", "limited"))
+	bench.store.kept = map[string][]byte{"pot:claude": []byte("{")}
+	bench.read(gateNoon, halfUsed("a", "claude"))
+	bench.gate.Refresh(gateNoon)
+	bench.gate.SaveBeforeShutdown(gateNoon)
+	if saved := string(bench.store.kept["pot:claude"]); saved == "{" {
+		t.Error("the damaged pot stays")
 	}
 }
 

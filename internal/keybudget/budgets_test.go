@@ -157,13 +157,16 @@ func TestNamesFileTroubleServesEveryKey(t *testing.T) {
 	missing := newBudgets(Deps{}, storeOn(openStore(t)), func() time.Time { return testNow })
 	missing.Apply(testBlock(filepath.Join(t.TempDir(), "none.json")))
 	defer missing.Shutdown(context.Background())
-	if got := missing.Settle("k1", nil, nil); got != (Settled{Key: OtherKey}) || problemCodes(missing) != ProblemNamesMissing {
+	if got := missing.Settle("k1", nil, nil); got != (Settled{}) || problemCodes(missing) != ProblemNamesMissing {
 		t.Errorf("a file that never was: %+v, problems %q", got, problemCodes(missing))
 	}
 	writeNames(t, missing.state.Load().block.NamesFile, map[string]string{"k1": "product"})
 	missing.tick(context.Background())
 	if got := missing.Settle("k1", nil, nil).Key; got != "product" || problemCodes(missing) != "" {
 		t.Errorf("once it is there: %s, problems %q", got, problemCodes(missing))
+	}
+	if got := missing.Settle("k2", nil, nil).Key; got != OtherKey {
+		t.Errorf("a key the file doesn't have: %q", got)
 	}
 }
 

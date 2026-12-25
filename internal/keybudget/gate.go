@@ -67,6 +67,7 @@ type provider struct {
 	pot    *pot
 	ready  bool
 	loaded bool
+	loadAt time.Time
 	saved  savedPot
 
 	countedTooEarly bool
@@ -107,6 +108,7 @@ type savedPot struct {
 type refusals struct {
 	day    string
 	loaded bool
+	loadAt time.Time
 	dirty  bool
 	byKey  map[string]Refused
 }
@@ -149,7 +151,9 @@ func (g *Gate) SetConfig(block *config.KeyBudgetsConfig) {
 		for name, p := range g.providers {
 			if p.pot != nil {
 				p.pot, p.saved = nil, savedPot{V: potVersion, Ready: p.ready}
-				dropped[name] = p.saved
+				if p.loaded {
+					dropped[name] = p.saved
+				}
 			}
 		}
 	}
@@ -216,7 +220,7 @@ func (g *Gate) SaveBeforeShutdown(now time.Time) {
 	unsaved := map[string]savedPot{}
 	g.mu.Lock()
 	for name, p := range g.providers {
-		if p.pot != nil {
+		if p.pot != nil && p.loaded {
 			p.saved = p.asSaved()
 			unsaved[name] = p.saved
 		}
@@ -299,7 +303,7 @@ func (s standing) modeNow(controls Controls, now time.Time) string {
 
 func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.View, denied *auth.BudgetDenied) {
 	if key == "" {
-		key = OtherKey
+		return auth.View{}, nil
 	}
 	g.mu.Lock()
 	policy := g.policy

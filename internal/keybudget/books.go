@@ -9,7 +9,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const potSavedEvery = time.Minute
+const (
+	potSavedEvery  = time.Minute
+	loadAgainAfter = time.Minute
+)
 
 func (g *Gate) provider(name string) *provider {
 	p := g.providers[name]
@@ -75,13 +78,13 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	g.mu.Lock()
 	policy, levels, version := g.policy, g.levels, g.version
 	p := g.provider(name)
-	loaded := p.loaded
+	loadNow := !p.loaded && !now.Before(p.loadAt)
 	g.mu.Unlock()
 	if !policy.enforces() {
 		return &book{at: now, version: version}
 	}
-	if !loaded {
-		g.loadPot(name, p)
+	if loadNow {
+		g.loadPot(name, p, now)
 	}
 
 	g.mu.Lock()
@@ -128,17 +131,25 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	return b
 }
 
-func (g *Gate) loadPot(name string, p *provider) {
+func (g *Gate) loadPot(name string, p *provider, now time.Time) {
 	var saved savedPot
 	found, err := g.store.Load(potKey(name), &saved)
-	if err != nil {
-		log.WithError(err).Warn("key budgets: the pot can't be read, so it starts full")
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if err != nil && p.loadAt.IsZero() {
+		log.WithError(err).Warn("key budgets: the pot can't be read, so it starts full")
+	}
+	if storeFailed := err != nil && !found; storeFailed {
+		p.loadAt = now.Add(loadAgainAfter)
+		return
+	}
 	p.loaded = true
-	if found && err == nil && saved.V == potVersion {
-		p.ready, p.pot, p.saved = saved.Ready, saved.Pot, saved
+	if !found || err != nil || saved.V != potVersion {
+		return
+	}
+	p.ready, p.saved = p.ready || saved.Ready, saved
+	if saved.Pot != nil {
+		p.pot = saved.Pot
 	}
 }
 
@@ -280,7 +291,7 @@ func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next,
 
 func (p *provider) toSave(now time.Time) (savedPot, bool) {
 	last := p.saved.Pot
-	if p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
+	if !p.loaded || p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
 		p.pot.Closed == last.Closed && p.pot.LowSince.Equal(last.LowSince) &&
 			p.pot.Base.Equal(last.Base) && maps.Equal(p.pot.Seen, last.Seen) &&
 			now.Sub(last.At) < potSavedEvery) {
@@ -317,11 +328,9 @@ func (g *Gate) bookBeyond(now time.Time) {
 }
 
 func (g *Gate) notePool(b *book, name string, now time.Time) {
-	pool, need := 0.0, 0.0
+	pool, need, sized := 0.0, 0.0, b.known
 	for _, login := range b.logins {
-		if !login.week.known {
-			return
-		}
+		sized = sized && login.week.known
 		pool += 100 * login.week.rate
 	}
 	for _, guarantee := range b.guarantees {
@@ -331,7 +340,7 @@ func (g *Gate) notePool(b *book, name string, now time.Time) {
 			need += 7 * guarantee.day
 		}
 	}
-	if !b.known || need <= pool {
+	if !sized || need <= pool {
 		delete(g.overPool, name)
 	} else if g.overPool[name].IsZero() {
 		g.overPool[name] = now
@@ -357,15 +366,18 @@ func (g *Gate) refusedToday(now time.Time) {
 func (g *Gate) saveRefused(now time.Time) {
 	g.mu.Lock()
 	g.refusedToday(now)
-	day, loaded := g.refused.day, g.refused.loaded
+	day, loadNow := g.refused.day, !g.refused.loaded && !now.Before(g.refused.loadAt)
 	g.mu.Unlock()
-	if !loaded {
+	if loadNow {
 		var saved savedRefusals
-		if _, err := g.store.Load("refused:"+day, &saved); err != nil {
+		found, err := g.store.Load("refused:"+day, &saved)
+		g.mu.Lock()
+		if err != nil && g.refused.loadAt.IsZero() {
 			log.WithError(err).Warn("key budgets: today's refusals can't be read")
 		}
-		g.mu.Lock()
-		if g.refused.day == day && !g.refused.loaded {
+		if storeFailed := err != nil && !found; storeFailed {
+			g.refused.loadAt = now.Add(loadAgainAfter)
+		} else if g.refused.day == day && !g.refused.loaded {
 			for key, was := range saved.Keys {
 				counts := g.refused.byKey[key]
 				counts.Pace += was.Pace
@@ -379,6 +391,10 @@ func (g *Gate) saveRefused(now time.Time) {
 		g.mu.Unlock()
 	}
 	g.mu.Lock()
+	if !g.refused.loaded {
+		g.mu.Unlock()
+		return
+	}
 	dirty := g.refused.dirty
 	saved := savedRefusals{V: 1, Keys: maps.Clone(g.refused.byKey)}
 	day, g.refused.dirty = g.refused.day, false

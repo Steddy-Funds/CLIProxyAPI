@@ -74,7 +74,8 @@ starting or reloading: the last good block stays, or none at boot, and `problems
 
 It holds no key, only hashes. It is read at the start and again within 10 seconds of a
 change. A key that isn't in it counts as `other`. When the file can't be read at the start,
-every key is `other`. When it breaks later, the last names stay. Both are in `problems`.
+every call counts as `other` and is served, whatever the budgets say. When it breaks later,
+the last names stay. Both are in `problems`.
 
 ## Who is served
 
@@ -92,14 +93,13 @@ Usage runs out in this order:
 
 1. `spare` keys.
 2. `limited` keys, when their pot is empty and they are past their guarantee.
-3. Every key without a guarantee, or past it, on a login that is down to its hold and the
-   cushion.
-4. Keys inside their guarantee, the last listed first. One stops only at what the keys
-   listed above it are owed.
+3. Every key without a guarantee, on a login that is down to its hold and the cushion.
+4. Keys with a guarantee, the last listed first. One stops only at what the keys listed
+   above it are still owed, past its own guarantee too.
 
 A hold takes the place of the flat reserve of [model routing](model-routing.md) on its
 provider. When the usage history, the ledger or the block can't be read, keys are served as
-if there were no budgets.
+if there were no budgets. So is every call while no key names could be read.
 
 ### The pace
 
@@ -144,8 +144,8 @@ key and every login, with the login's email masked. Without the block the answer
   model of their provider.
 - `keys[].guarantee`: per provider, what a day guarantees, what is left of it today, what is
   held and what the logins fall short of.
-- `keys[].refused`: today's refusals by reason. `empty` counts the calls inside a guarantee
-  that found every login used up.
+- `keys[].refused`: today's refusals by reason. `empty` counts the calls that
+  found every login used up.
 - `providers[].enforcing`, `pace_usd_per_hour`, and `pot` with its dollars, its most, when it
   opens again (`opens_at`) and since when it has been under two hours of pace (`low_since`).
 - `providers[].logins[]`: `held_percent` and `cushion_percent`.
