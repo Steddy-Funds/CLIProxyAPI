@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -86,15 +87,23 @@ func TestAClientKeyInAChangeIsNeitherKeptNorToldNorLogged(t *testing.T) {
 
 	shown := events().Raw + e.status("client-manager").Raw
 	e.end(syscall.SIGTERM)
-	kept, err := os.ReadFile(filepath.Join(e.files.dir, "kv.db"))
+	written := map[string]string{"the answers": shown, "the log": e.log.String()}
+	err := filepath.WalkDir(e.files.dir, func(path string, entry fs.DirEntry, err error) error {
+		if itsOwnConfig := strings.HasPrefix(path, e.files.config); err != nil || entry.IsDir() || itsOwnConfig {
+			return err
+		}
+		content, err := os.ReadFile(path)
+		written[path] = string(content)
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(kept), ordinaryID) {
+	if !strings.Contains(written[filepath.Join(e.files.dir, "kv.db")], ordinaryID) {
 		t.Error("the changes aren't in the store that was searched")
 	}
-	for _, key := range []string{unnamedKey, namedKey} {
-		for where, text := range map[string]string{"the answers": shown, "the store": string(kept), "the log": e.log.String()} {
+	for where, text := range written {
+		for _, key := range []string{unnamedKey, namedKey} {
 			if strings.Contains(text, key) {
 				t.Errorf("%s holds the key %s", where, key)
 			}

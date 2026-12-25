@@ -535,7 +535,7 @@ func (s controlState) copy() controlState {
 }
 
 func (c *Control) Change(ctx context.Context, caller string, request ChangeRequest, clock func() time.Time) (Change, *APIError) {
-	request.Reason, request.Thread = c.hideSecrets(request.Reason), c.hideSecrets(request.Thread)
+	request.Reason, request.Thread = c.textToKeep(request.Reason, maxReasonLength), c.textToKeep(request.Thread, maxThreadLength)
 	c.changing.Lock()
 	defer c.changing.Unlock()
 	afterTheWait := withoutMonotonic(clock())
@@ -620,7 +620,7 @@ func (c *Control) prepare(caller string, request ChangeRequest, redeemed *int, n
 }
 
 func (c *Control) Malformed(caller, thread, why string) *APIError {
-	thread = c.hideSecrets(thread)
+	thread = c.textToKeep(thread, maxThreadLength)
 	c.mu.RLock()
 	refusal := c.admit(caller)
 	c.mu.RUnlock()
@@ -838,6 +838,13 @@ var (
 const hiddenKey, hiddenEmail = "[key]", "[email]"
 
 func (c *Control) HideClientKeys(keys []string) { c.clientKeys.Store(hashedClientKeys(keys)) }
+
+func (c *Control) textToKeep(text string, most int) string {
+	if refusedForItsLength := utf8.RuneCountInString(text) > most; refusedForItsLength {
+		return ""
+	}
+	return c.hideSecrets(text)
+}
 
 func (c *Control) hideSecrets(text string) string {
 	text = c.clientKeys.Load().hideIn(text)

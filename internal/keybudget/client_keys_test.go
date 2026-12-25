@@ -45,3 +45,16 @@ func TestAClientKeyInATextIsHiddenAndNothingElse(t *testing.T) {
 		t.Errorf("a key that is configured no more: %q", text)
 	}
 }
+
+func TestATextThatIsTooLongIsDroppedAndNotSearched(t *testing.T) {
+	const key = "Zm9MarkerKeyThatIsMadeUpAndHasNoPrefix0001"
+	control := NewControl(Neighbours{}, ControlDeps{})
+	control.HideClientKeys([]string{key})
+	most := len([]rune("é " + key))
+	if text := control.textToKeep("é "+key, most); text != "é [key]" {
+		t.Errorf("at the limit: %q", text)
+	}
+	if text := control.textToKeep("é "+key, most-1); text != "" {
+		t.Errorf("past the limit: %q", text)
+	}
+}
