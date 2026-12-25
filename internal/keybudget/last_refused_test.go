@@ -143,7 +143,69 @@ func TestANitroKeysRefusalIsListedAndItsEmptyLoginsAreRefilled(t *testing.T) {
 	listed("no login had quota left")
 }
 
-func TestLastRefusedIsNullWhereNothingIsRecorded(t *testing.T) {
+type usedUpUntil struct {
+	provider string
+	opens    time.Time
+}
+
+func (usedUpUntil) Error() string { return "every login has used up its limit" }
+
+func (u usedUpUntil) UsedUp() (string, time.Time, bool) {
+	return u.provider, u.opens, !u.opens.IsZero()
+}
+
+func TestACallThatFoundEveryLoginUsedUpIsListedAsEmpty(t *testing.T) {
+	opens := gateNoon.Add(30 * time.Hour)
+	for _, enforce := range []string{config.KeyBudgetEnforceOff, config.KeyBudgetEnforceOn} {
+		for _, key := range []string{"prod", "helper", "nobody-listed"} {
+			bench := refusingBench(t, enforce)
+			if enforce == config.KeyBudgetEnforceOn {
+				bench.setPot("codex", 100, gateNoon)
+			}
+			fails := func(asked string, err error) {
+				t.Helper()
+				view, denied := bench.gate.Admit(key, asked, []string{"codex"}, gateNoon)
+				if denied != nil {
+					t.Fatalf("enforce %s, %s: %v", enforce, key, denied)
+				}
+				view.ReportFailure(fmt.Errorf("the call: %w", err), gateNoon)
+			}
+			fails("needs-a-sign-in", usedUpUntil{provider: "codex"})
+			fails("upstream-is-down", errors.New("the upstream failed"))
+			fails("gpt-6.2-sol", usedUpUntil{"codex", opens})
+			refusals := bench.lastRefused(key, gateNoon)
+			want := LastRefused{Provider: "codex", Model: "gpt-6.2-sol", Reason: auth.BudgetReasonEmpty, At: *At(gateNoon), RetryAt: *At(opens)}
+			if !slices.Equal(refusals, []LastRefused{want}) {
+				t.Errorf("enforce %s, %s: %+v", enforce, key, refusals)
+			}
+		}
+	}
+}
+
+func TestTheLatestOfABudgetRefusalAndAnEmptyOneStays(t *testing.T) {
+	bench := refusingBench(t, config.KeyBudgetEnforceOn)
+	who := bench.gate.policy.standing("swarm")
+	reason := func(at time.Time) string {
+		refusals := bench.lastRefused("swarm", at)
+		if len(refusals) != 1 {
+			t.Fatalf("%+v", refusals)
+		}
+		return refusals[0].Reason
+	}
+	bench.asks(t, "swarm", "gpt-6.2-sol", "codex", gateNoon)
+	later := gateNoon.Add(time.Minute)
+	bench.gate.report(who, "gpt-6.2-sol", []string{"codex"}, usedUpUntil{"codex", gateNoon.Add(time.Hour)}, later)
+	if got := reason(later); got != auth.BudgetReasonEmpty {
+		t.Errorf("used up after a budget refusal: %s", got)
+	}
+	latest := later.Add(time.Minute)
+	bench.asks(t, "swarm", "gpt-6.2-sol", "codex", latest)
+	if got := reason(latest); got != auth.BudgetReasonPace {
+		t.Errorf("a budget refusal after it: %s", got)
+	}
+}
+
+func TestLastRefusedIsNullOnlyWithoutABlock(t *testing.T) {
 	line := func(refusals []LastRefused) string {
 		raw, err := json.Marshal(KeyStatus{LastRefused: refusals})
 		if err != nil {
@@ -157,8 +219,11 @@ func TestLastRefusedIsNullWhereNothingIsRecorded(t *testing.T) {
 		}
 		return string(shown.LastRefused)
 	}
+	if got := line(nil); got != "null" {
+		t.Errorf("without a block: %s", got)
+	}
 	off := refusingBench(t, config.KeyBudgetEnforceOff)
-	for key, want := range map[string]string{"prod": "null", "swarm": "null", "long": "[]"} {
+	for key, want := range map[string]string{"prod": "[]", "swarm": "[]", "long": "[]"} {
 		if got := line(off.lastRefused(key, gateNoon)); got != want {
 			t.Errorf("enforce off, %s: %s, want %s", key, got, want)
 		}

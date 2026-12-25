@@ -28,6 +28,7 @@ key-budgets:
 | `enforce` | `off` counts only. `when-ready` starts on a provider once its error check has passed, and stays on. `on` starts at once | `when-ready` |
 | `timezone` | whose midnight starts "today" | `America/New_York` |
 | `names-file` | which key has which name | `/run/gateway/key-names.json` |
+| `dashboard-url` | where a login is signed in again, shown to `control` keys. An `https` address without a user, a password or a query | none |
 | `cache-read-weight` | the share of a cache read's price that counts toward a login's limits, 0 to 1. It changes nothing in the dollars shown | `1` |
 | `hold-margin` | how far off the ledger's dollars may be, as a factor: what is owed is held this many times over, and a block of the error check passes within it | `1.5` |
 | `cushion-percent` | percent kept on top of a hold, which only keys with a guarantee may use | `2` |
@@ -216,16 +217,23 @@ key and every login, with the login's email masked. Without the block the answer
   held and what the logins fall short of.
 - `keys[].refused`: today's refusals by reason. `empty` counts the calls that
   found every login used up.
-- `keys[].last_refused`: the budget's latest refusal of each provider and model in the last
-  hour, newest first and at most 50. `model` is the name the client asked for, `reason` is
-  `pace`, `hold` or `spare`, and `retry_at` is when it opens again. A call that a route served
-  elsewhere isn't in it. It is empty after a restart. With `enforce: off` it is `null`, except
-  for a `spare` key.
+- `keys[].last_refused`: the latest refusal of each provider and model in the last hour,
+  newest first and at most 50. `model` is the name the client asked for, `reason` is `pace`,
+  `hold` or `spare` when the budget refused the call, and `empty` when it failed because every
+  login of the provider has used up its limit. `retry_at` is when it opens again. A call that
+  a route served elsewhere isn't in it. It is empty after a restart. With `enforce: off` only
+  `spare` keys are refused by the budget, and `empty` is listed for every key.
 - `providers[].enforcing`, `pace_usd_per_hour`, and `pot` with its dollars, its most, when it
   opens again (`opens_at`) and since when it has been under two hours of pace (`low_since`).
 - `providers[].logins[]`: `held_percent` and `cushion_percent`. `redeem_blocked` says why a
   Claude login's free reset can't be redeemed: `no_organization_id` when its file lacks the
   id, `unread` when its levels can't be read. `null` when nothing is in the way.
+- `providers[].logins[].sign_in_needed_since`: since when the gateway has given up on the login
+  until somebody signs in again. A restart keeps the time. `null` when no sign-in is needed,
+  also for a login that is switched off by hand or used up.
+- `providers[].logins[].provider_hold`: the provider has blocked the account, which a new
+  sign-in doesn't fix. `reason` is `account_on_hold` or `terms`, with `since`. `null` otherwise.
+- `dashboard_url`, for a `control` key: the block's `dashboard-url`, `null` when it isn't set.
 - `levels_read_at`: the oldest last reading among the enabled logins that report a limit
   for the whole login. `levels_stale` is true when it is over an hour old.
 - `providers[].logins[]`, for a `control` key: the week's `used_percent`, the free resets, and

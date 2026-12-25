@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -18,7 +19,12 @@ type NoLogin struct {
 	usedUp     bool
 	toldWhen   bool
 	providers  []string
+	opensOn    string
 	opens, now time.Time
+}
+
+func (e *NoLogin) UsedUp() (provider string, opens time.Time, usedUp bool) {
+	return e.opensOn, e.opens, e.usedUp
 }
 
 func (e *NoLogin) Error() string {
@@ -134,14 +140,33 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 		return err
 	}
 	now := time.Now()
+	left := m.whatBlocksEveryLogin(ctx, steps, opts, now)
+	switch {
+	case len(left.usedUp) > 0:
+		return left.usedUpError(err, now)
+	case len(left.refused) > 0 && !coolingDown:
+		return &NoLogin{err: err, providers: left.refused}
+	}
+	return err
+}
+
+type blockedLogins struct {
+	usedUp, refused []string
+	opensOn         string
+	opens           time.Time
+	toldWhen        bool
+}
+
+func (b blockedLogins) usedUpError(err error, now time.Time) *NoLogin {
+	return &NoLogin{err: err, usedUp: true, toldWhen: b.toldWhen, providers: b.usedUp, opensOn: b.opensOn, opens: b.opens, now: now}
+}
+
+func (m *Manager) whatBlocksEveryLogin(ctx context.Context, steps []modelRouteStep, opts cliproxyexecutor.Options, now time.Time) (left blockedLogins) {
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	eligibility.budget = nil
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	cfg, models := m.runtimeConfigSnapshot(), registry.GetGlobalRegistry()
 
-	var usedUp, refused []string
-	var opens time.Time
-	var toldWhen bool
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, step := range steps {
@@ -154,24 +179,76 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 			block := whyLoginIsBlocked(ctx, auth, m.selectionModelForAuth(auth, step.model), now, opts)
 			switch block.why {
 			case limitUsedUp:
-				usedUp = append(usedUp, step.provider)
-				if opens.IsZero() || block.opens.Before(opens) {
-					opens, toldWhen = block.opens, block.toldWhen
+				left.usedUp = append(left.usedUp, step.provider)
+				if left.opens.IsZero() || block.opens.Before(left.opens) {
+					left.opensOn, left.opens, left.toldWhen = step.provider, block.opens, block.toldWhen
 				}
 			case signInRefused:
-				refused = append(refused, step.provider)
+				left.refused = append(left.refused, step.provider)
 			default:
-				return err
+				return blockedLogins{}
 			}
 		}
 	}
-	switch {
-	case len(usedUp) > 0:
-		return &NoLogin{err: err, usedUp: true, toldWhen: toldWhen, providers: usedUp, opens: opens, now: now}
-	case len(refused) > 0 && !coolingDown:
-		return &NoLogin{err: err, providers: refused}
+	return left
+}
+
+func (m *Manager) whyTheCallFailed(ctx context.Context, view View, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	if saysThatNoLoginIsLeft(err) {
+		return err
+	}
+	return m.usedUpOr(ctx, view, err, steps, opts)
+}
+
+func (m *Manager) usedUpOr(ctx context.Context, view View, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	if err == nil || view.reportFailed == nil || m.HomeEnabled() || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+		return err
+	}
+	err = unwrapExecutionBoundaryError(err)
+	if _, refused := errors.AsType[*BudgetDenied](err); refused {
+		return err
+	}
+	if _, explained := errors.AsType[*NoLogin](err); explained {
+		return err
+	}
+	if statusCodeFromError(err) != http.StatusTooManyRequests && !saysThatNoLoginIsLeft(err) {
+		return err
+	}
+	now := time.Now()
+	if left := m.whatBlocksEveryLogin(ctx, steps, opts, now); len(left.usedUp) > 0 {
+		return left.usedUpError(err, now)
 	}
 	return err
+}
+
+func saysThatNoLoginIsLeft(err error) bool {
+	unavailable, ok := errors.AsType[*Error](err)
+	return ok && unavailable.Code == "auth_unavailable" || isAlreadyToldUntilWhen(err)
+}
+
+type streamFailureContextKey struct{}
+
+func (m *Manager) reportingStreamFailures(ctx context.Context, view View, steps []modelRouteStep, opts cliproxyexecutor.Options) context.Context {
+	if view.reportFailed == nil {
+		return ctx
+	}
+	whatSelectionNeeds := cliproxyexecutor.Options{SourceFormat: opts.SourceFormat, Metadata: opts.Metadata, Headers: opts.Headers}
+	return context.WithValue(ctx, streamFailureContextKey{}, func(err error) {
+		current := view
+		if turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn); ok {
+			current = turn.current()
+		}
+		current.ReportFailure(m.usedUpOr(ctx, current, err, steps, whatSelectionNeeds), time.Now())
+	})
+}
+
+func reportStreamFailure(ctx context.Context, err error) {
+	if ctx == nil {
+		return
+	}
+	if report, ok := ctx.Value(streamFailureContextKey{}).(func(error)); ok {
+		report(err)
+	}
 }
 
 func stepsOf(providers []string, model string) (steps []modelRouteStep) {
