@@ -100,6 +100,8 @@ type Service struct {
 	keyBudgetGate      *keybudget.Gate
 	stopKeyBudgetGate  context.CancelFunc
 	keyBudgetRates     *keybudget.Learning
+	keyBudgetControl   *keybudget.Control
+	keyBudgetFeed      *keybudget.EventFeed
 
 	// kvStoreManaged tracks whether this service instance owns local KVStore lifecycle.
 	kvStoreManaged atomic.Bool

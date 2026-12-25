@@ -16,12 +16,15 @@ type Handler struct{ budgets *keybudget.Budgets }
 func NewHandler(budgets *keybudget.Budgets) *Handler { return &Handler{budgets: budgets} }
 
 func (h *Handler) Status(c *gin.Context) {
-	caller := auth.BudgetKeyFromContext(c.Request.Context())
-	if caller == "" {
-		caller = keybudget.OtherKey
-	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, h.budgets.Report(caller))
+	c.JSON(http.StatusOK, h.budgets.Report(callerOf(c)))
+}
+
+func callerOf(c *gin.Context) string {
+	if settled := auth.BudgetKeyFromContext(c.Request.Context()); settled != "" {
+		return settled
+	}
+	return keybudget.OtherKey
 }
 
 func Allowed(route string) bool {

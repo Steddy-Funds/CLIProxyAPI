@@ -32,19 +32,22 @@ key-budgets:
 | `hold-margin` | how far off the ledger's dollars may be, as a factor: what is owed is held this many times over, and a block of the error check passes within it | `1.5` |
 | `cushion-percent` | percent kept on top of a hold, which only keys with a guarantee may use | `2` |
 | `burst-hours` | how many hours of pace the pot of the `limited` keys can save up | `12` |
+| `spare` | `open-hours` and `keep-hours`: how many hours of pace the pot must hold for spare capacity to open, and below which it closes (Spare capacity) | `3` and `2` |
+| `agent-limits` | what the `control` key may change at most (Changes): `max-hours` for one change, `extra-usd-per-day`, `redemptions-per-day` | `12`, `300`, `1` |
 | `prices` | your own prices for a model, in dollars per million tokens, and `web-search` in dollars per search | the shipped list |
 | `keys` | the keys by name, the most important first | none |
 
-`spare`, `nitro` and `agent-limits` are checked, and don't do anything yet.
+`nitro` doesn't redeem a free reset yet.
 
 A key's `mode`:
 
 - `free`: no pace. A named key that isn't under `keys` is `free` without a guarantee.
 - `limited`: shares one pot per provider with the other `limited` keys (The pace).
 - `nitro`: served like `free` so far.
-- `spare`: always refused so far, also with `enforce: off`.
+- `spare`: served only while spare capacity is open, also with `enforce: off`, where it never
+  is.
 - `control`: gets a `403` with `"code": "control_key"` on every route behind a client key
-  but `/v1/budgets`, and sees every key there.
+  but `/v1/budgets` and what is under it, sees every key there, and makes the changes.
 
 The first key must be `free` or `nitro`. No budget rule ever refuses it.
 
@@ -79,8 +82,8 @@ the last names stay. Both are in `problems`.
 
 ## Who is served
 
-Nothing in this section and the next applies with `enforce: off`, on a provider that doesn't
-enforce yet, or to token counting. A login whose levels are over an hour old, or whose
+Nothing in this section applies with `enforce: off`, on a provider that doesn't enforce yet,
+or to token counting, but one thing: `spare` keys are refused there. A login whose levels are over an hour old, or whose
 dollars per percent aren't known, has no hold and counts for no pace.
 
 A guarantee is dollars at API list price on one provider, per day and per week. What is
@@ -98,8 +101,10 @@ Usage runs out in this order:
    above it are still owed, past its own guarantee too.
 
 A hold takes the place of the flat reserve of [model routing](model-routing.md) on its
-provider. When the usage history, the ledger or the block can't be read, keys are served as
-if there were no budgets. So is every call while no key names could be read.
+provider. When the usage history or the block can't be read, keys are served as if there were
+no budgets. So is every call while no key names could be read. While the ledger can't be read,
+the budgets hold on what was used since the start: the pot goes on from what it held before,
+and a hold counts no earlier use as spent.
 
 ### The pace
 
@@ -110,7 +115,45 @@ out of it, those still running included, with cache reads at `cache-read-weight`
 empty, the pot opens again at an hour's worth of pace, or at a twelfth of the time left
 until the reset when that is less.
 
-### The refusal
+### Spare capacity
+
+What the `limited` keys leave unused goes to the `spare` keys. Spare capacity opens on a
+provider when its pot holds `spare.open-hours` of pace and a login could serve a key without
+a guarantee. It closes when:
+
+- the pot is down to `spare.keep-hours` of pace: `used`, or `swarm_back` when the `limited`
+  keys used more than an hour's pace in the last hour
+- no login could serve such a key for 10 minutes: `used`
+- the pot wasn't known for 10 minutes: `stale`
+
+While the pot isn't known, `spare` keys are refused at once.
+
+## Changes
+
+`POST /v1/budgets/changes`, with a `control` key. Any other key gets a `403` `not_manager`.
+
+```json
+{"id": "1", "op": "mode", "key": "swarm", "mode": "nitro", "minutes": 180, "reason": "...", "thread": "..."}
+{"id": "2", "op": "limits", "state": "off", "minutes": 360, "reason": "...", "thread": "..."}
+{"id": "3", "op": "extra", "usd": 100, "minutes": 240, "reason": "...", "thread": "..."}
+```
+
+- `mode`: a `limited` key takes `limited`, `spare` or `nitro`, a `spare` key `spare` or
+  `off`. Both take `default`, which ends the change. No other key can be changed.
+- `limits`: `off` serves the `limited` keys with an empty pot too. `on` ends that.
+- `extra`: dollars for the `limited` keys once their pot is empty.
+- What they spend beyond the pot because of a change counts toward
+  `agent-limits.extra-usd-per-day`. At that amount the changes that allow it end by
+  themselves. It counts again from midnight in `timezone`.
+- `id` is yours. The same `id` again gets the first answer and changes nothing.
+- A change past a bound is refused whole, with the bound in the answer.
+- Changes and the day's sums survive a restart. A change that can't be stored gets a `503`
+  `not_ready` and isn't made.
+- A key or an email address in `reason` or `thread` is stored as `[key]` or `[email]`.
+
+With `enforce: off` nothing a change does reaches a `limited` key.
+
+## The refusal
 
 A refused call reaches no login and no upstream, sets no cooldown and isn't retried. A route
 goes on to its next provider first. The answer is a `429`, with `Retry-After` (61 seconds or
@@ -163,6 +206,11 @@ key and every login, with the login's email masked. Without the block the answer
   dollars predicted within `hold-margin`. 9 of them have to pass.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
   login was used elsewhere. They teach no rate, and count in the check.
+- `providers[].spare`: whether it is `open`, `since` when, when and why it last closed, what is
+  left of it (`usd_now`), and what is expected by `expected_until` (`usd_expected`).
+- `limits`, `changes` and each key's `mode`, `mode_in_file` and `mode_until`: what is changed
+  now. `agent_bounds`: what the day's changes have used.
+- `events`: the last 24 hours of the feed.
 - `problems`: what is wrong with the ledger, the block, the names or the prices.
 - `null` means not known, never 0.
 
@@ -173,6 +221,15 @@ is one, so a retry adds one, and so does the use an image tool reports by itself
 attempt counts as a call, with the tokens it reported.
 
 Dollars are what the tokens would cost at API list price. They are not a bill.
+
+`GET /v1/budgets/events?after=<cursor>&limit=<1 to 500>` is the feed of the last 35 days,
+oldest first: changes made, ended and refused, and calls of a key with a guarantee that were
+refused. `next` is the cursor for the next call. A `control` key sees every event, another
+key its own.
+
+`GET /v1/budgets/forecast?hours=<1 to 168>` says per provider what `spare` keys can use now
+and in the next hours, when spare capacity opens, what the `limited` keys may use, and which
+free resets expire.
 
 ## Prices
 
@@ -190,9 +247,10 @@ past as well. Prices that depend on the time of day are left out.
 
 Sums per hour, key, provider, login, model, prompt size and service tier, for 35 days, in
 the proxy's KV store (`server.kv-store`) under `kb:v1:`. A login is stored by its index,
-never by its email. The pots and the day's refusals are kept there too. All of it is written
-every 10 seconds and at shutdown, after the last usage records are in. A crash loses up to
-10 seconds. When the store is off or can't be read, counting goes on in memory, `problems`
+never by its email. The pots, the day's refusals, the changes and the feed are kept there too. A change is
+written before it is answered, spare's opening before it counts, and an event before it is
+shown. The rest is written every 10 seconds and at shutdown, after the last usage records are
+in, so a crash loses up to 10 seconds of it. When the store is off or can't be read, counting goes on in memory, `problems`
 says so, and calls aren't affected. In Home mode the ledger is off, and no call is refused.
 
 ## Switching a login on or off

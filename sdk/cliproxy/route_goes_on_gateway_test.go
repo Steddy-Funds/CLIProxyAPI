@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -103,6 +104,9 @@ func TestARouteGoesOnWhenItsFirstModelIsSwitchedOff(t *testing.T) {
 }
 
 func TestALoginSwitchedOffByHandStaysSoWhenItsSignInIsRefused(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		t.Skip("SSL_CERT_FILE isn't read here, so the gateway can't trust the fake providers")
+	}
 	t.Parallel()
 	const password, codexLogin = "made-up-password", "codex-bert@example.com.json"
 	for name, expiredWhileOff := range map[string]bool{"switched off and refused": true, "refused and switched off": false} {
@@ -124,7 +128,12 @@ func TestALoginSwitchedOffByHandStaysSoWhenItsSignInIsRefused(t *testing.T) {
 				g.untilRefused(routedCodexCalls[0])
 				g.switchInTheDashboard(password, codexLogin, true)
 			}
-			eventually(t, "the sign-in is refused", func() bool { return strings.Contains(g.log.String(), "invalid_grant") }, g.log.String)
+			var login ojson.Result
+			eventually(t, "the login is off and its sign-in is refused", func() bool {
+				_, listed := g.call(http.MethodGet, "/v8/management/credentials", password, "", nil)
+				login = ojson.Get(listed, `files.#(name=="`+codexLogin+`")`)
+				return login.Get("disabled").Bool() && login.Get("requires_sign_in").Bool()
+			}, func() string { return login.Raw })
 			eventually(t, "Codex's models are gone", func() bool {
 				_, listed := g.call(http.MethodGet, "/v1/models", "client-agent", "", nil)
 				return !strings.Contains(listed, "gpt-6.2-sol")

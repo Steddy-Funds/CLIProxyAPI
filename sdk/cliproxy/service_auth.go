@@ -170,17 +170,11 @@ func (s *Service) handleAuthUpdates(ctx context.Context, updates []watcher.AuthU
 			}
 			needsAliasRebuild = true
 			authForRegistration := auth
-			expectedGeneration := authForRegistration.Generation
-			expectedDisabled := authForRegistration.Disabled
-			authID := authForRegistration.ID
-			wait := startedWaitByID[authID]
+			wait := startedWaitByID[authForRegistration.ID]
 			tasks = append(tasks, modelRegistrationTask{
 				phase:    modelRegistrationPhase(authForRegistration),
 				category: modelRegistrationCategory(authForRegistration),
 				run: func(compatCache *openAICompatibilityRegistrationCache) {
-					if s.shouldSkipModelRegistration(authID, expectedGeneration, expectedDisabled) {
-						return
-					}
 					s.completeModelRegistrationForAuthWithCache(registrationCtx, authForRegistration, compatCache)
 				},
 				done: func() {
@@ -599,20 +593,6 @@ func waitAuthRegistrations(waits []chan struct{}) {
 		}
 		<-ch
 	}
-}
-
-func (s *Service) shouldSkipModelRegistration(authID string, expectedGeneration uint64, expectedDisabled bool) bool {
-	if s == nil || s.coreManager == nil || strings.TrimSpace(authID) == "" {
-		return true
-	}
-	current, ok := s.coreManager.GetByID(authID)
-	if !ok || current == nil {
-		return !expectedDisabled
-	}
-	if expectedGeneration > 0 && current.Generation > expectedGeneration {
-		return true
-	}
-	return current.Disabled != expectedDisabled
 }
 
 func (s *Service) completeModelRegistrationForAuth(ctx context.Context, auth *coreauth.Auth) {

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -139,6 +140,8 @@ type Book struct {
 	loaded    bool
 	lost      int
 	writtenTo kvstore.KVClient
+
+	merges atomic.Int64
 }
 
 var _ Ledger = (*Book)(nil)
@@ -424,6 +427,8 @@ func (b *Book) Loaded() (loaded bool, lost int) {
 	return b.loaded, b.lost
 }
 
+func (b *Book) MergesOfEarlierUse() int64 { return b.merges.Load() }
+
 func (b *Book) Load(ctx context.Context, now time.Time) error {
 	b.flushing.Lock()
 	defer b.flushing.Unlock()
@@ -504,6 +509,9 @@ func (b *Book) loadHours(ctx context.Context, hours []int64) error {
 func (b *Book) addStored(hour int64, lines []storedLine) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(lines) > 0 {
+		b.merges.Add(1)
+	}
 	for _, stored := range lines {
 		b.add(EntryKey{
 			Hour: hour, Key: stored.Key, Provider: stored.Provider, Login: stored.Login,
