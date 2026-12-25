@@ -51,8 +51,6 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 }
 
 func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
-	s.keyBudgets.SetLevels(levels)
-	s.keyBudgetGate.SetLevels(levels)
 	s.keyBudgetRedeemer.SetLevels(levels)
 }
 

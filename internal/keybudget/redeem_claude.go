@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -103,6 +105,7 @@ func (c claudeResets) redeem(ctx context.Context, login RedeemableLogin, grant, 
 var (
 	errNotSent     = errors.New("the request failed")
 	errOtherAnswer = errors.New("another request was answered")
+	errNotInATest  = errors.New("a test may only call a loopback address")
 )
 
 func (c claudeResets) send(ctx context.Context, login RedeemableLogin, method, path string, body []byte) (int, []byte, error) {
@@ -116,6 +119,9 @@ func (c claudeResets) send(ctx context.Context, login RedeemableLogin, method, p
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 		oneSendOnly(req)
+	}
+	if testing.Testing() && !net.ParseIP(req.URL.Hostname()).IsLoopback() {
+		return 0, nil, errNotInATest
 	}
 	resp, err := login.Do(ctx, req)
 	if err != nil {
