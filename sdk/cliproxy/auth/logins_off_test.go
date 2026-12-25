@@ -78,30 +78,30 @@ func TestLoginsOffIsSaidOnlyWhenEveryLoginIsSwitchedOffByHand(t *testing.T) {
 		"one is on":                            {budgetModel, nil, setup{off("claude", nil), on("claude", nil)}, nil},
 		"one is on and its list is pending":    {budgetModel, nil, setup{off("claude", nil), withoutModels("claude")}, nil},
 		"one is on and doesn't have the model": {"claude-opus-5", nil, setup{off("claude", nil), on("claude", nil)}, nil},
-		"one is signed out":                    {budgetModel, nil, setup{off("claude", nil), off("claude", func(auth *Auth) { auth.RequiresSignIn = true })}, nil},
-		"one lost its grant": {budgetModel, nil, setup{off("claude", nil), off("claude", func(auth *Auth) {
+		"one is signed out as well":            {budgetModel, nil, setup{off("claude", nil), off("claude", func(auth *Auth) { auth.RequiresSignIn = true })}, []string{"claude"}},
+		"one lost its grant as well": {budgetModel, nil, setup{off("claude", nil), off("claude", func(auth *Auth) {
 			auth.LastError = &Error{Code: "invalid_grant", Message: "invalid_grant"}
-		})}, nil},
+		})}, []string{"claude"}},
 		"one is on hold at Anthropic": {budgetModel, nil, setup{off("claude", nil), off("claude", persistClaudeAccountOnHoldMetadata)}, nil},
 		"one broke the terms": {"gemini-3.1-flash-lite", nil, setup{off("antigravity", nil), off("antigravity", func(auth *Auth) {
 			auth.Metadata[antigravityTOSViolationMetaKey] = true
 		})}, nil},
-		"one was removed":                         {budgetModel, nil, setup{off("claude", nil), off("claude", func(auth *Auth) { auth.StatusMessage = removedByTheDashboard })}, []string{"claude"}},
-		"all were removed":                        {budgetModel, nil, setup{off("claude", func(auth *Auth) { auth.StatusMessage = removedByTheDashboard })}, nil},
-		"a typo":                                  {"claude-opus-55", nil, setup{off("claude", nil), off("codex", nil), off("antigravity", nil)}, nil},
-		"another provider's model":                {codexModel, nil, setup{off("claude", nil)}, nil},
-		"a model the switched-off plan lacks":     {codexModel, nil, setup{off("codex", func(auth *Auth) { auth.Attributes["plan_type"] = "free" })}, nil},
-		"a model the switched-off login hides":    {budgetModel, nil, setup{off("claude", func(auth *Auth) { auth.Attributes["excluded_models"] = "claude-opus-*" })}, nil},
-		"an alias of a switched-off login":        {"best-gemini", nil, setup{off("antigravity", nil)}, []string{"antigravity"}},
-		"a bare Gemini family":                    {"gemini-4-neon", nil, setup{off("antigravity", nil)}, []string{"antigravity"}},
-		"Antigravity's list is pending":           {"gemini-4-neon", nil, setup{off("antigravity", nil), withoutModels("antigravity")}, nil},
-		"a model two providers have, both off":    {"claude-sonnet-4-6", nil, setup{off("claude", nil), off("antigravity", nil)}, []string{"claude", "antigravity"}},
-		"a route over two providers, both off":    {budgetModel, []string{codexModel}, setup{off("codex", nil), off("claude", nil)}, []string{"claude"}},
-		"a route over three providers, all off":   {budgetModel, []string{codexModel, "gemini-4-neon"}, setup{off("codex", nil), off("claude", nil), off("antigravity", nil)}, []string{"claude"}},
-		"a route's second provider is on":         {budgetModel, []string{codexModel}, setup{off("claude", nil), on("codex", nil)}, []string{"claude"}},
-		"a route's second provider is signed out": {budgetModel, []string{codexModel}, setup{off("claude", nil), off("codex", func(auth *Auth) { auth.RequiresSignIn = true })}, []string{"claude"}},
-		"a route's fallback nobody serves":        {budgetModel, []string{"made-up"}, setup{off("claude", nil)}, []string{"claude"}},
-		"a route that allows one provider":        {"claude-sonnet-4-6", []string{"made-up"}, setup{off("claude", nil), off("antigravity", nil), allows("antigravity")}, []string{"antigravity"}},
+		"one was removed":                                {budgetModel, nil, setup{off("claude", nil), off("claude", func(auth *Auth) { auth.StatusMessage = removedByTheDashboard })}, []string{"claude"}},
+		"all were removed":                               {budgetModel, nil, setup{off("claude", func(auth *Auth) { auth.StatusMessage = removedByTheDashboard })}, nil},
+		"a typo":                                         {"claude-opus-55", nil, setup{off("claude", nil), off("codex", nil), off("antigravity", nil)}, nil},
+		"another provider's model":                       {codexModel, nil, setup{off("claude", nil)}, nil},
+		"a model the switched-off plan lacks":            {codexModel, nil, setup{off("codex", func(auth *Auth) { auth.Attributes["plan_type"] = "free" })}, nil},
+		"a model the switched-off login hides":           {budgetModel, nil, setup{off("claude", func(auth *Auth) { auth.Attributes["excluded_models"] = "claude-opus-*" })}, nil},
+		"an alias of a switched-off login":               {"best-gemini", nil, setup{off("antigravity", nil)}, []string{"antigravity"}},
+		"a bare Gemini family":                           {"gemini-4-neon", nil, setup{off("antigravity", nil)}, []string{"antigravity"}},
+		"Antigravity's list is pending":                  {"gemini-4-neon", nil, setup{off("antigravity", nil), withoutModels("antigravity")}, nil},
+		"a model two providers have, both off":           {"claude-sonnet-4-6", nil, setup{off("claude", nil), off("antigravity", nil)}, []string{"claude", "antigravity"}},
+		"a route over two providers, both off":           {budgetModel, []string{codexModel}, setup{off("codex", nil), off("claude", nil)}, []string{"claude"}},
+		"a route over three providers, all off":          {budgetModel, []string{codexModel, "gemini-4-neon"}, setup{off("codex", nil), off("claude", nil), off("antigravity", nil)}, []string{"claude"}},
+		"a route's second provider is on":                {budgetModel, []string{codexModel}, setup{off("claude", nil), on("codex", nil)}, []string{"claude"}},
+		"a route's first provider is signed out as well": {budgetModel, []string{codexModel}, setup{off("claude", func(auth *Auth) { auth.RequiresSignIn = true }), on("codex", nil)}, []string{"claude"}},
+		"a route's fallback nobody serves":               {budgetModel, []string{"made-up"}, setup{off("claude", nil)}, []string{"claude"}},
+		"a route that allows one provider":               {"claude-sonnet-4-6", []string{"made-up"}, setup{off("claude", nil), off("antigravity", nil), allows("antigravity")}, []string{"antigravity"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newModelRouteTest(t, test.model, test.fallbacks...)
@@ -153,11 +153,11 @@ func TestARouteGoesPastModelsWhoseLoginsAreSwitchedOff(t *testing.T) {
 			r.switchedOff("two", "codex", nil)
 			r.switchedOff("three", "antigravity", nil)
 		}, off: []string{"claude", "codex", "antigravity"}},
-		"the others are signed out": {setup: func(r *modelRouteTest) {
+		"the others are signed out as well": {setup: func(r *modelRouteTest) {
 			r.switchedOff("one", "claude", nil)
 			r.switchedOff("two", "codex", signedOut)
 			r.switchedOff("three", "antigravity", signedOut)
-		}, off: []string{"claude"}},
+		}, off: []string{"claude", "codex", "antigravity"}},
 		"a provider the route doesn't allow has the model": {setup: func(r *modelRouteTest) {
 			r.switchedOff("one", "claude", nil)
 			r.add(&Auth{ID: "house", Provider: "house", Status: StatusActive}, budgetModel)
@@ -276,9 +276,9 @@ func TestADirectSelectionSaysThatEveryLoginIsOff(t *testing.T) {
 		"both off, for a model": {func(r *modelRouteTest) { r.switchedOff("two", "codex", nil) }, codexModel, true},
 		"both off, for a typo":  {func(r *modelRouteTest) { r.switchedOff("two", "codex", nil) }, "gpt-62-sol", false},
 		"the other is a key":    {func(r *modelRouteTest) { r.loginAs("two", "codex", apiKey) }, "", true},
-		"the other is signed out": {func(r *modelRouteTest) {
+		"both off, and one signed out": {func(r *modelRouteTest) {
 			r.switchedOff("two", "codex", func(auth *Auth) { auth.RequiresSignIn = true })
-		}, "", false},
+		}, "", true},
 		"the other is cooling down":      {func(r *modelRouteTest) { r.loginAs("two", "codex", coolingDown) }, "", false},
 		"the other failed its last call": {func(r *modelRouteTest) { r.loginAs("two", "codex", unauthorized) }, "", false},
 	} {
