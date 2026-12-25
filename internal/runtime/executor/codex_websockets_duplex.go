@@ -66,6 +66,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	// Explicit creates have their own request settings. Automatic successors
 	// inherit the preceding response settings, just as they do upstream.
 	var metadataMu sync.Mutex
+	turns := cliproxyexecutor.WebsocketTurnsFrom(ctx)
 	pending := []*codexWebsocketPrepared{initial}
 	// Serialize explicit creates against steering continuations. A response.created
 	// alone does not identify whether upstream created it automatically.
@@ -164,6 +165,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	}
 	go func() {
 		defer close(writerDone)
+		admittedNotSent := false
+		answerHere := func() {
+			if admittedNotSent {
+				admittedNotSent = false
+				turns.AnsweredHere()
+			}
+		}
 		failWithClassification := func(err error, preserveClassification bool) {
 			select {
 			case writeErrors <- writerFailure{err: err, preserveClassification: preserveClassification}:
@@ -173,6 +181,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		}
 		fail := func(err error) { failWithClassification(err, false) }
 		emitDuplexError := func(status int, errType, code, param, message, eventID string) bool {
+			answerHere()
 			errBody := map[string]string{
 				"type":    errType,
 				"message": message,
@@ -223,6 +232,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			boundModel = req.Model
 		}
 		authorizePayload := func(payload []byte, forceBoundModel bool) (allowed bool, keepOpen bool) {
+			admittedNotSent = false
 			authPayload := payload
 			explicitModel := strings.TrimSpace(ojson.GetBytesNoCopy(authPayload, "model").String())
 			if boundModel != "" && json.Valid(authPayload) && (forceBoundModel || explicitModel == "" || explicitModel == req.Model) {
@@ -244,6 +254,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					return false, false
 				}
 			}
+			admittedNotSent = true
 			return true, true
 		}
 		finalBeforeHeaders := func(current, intercepted http.Header, clear []string) http.Header {
@@ -291,6 +302,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			return out
 		}
 		rejectTerminated := func(resp cliproxyexecutor.RequestAfterAuthInterceptResponse) bool {
+			answerHere()
 			status := resp.StatusCode
 			if status < 400 || status > 599 {
 				status = http.StatusForbidden
@@ -529,6 +541,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					return emitDuplexError(status, errType, "", "", errCompact.Error(), eventID)
 				}
+				answerHere()
 				chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(turnBaseModel, compactionResp.Payload)
 				if errChunks != nil {
 					return emitDuplexError(http.StatusBadGateway, "server_error", "", "", errChunks.Error(), eventID)
@@ -694,6 +707,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				payload := message.Payload
 				consumedPayload = payload
+				admittedNotSent = false
 				if !json.Valid(payload) {
 					if !reject("invalid websocket request JSON") {
 						return
@@ -1033,6 +1047,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				responseActive = true
 				releaseSteeringSettings(parent)
 				metadataMu.Unlock()
+				turns.Started()
 				wakeWriter()
 				if !establishing {
 					errReplacedUnfinished := newCodexIncompleteStreamError()
@@ -1080,6 +1095,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					} else {
 						consumeSubmission()
 					}
+					turns.SteerFailed()
 					releaseSteeringSettings(parent)
 				case "response.steer.pending":
 					// Tool results may already be waiting in the writer. No automatic
@@ -1187,6 +1203,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					return
 				}
 			}
+			if !isInitialResponse && (eventType == "response.failed" || eventType == "error") {
+				if eventReporter != reporter {
+					turns.Refused()
+				} else {
+					turns.Ended()
+				}
+			}
 			if eventType == "response.output_item.done" {
 				collectCodexOutputItemDone(payload, outputItems, &outputFallback)
 			}
@@ -1232,6 +1255,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					reporter.EnsurePublished(ctx)
 				}
 				publishCodexImageToolUsageWithOutputItems(ctx, reporter, current.clientBody, payload, outputItems, outputFallback)
+				turns.Ended()
 				if e.duplexStateObserver != nil {
 					e.duplexStateObserver("terminal_pending", false)
 				}

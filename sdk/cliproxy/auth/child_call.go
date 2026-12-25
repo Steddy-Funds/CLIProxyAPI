@@ -19,7 +19,9 @@ type childBudgetHolder struct{ budget ChildBudget }
 func (m *Manager) SetChildBudget(budget ChildBudget) { m.childBudget.Store(&childBudgetHolder{budget}) }
 
 type ChildCall struct {
-	id string
+	id      string
+	steers  bool
+	reports openReports
 
 	mu     sync.Mutex
 	asked  bool

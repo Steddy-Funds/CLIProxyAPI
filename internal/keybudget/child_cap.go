@@ -21,9 +21,11 @@ type ChildCap struct {
 }
 
 type childCalls struct {
-	count   int
-	micros  int64
-	booking chan struct{}
+	count  int
+	micros int64
+
+	unbooked  int
+	allBooked chan struct{}
 }
 
 var _ auth.ChildBudget = (*ChildCap)(nil)
@@ -50,43 +52,52 @@ func (c *ChildCap) AdmitChild(ctx context.Context, childID, parent string, provi
 	c.underWay[childID] = calls
 	calls.count++
 	calls.micros += expected
-	return func() { c.end(childID, calls, expected) }, nil
+	return func() { c.end(ctx, childID, calls, expected) }, nil
 }
 
-func (c *ChildCap) end(childID string, calls *childCalls, expected int64) {
-	booked := make(chan struct{})
+func (c *ChildCap) end(ctx context.Context, childID string, calls *childCalls, expected int64) {
 	c.mu.Lock()
-	calls.booking = booked
+	if calls.unbooked == 0 {
+		calls.allBooked = make(chan struct{})
+	}
+	calls.unbooked++
 	c.mu.Unlock()
-	c.afterBooked(func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		defer close(booked)
-		calls.count--
-		calls.micros -= expected
-		if calls.booking == booked {
-			calls.booking = nil
-		}
-		if calls.count == 0 {
-			delete(c.underWay, childID)
-		}
+	book := sync.OnceFunc(func() { c.afterBooked(func() { c.release(childID, calls, expected) }) })
+	neverReported := time.AfterFunc(longestWaitForABooking, book)
+	auth.WhenUseIsReported(ctx, func() {
+		neverReported.Stop()
+		book()
 	})
+}
+
+func (c *ChildCap) release(childID string, calls *childCalls, expected int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	calls.count--
+	calls.micros -= expected
+	if calls.unbooked--; calls.unbooked == 0 {
+		close(calls.allBooked)
+		calls.allBooked = nil
+	}
+	if calls.count == 0 {
+		delete(c.underWay, childID)
+	}
 }
 
 func (c *ChildCap) waitUntilEndedCallsAreBooked(ctx context.Context, childID string) {
 	c.mu.Lock()
-	var booking chan struct{}
+	var allBooked chan struct{}
 	if calls := c.underWay[childID]; calls != nil {
-		booking = calls.booking
+		allBooked = calls.allBooked
 	}
 	c.mu.Unlock()
-	if booking == nil {
+	if allBooked == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, longestWaitForABooking)
 	defer cancel()
 	select {
-	case <-booking:
+	case <-allBooked:
 	case <-ctx.Done():
 	}
 }

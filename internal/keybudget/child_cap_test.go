@@ -212,3 +212,55 @@ func TestACallThatMayRunOnSeveralProvidersCountsAsTheDearest(t *testing.T) {
 		b.wantRefused("a call that may cost all of the cap is under way")
 	}
 }
+
+func TestACallIsUnderWayUntilItsUseIsReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(2.0))
+		ctx, _ := auth.WithChildCall(t.Context(), "child-1")
+		failed, served := auth.OpenUseReport(ctx), auth.OpenUseReport(ctx)
+		end, denied := b.cap.AdmitChild(ctx, "child-1", "agents", nil, testNow)
+		if denied != nil {
+			t.Fatal(denied)
+		}
+		end()
+		failed()
+		failed()
+		go func() {
+			time.Sleep(time.Second / 2)
+			b.spend(5)
+			served()
+		}()
+		b.wantRefused("its use was reported after its answer")
+	})
+}
+
+func TestACallThatNeverReportsIsUnderWayForASecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(0.25))
+		ctx, _ := auth.WithChildCall(t.Context(), "child-1")
+		auth.OpenUseReport(ctx)
+		end, _ := b.cap.AdmitChild(ctx, "child-1", "agents", nil, testNow)
+		end()
+		time.Sleep(time.Second + time.Millisecond)
+		synctest.Wait()
+		b.wantServed("a second later")
+	})
+}
+
+func TestTheNextCallWaitsForEveryCallThatEnded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(2.0))
+		slowCtx, _ := auth.WithChildCall(t.Context(), "child-1")
+		reported := auth.OpenUseReport(slowCtx)
+		endSlow, _ := b.cap.AdmitChild(slowCtx, "child-1", "agents", nil, testNow)
+		endQuick := b.wantServed("beside it")
+		endSlow()
+		endQuick()
+		go func() {
+			time.Sleep(time.Second / 2)
+			b.spend(5)
+			reported()
+		}()
+		b.wantRefused("the slow report is in")
+	})
+}
