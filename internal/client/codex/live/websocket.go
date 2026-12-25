@@ -125,6 +125,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		return dialer.DialContext(ctx, upstreamURL, request.Header)
 	}
 
+	reporter := helps.NewUsageReporter(ctx, "codex", selectionModel, selected)
 	upstream, handshakeResponse, errDial := dialUpstream(selected)
 	if errDial != nil {
 		status := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)
@@ -151,6 +152,8 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 			}
 			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", selectionModel, diagnosticBody)
 			log.WithField("status", status).Warnf("codex realtime websocket upstream handshake failed: %s", logging.SafeDiagnosticForLog(string(diagnosticBody)))
+		} else {
+			reporter.PublishFailure(ctx, &auth.Error{HTTPStatus: status, Message: errDial.Error()})
 		}
 		helps.RecordAPIWebsocketError(ctx, helpConfig, "dial", errDial)
 		if handshakeResponse != nil && handshakeResponse.StatusCode == http.StatusUnauthorized {
@@ -183,6 +186,13 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		return
 	}
 	closeHandshakeBody(handshakeResponse, "direct websocket handshake")
+	responses := newCallUsage(ctx, selectionModel, selected)
+	errSessionEnd := errRealtimeNotRelayed
+	defer func() {
+		if !responses.end() {
+			publishSessionWithoutResponse(ctx, reporter, errSessionEnd)
+		}
+	}()
 	closeUpstream := websocketCloseFunc("upstream", upstream)
 	defer func() { _ = closeUpstream() }()
 	if len(tokenSession) > 0 {
@@ -232,9 +242,10 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		}
 	}
 
-	if errRelay := relayWebsockets(downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
-		helps.RecordAPIWebsocketError(ctx, h.currentConfig(), "relay", errRelay)
-		log.WithError(errRelay).Debug("codex realtime direct websocket relay closed")
+	errSessionEnd = relayWebsockets(downstream, upstream, responses.observe)
+	if errSessionEnd != nil && !isNormalWebsocketClose(errSessionEnd) {
+		helps.RecordAPIWebsocketError(ctx, h.currentConfig(), "relay", errSessionEnd)
+		log.WithError(errSessionEnd).Debug("codex realtime direct websocket relay closed")
 	}
 }
 

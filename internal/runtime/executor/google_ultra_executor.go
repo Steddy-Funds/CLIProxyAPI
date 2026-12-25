@@ -292,11 +292,12 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		}
 		claudeInputTokens := helps.NewClaudeInputTokenState(opts.SourceFormat, sdktranslator.FormatInteractions, responseFormat, originalRequest)
 		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		sawTerminal := false
+		reporter.TrackStreamUsage(&streamUsage)
+		defer func() { reporter.PublishStreamEnd(ctx, sawTerminal) }()
 		var param any
 		helps.InitializeApplyPatchStream(ctx, sdktranslator.FormatInteractions, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, &param)
 		var frame []byte
-		sawTerminal := false
 		emitFrame := func() bool {
 			rawFrame := bytes.Clone(frame)
 			trimmed := bytes.TrimSpace(rawFrame)
@@ -402,7 +403,9 @@ func (e *GoogleUltraExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			return
 		}
 		if errScan != nil {
-			reporter.PublishFailure(ctx, errScan)
+			if ctx.Err() == nil || !sawTerminal {
+				reporter.PublishFailure(ctx, errScan)
+			}
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():
