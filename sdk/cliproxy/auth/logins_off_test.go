@@ -128,15 +128,54 @@ func TestLoginsOffIsSaidOnlyWhenEveryLoginIsSwitchedOffByHand(t *testing.T) {
 	}
 }
 
+func TestARouteGoesOnFromLoginsTheGatewayGaveUpOn(t *testing.T) {
+	const gemini = "gemini-3.1-flash-lite"
+	onHold := persistClaudeAccountOnHoldMetadata
+	for name, test := range map[string]struct {
+		model string
+		setup func(*modelRouteTest)
+		want  []string
+	}{
+		"on hold":           {budgetModel, func(r *modelRouteTest) { r.switchedOff("one", "claude", onHold) }, []string{"claude"}},
+		"against the terms": {gemini, func(r *modelRouteTest) { r.switchedOff("one", "antigravity", againstGooglesTerms) }, []string{"antigravity"}},
+		"one on hold and one off": {budgetModel, func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", onHold)
+			r.switchedOff("two", "claude", nil)
+		}, []string{"claude"}},
+		"one on hold and one that serves": {budgetModel, func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", onHold)
+			r.loginAs("two", "claude", nil)
+		}, nil},
+		"one off and one that doesn't have the model": {"claude-opus-5", func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", nil)
+			r.loginAs("two", "claude", nil)
+		}, []string{"claude"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, fallbacks := range [][]string{{codexModel}, nil} {
+				r := newModelRouteTest(t, test.model, fallbacks...)
+				test.setup(r)
+				want := test.want
+				if fallbacks == nil {
+					want = nil
+				}
+				if off, goesOnFrom := r.manager.LoginsOffForUnroutable(test.model); off != nil || !slices.Equal(goesOnFrom, want) {
+					t.Errorf("fallbacks %v: %v, goes on from %v, want %v", fallbacks, off, goesOnFrom, want)
+				}
+			}
+		})
+	}
+}
+
 func TestARouteGoesPastModelsWhoseLoginsAreSwitchedOff(t *testing.T) {
 	const gemini = "gemini-3.1-flash-lite"
-	signedOut := func(auth *Auth) { auth.RequiresSignIn = true }
 	for name, test := range map[string]struct {
 		setup     func(*modelRouteTest)
 		allowed   []string
 		providers []string
 		servedBy  string
 		off       []string
+		says      string
 	}{
 		"the second is on": {setup: func(r *modelRouteTest) {
 			r.switchedOff("one", "claude", nil)
@@ -158,6 +197,25 @@ func TestARouteGoesPastModelsWhoseLoginsAreSwitchedOff(t *testing.T) {
 			r.switchedOff("two", "codex", signedOut)
 			r.switchedOff("three", "antigravity", signedOut)
 		}, off: []string{"claude", "codex", "antigravity"}},
+		"the first is on hold": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", persistClaudeAccountOnHoldMetadata)
+			r.loginAs("two", "codex", nil)
+		}, servedBy: "two"},
+		"the first is on hold and the second against the terms": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", persistClaudeAccountOnHoldMetadata)
+			r.switchedOff("three", "antigravity", againstGooglesTerms)
+		}, says: "auth_unavailable: no auth available"},
+		"the first is on hold and the second is off": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", persistClaudeAccountOnHoldMetadata)
+			r.switchedOff("two", "codex", nil)
+		}, says: "auth_unavailable: no auth available"},
+		"the first is on hold and the second signed out": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", persistClaudeAccountOnHoldMetadata)
+			r.loginAs("two", "codex", func(auth *Auth) {
+				auth.Metadata = map[string]any{"access_token": "made-up-token"}
+				signedOut(auth)
+			})
+		}, says: "auth_unavailable: Gateway: every Codex login needs a new sign-in: no auth available"},
 		"a provider the route doesn't allow has the model": {setup: func(r *modelRouteTest) {
 			r.switchedOff("one", "claude", nil)
 			r.add(&Auth{ID: "house", Provider: "house", Status: StatusActive}, budgetModel)
@@ -180,6 +238,12 @@ func TestARouteGoesPastModelsWhoseLoginsAreSwitchedOff(t *testing.T) {
 				return
 			}
 			r.wantCalls()
+			if test.says != "" {
+				if err == nil || err.Error() != test.says {
+					t.Errorf("%v, want %s", err, test.says)
+				}
+				return
+			}
 			if refusal, ok := errors.AsType[*LoginsOff](err); !ok || !slices.Equal(refusal.Providers, test.off) {
 				t.Errorf("%v, want %v switched off", err, test.off)
 			}

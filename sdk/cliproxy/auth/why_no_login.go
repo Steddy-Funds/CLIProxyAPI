@@ -59,7 +59,7 @@ func whyLoginIsBlocked(ctx context.Context, auth *Auth, model string, now time.T
 	if auth.AuthKind() == AuthKindAPIKey || !isLoginProvider(canonicalSchedulingProvider(auth.Provider)) {
 		return notNamed, time.Time{}
 	}
-	if hasUnauthorizedAuthFailure(auth) || auth.RequiresSignIn && !auth.HasValidAccessToken(now) {
+	if whyGivenUp(auth, now) == signInNeeded {
 		return signInRefused, time.Time{}
 	}
 	const evenWithAnExpiredToken = true

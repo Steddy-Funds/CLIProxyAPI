@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -143,19 +144,121 @@ func TestALoginSwitchedOffByHandStaysSoWhenItsSignInIsRefused(t *testing.T) {
 	}
 }
 
-func (f gatewayFiles) expireLogin(t *testing.T, name string) {
-	t.Helper()
-	path := filepath.Join(f.dir, "auths", name)
-	login, err := os.ReadFile(path)
+func TestARouteGoesOnWhenItsFirstLoginIsOnHold(t *testing.T) {
+	t.Parallel()
+	const claudeLogin = "claude-anna@example.com.json"
+	eachBudgetsBlock(t, func(t *testing.T, budgets bool) {
+		upstream, attempts := fakeUpstream(t)
+		fake := fakeProvidersBehindAProxy(t)
+		fake.accountOnHold.Store(true)
+		fake.claudeSays.Store(aLoginIsSignedOut)
+		files := routedGateway(t, upstream, budgets)
+		files.env = []string{"SSL_CERT_FILE=" + fake.certFile}
+		files.edit(t, strings.Replace(claudeKeysPart, "UPSTREAM", upstream, 1), "")
+		files.addLogin(t, "claude", "anna@example.com", fake.proxyURL, false)
+		heldSince := func() string {
+			t.Helper()
+			login := files.readLogin(t, claudeLogin)
+			if ojson.GetBytes(login, "given_up.reason").String() != "account_on_hold" {
+				t.Fatalf("%s", login)
+			}
+			return ojson.GetBytes(login, "given_up.since").String()
+		}
+		served := func(g *gateway) {
+			t.Helper()
+			for _, call := range routedClaudeCalls {
+				before := attempts.Load()
+				if status, body := g.call(http.MethodPost, call.path, "client-agent", call.body, nil); status != http.StatusOK || attempts.Load() == before {
+					t.Errorf("%s: %d %s", call.path, status, body)
+				}
+			}
+		}
+		g := files.startServing(t, "house-model", "gpt-6.2-sol", "claude-opus-5-5")
+		eventually(t, "the login is put on hold", func() bool {
+			_, _ = g.call(http.MethodPost, routedClaudeCalls[0].path, "client-agent", routedClaudeCalls[0].body, nil)
+			return ojson.GetBytes(files.readLogin(t, claudeLogin), "disabled").Bool()
+		}, g.log.String)
+		served(g)
+		since := heldSince()
+		g.end(syscall.SIGTERM)
+
+		g = files.startServing(t, "house-model", "gpt-6.2-sol")
+		served(g)
+		if after := heldSince(); after != since || since == "" {
+			t.Errorf("held since %q, after a restart since %q", since, after)
+		}
+		g.end(syscall.SIGTERM)
+
+		files.edit(t, strings.Replace(codexKeysPart, "UPSTREAM", upstream, 1), "")
+		files.login(t, "codex", "one", true)
+		g = files.startServing(t, "house-model")
+		for _, call := range routedClaudeCalls {
+			if status, body := g.call(http.MethodPost, call.path, "client-agent", call.body, nil); status != http.StatusServiceUnavailable || strings.Contains(body, "switched off") {
+				t.Errorf("%s with nothing left on the route: %d %s", call.path, status, body)
+			}
+		}
+	})
+}
+
+func TestSinceWhenALoginNeedsASignInIsKeptInItsFile(t *testing.T) {
+	t.Parallel()
+	const codexLogin = "codex-bert@example.com.json"
+	upstream, _ := fakeUpstream(t)
+	fake := fakeProvidersBehindAProxy(t)
+	fake.codexSays.Store(aLoginIsSignedOut)
+	files := routedGateway(t, upstream, false)
+	files.env = []string{"SSL_CERT_FILE=" + fake.certFile}
+	files.edit(t, strings.Replace(codexKeysPart, "UPSTREAM", upstream, 1), "")
+	files.addLogin(t, "codex", "bert@example.com", fake.proxyURL, false)
+	noted := func() ojson.Result { return ojson.GetBytes(files.readLogin(t, codexLogin), "given_up") }
+
+	g := files.startServing(t, "house-model", "gpt-6.2-sol", "claude-opus-5-5")
+	g.untilRefused(routedCodexCalls[0])
+	eventually(t, "it is noted", func() bool { return noted().Get("reason").String() == "sign_in" }, g.log.String)
+	g.end(syscall.SIGTERM)
+	const longAgo = "2026-12-01T08:00:00Z"
+	login, err := ojson.SetBytes(files.readLogin(t, codexLogin), "given_up.since", longAgo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if login, err = ojson.SetBytes(login, "expired", time.Now().Add(-time.Hour).Format(time.RFC3339)); err != nil {
+	files.writeLogin(t, codexLogin, login)
+
+	g = files.startServing(t, "house-model", "gpt-6.2-sol", "claude-opus-5-5")
+	g.untilRefused(routedCodexCalls[0])
+	for _, call := range routedCodexCalls {
+		if status, body := g.call(http.MethodPost, call.path, "client-agent", call.body, nil); status != http.StatusOK {
+			t.Errorf("%s: %d %s", call.path, status, body)
+		}
+	}
+	g.end(syscall.SIGTERM)
+	if note := noted(); note.Get("reason").String() != "sign_in" || note.Get("since").String() != longAgo {
+		t.Errorf("%s", note.Raw)
+	}
+}
+
+func (f gatewayFiles) readLogin(t *testing.T, name string) []byte {
+	t.Helper()
+	login, err := os.ReadFile(filepath.Join(f.dir, "auths", name))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(path, login, 0o600); err != nil {
+	return login
+}
+
+func (f gatewayFiles) writeLogin(t *testing.T, name string, login []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.dir, "auths", name), login, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (f gatewayFiles) expireLogin(t *testing.T, name string) {
+	t.Helper()
+	login, err := ojson.SetBytes(f.readLogin(t, name), "expired", time.Now().Add(-time.Hour).Format(time.RFC3339))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.writeLogin(t, name, login)
 }
 
 func (g *gateway) untilRefused(call pathCall) {

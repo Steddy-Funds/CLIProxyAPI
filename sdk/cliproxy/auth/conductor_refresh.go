@@ -2282,6 +2282,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			}
 		}
 		m.mu.Unlock()
+		m.rememberGivingUp(ctx, id, checkNow)
 		if shouldReschedule {
 			m.queueRefreshReschedule(id)
 		} else if shouldUnschedule {
@@ -2674,6 +2675,8 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 		m.persistRefreshedTOSViolation(ctx, id, base)
 	} else if decision.accountOnHold {
 		m.persistRefreshedClaudeAccountOnHold(ctx, id, base)
+	} else {
+		m.rememberGivingUp(ctx, id, now)
 	}
 	if disabledSnapshot != nil {
 		m.forgetWeightedAuthUpTo(disabledSnapshot.ID, disabledSnapshot.RegistrationEpoch, disabledSnapshot.Generation)

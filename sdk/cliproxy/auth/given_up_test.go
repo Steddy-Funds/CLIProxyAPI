@@ -1,0 +1,280 @@
+package auth
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+type loginFile struct {
+	Store
+	saved *Auth
+	saves int
+}
+
+func (f *loginFile) Save(_ context.Context, auth *Auth) (string, error) {
+	f.saved = auth.Clone()
+	f.saved.Metadata["disabled"] = auth.Disabled
+	f.saves++
+	return auth.ID, nil
+}
+
+func (f *loginFile) loaded(t *testing.T) *Manager {
+	t.Helper()
+	m := NewManager(f, nil, nil)
+	auth := &Auth{ID: f.saved.ID, Provider: f.saved.Provider, Status: StatusActive, Attributes: f.saved.Attributes, Metadata: CloneMetadata(f.saved.Metadata)}
+	if off, _ := auth.Metadata["disabled"].(bool); off {
+		auth.Disabled, auth.Status = true, StatusDisabled
+	}
+	if _, err := m.Register(WithSkipPersist(context.Background()), auth); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func (f *loginFile) noteIsFrom(t *testing.T, since time.Time) {
+	t.Helper()
+	note, ok := f.saved.Metadata[givenUpKey].(map[string]any)
+	if !ok {
+		t.Fatalf("no note in the login's file: %v", f.saved.Metadata)
+	}
+	note[givenUpSinceKey] = since.Format(time.RFC3339)
+}
+
+func madeUpLogin(provider string, change func(*Auth)) *loginFile {
+	auth := &Auth{ID: provider + "-anna", Provider: provider, Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth}, Metadata: map[string]any{
+		"access_token": "made-up-token", "refresh_token": "made-up-refresh-token",
+	}}
+	if change != nil {
+		change(auth)
+	}
+	return &loginFile{saved: auth}
+}
+
+func (m *Manager) change(t *testing.T, id string, change func(*Auth)) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	change(m.auths[id])
+}
+
+func signedOut(auth *Auth) {
+	auth.RequiresSignIn = true
+	auth.Metadata["expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+}
+
+func refusedForGood(auth *Auth) {
+	auth.Unavailable, auth.Status = true, StatusError
+	auth.LastError = &Error{Code: "unauthorized", HTTPStatus: http.StatusUnauthorized}
+}
+
+func switchedOffInTheDashboard(auth *Auth) {
+	auth.Disabled, auth.Status = true, StatusDisabled
+	auth.Metadata["disabled"] = true
+}
+
+func heldByAnthropic(auth *Auth) {
+	auth.Disabled, auth.Status = true, StatusDisabled
+	persistClaudeAccountOnHoldMetadata(auth)
+}
+
+func againstGooglesTerms(auth *Auth) {
+	auth.Disabled, auth.Status = true, StatusDisabled
+	persistTOSViolationMetadata(auth, nil)
+}
+
+func TestWhyTheGatewayGaveUpOnALogin(t *testing.T) {
+	both := func(changes ...func(*Auth)) func(*Auth) {
+		return func(auth *Auth) {
+			for _, change := range changes {
+				change(auth)
+			}
+		}
+	}
+	for name, test := range map[string]struct {
+		provider string
+		now      func(*Auth)
+		signIn   bool
+		held     string
+	}{
+		"serves":                       {"claude", func(*Auth) {}, false, ""},
+		"signed out":                   {"codex", signedOut, true, ""},
+		"refused for good":             {"claude", refusedForGood, true, ""},
+		"its access token still works": {"codex", func(auth *Auth) { auth.RequiresSignIn = true }, false, ""},
+		"used up": {"claude", func(auth *Auth) {
+			auth.Unavailable, auth.Status = true, StatusError
+			auth.NextRetryAfter = time.Now().Add(time.Hour)
+			auth.LastError = &Error{HTTPStatus: http.StatusTooManyRequests}
+		}, false, ""},
+		"switched off":                {"claude", switchedOffInTheDashboard, false, ""},
+		"switched off and signed out": {"claude", both(switchedOffInTheDashboard, signedOut), false, ""},
+		"on hold":                     {"claude", heldByAnthropic, false, "account_on_hold"},
+		"on hold and signed out":      {"claude", both(heldByAnthropic, signedOut), false, "account_on_hold"},
+		"against the terms":           {"antigravity", againstGooglesTerms, false, "terms"},
+		"an API key":                  {"claude", both(refusedForGood, func(auth *Auth) { auth.Attributes[AttributeAuthKind] = AuthKindAPIKey }), false, ""},
+		"no login of ours":            {"house", refusedForGood, false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin(test.provider, nil)
+			m, id := file.loaded(t), file.saved.ID
+			m.change(t, id, test.now)
+			before := time.Now().Truncate(time.Second)
+			signInSince, signIn := m.LoginNeedsSignInSince(id)
+			why, heldSince, held := m.LoginHeldByProvider(id)
+			if signIn != test.signIn || why != test.held || held != (test.held != "") {
+				t.Fatalf("needs a sign-in: %t, held: %q %t", signIn, why, held)
+			}
+			firstSeen := func(since time.Time) bool { return !since.Before(before) && !since.After(time.Now()) }
+			if firstSeen(signInSince) != signIn || firstSeen(heldSince) != held {
+				t.Errorf("since %v, held since %v", signInSince, heldSince)
+			}
+			wantSaves := 0
+			if signIn || held {
+				wantSaves = 1
+			}
+			if file.saves != wantSaves {
+				t.Errorf("saved %d times, want %d", file.saves, wantSaves)
+			}
+		})
+	}
+	m := madeUpLogin("claude", nil).loaded(t)
+	if _, needed := m.LoginNeedsSignInSince("made-up"); needed {
+		t.Error("a login nobody has")
+	}
+	if _, _, held := m.LoginHeldByProvider("made-up"); held {
+		t.Error("a login nobody has")
+	}
+}
+
+func TestSinceWhenStaysWhatItWasAfterARestart(t *testing.T) {
+	longAgo := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	for name, test := range map[string]struct {
+		provider     string
+		gaveUp       func(*Auth)
+		sinceIn      func(*Manager, string) (time.Time, bool)
+		afterRestart func(*Auth)
+	}{
+		"signed out, before a call finds it again": {"codex", signedOut, (*Manager).LoginNeedsSignInSince, func(*Auth) {}},
+		"signed out, found again":                  {"codex", signedOut, (*Manager).LoginNeedsSignInSince, signedOut},
+		"on hold":                                  {"claude", heldByAnthropic, heldSince, func(*Auth) {}},
+		"against the terms":                        {"antigravity", againstGooglesTerms, heldSince, func(*Auth) {}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin(test.provider, nil)
+			m, id := file.loaded(t), file.saved.ID
+			m.change(t, id, test.gaveUp)
+			if _, gaveUp := test.sinceIn(m, id); !gaveUp {
+				t.Fatal("the gateway gave up on it")
+			}
+			file.noteIsFrom(t, longAgo)
+
+			m, file.saves = file.loaded(t), 0
+			m.change(t, id, test.afterRestart)
+			m.rememberGivingUp(context.Background(), id, time.Now())
+			if since, gaveUp := test.sinceIn(m, id); !gaveUp || !since.Equal(longAgo) {
+				t.Errorf("%v %t", since, gaveUp)
+			}
+			if file.saves != 0 {
+				t.Errorf("saved %d times with nothing new", file.saves)
+			}
+		})
+	}
+}
+
+func heldSince(m *Manager, id string) (time.Time, bool) {
+	_, since, held := m.LoginHeldByProvider(id)
+	return since, held
+}
+
+func TestWhatEndsANeededSignIn(t *testing.T) {
+	longAgo := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	serve := func(t *testing.T, m *Manager, id string) {
+		m.MarkResult(context.Background(), Result{AuthID: id, Provider: "claude", Model: budgetModel, Success: true, Options: cliproxyexecutor.Options{}})
+	}
+	signInAgain := func(t *testing.T, m *Manager, id string) {
+		auth, _ := m.GetByID(id)
+		auth.Metadata["access_token"], auth.Metadata["refresh_token"] = "a-new-token", "a-new-refresh-token"
+		if _, err := m.Update(context.Background(), auth); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setOff := func(off bool) func(*testing.T, *Manager, string) {
+		return func(t *testing.T, m *Manager, id string) {
+			auth, _ := m.GetByID(id)
+			auth.Disabled, auth.Status, auth.Metadata["disabled"] = off, StatusActive, off
+			if off {
+				auth.Status = StatusDisabled
+			}
+			if _, err := m.Update(context.Background(), auth); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	type step = func(*testing.T, *Manager, string)
+	for name, test := range map[string]struct {
+		steps       []step
+		needed      bool
+		staysInFile bool
+	}{
+		"nothing happens":                {nil, true, true},
+		"a new sign-in":                  {[]step{signInAgain}, false, false},
+		"a call it serves":               {[]step{serve}, false, false},
+		"switched off by hand":           {[]step{setOff(true)}, false, true},
+		"switched off and on again":      {[]step{setOff(true), setOff(false)}, true, true},
+		"switched off and a new sign-in": {[]step{setOff(true), signInAgain}, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin("claude", nil)
+			m, id := file.loaded(t), file.saved.ID
+			m.change(t, id, signedOut)
+			m.LoginNeedsSignInSince(id)
+			file.noteIsFrom(t, longAgo)
+			delete(file.saved.Metadata, "expired")
+			m = file.loaded(t)
+			for _, step := range test.steps {
+				step(t, m, id)
+			}
+			since, needed := m.LoginNeedsSignInSince(id)
+			if needed != test.needed || needed && !since.Equal(longAgo) {
+				t.Errorf("%v %t", since, needed)
+			}
+			if _, stays := file.saved.Metadata[givenUpKey]; stays != test.staysInFile {
+				t.Errorf("in the login's file: %t", stays)
+			}
+		})
+	}
+}
+
+func TestALoginRefusedOnceNeedsNoSignIn(t *testing.T) {
+	file := madeUpLogin("claude", nil)
+	m, id := file.loaded(t), file.saved.ID
+	m.MarkResult(context.Background(), Result{AuthID: id, Provider: "claude", Model: budgetModel, Error: &Error{HTTPStatus: http.StatusUnauthorized, Message: "401"}})
+	if since, needed := m.LoginNeedsSignInSince(id); needed {
+		t.Errorf("since %v", since)
+	}
+}
+
+func TestAHoldThatEndedAndCameBackHasANewTime(t *testing.T) {
+	longAgo := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	file := madeUpLogin("claude", heldByAnthropic)
+	m, id := file.loaded(t), file.saved.ID
+	m.LoginHeldByProvider(id)
+	file.noteIsFrom(t, longAgo)
+	m = file.loaded(t)
+	auth, _ := m.GetByID(id)
+	auth.Disabled, auth.Status, auth.Metadata["disabled"] = false, StatusActive, false
+	clearClaudeAccountOnHoldMetadata(auth)
+	if _, err := m.Update(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	if why, _, held := m.LoginHeldByProvider(id); held {
+		t.Fatalf("still held: %s", why)
+	}
+	m.change(t, id, heldByAnthropic)
+	if _, since, held := m.LoginHeldByProvider(id); !held || since.Equal(longAgo) {
+		t.Errorf("%v %t", since, held)
+	}
+}
