@@ -35,6 +35,12 @@ func TestFilesAreNotCapturedForRequestLogs(t *testing.T) {
 	}
 }
 
+func TestBudgetChangesAreNotLogged(t *testing.T) {
+	if shouldLogRequest("/v1/budgets/changes") || !shouldLogRequest("/v1/budgets") {
+		t.Fatal("exclude the changes, whose text may hold a key, and not the status")
+	}
+}
+
 func TestShouldSkipMethodForRequestLogging(t *testing.T) {
 	tests := []struct {
 		name string
