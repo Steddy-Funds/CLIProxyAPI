@@ -12,6 +12,7 @@ import (
 const keyBudgetsGood = `key-budgets:
   enforce: off # comes last
   cushion-percent: 0
+  dashboard-url: "https://dash.example.com/#/logins"
   prices:
     example-model: {input: 3, output: 15}
   keys:
@@ -89,6 +90,14 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 		"no name":                "{keys: [{mode: free}]}",
 		"name twice":             "{" + first + ", {name: product, mode: free}]}",
 		"negative guarantee":     "{keys: [{name: product, mode: free, guarantee: {" + secret + ": {usd-per-day: -1}}}]}",
+		"dashboard over http":    "{dashboard-url: 'http://" + secret + ".example.com'}",
+		"dashboard with a user":  "{dashboard-url: 'https://" + secret + "@example.com'}",
+		"dashboard, a password":  "{dashboard-url: 'https://a:" + secret + "@example.com'}",
+		"dashboard with a query": "{dashboard-url: 'https://example.com/?key=" + secret + "'}",
+		"dashboard, empty query": "{dashboard-url: 'https://" + secret + ".example.com/?'}",
+		"dashboard, no host":     "{dashboard-url: 'https:///" + secret + "'}",
+		"dashboard, no address":  "{dashboard-url: " + secret + "}",
+		"dashboard, bad address": "{dashboard-url: 'https://exa mple.com/" + secret + "'}",
 		"first key limited":      "{keys: [{name: " + secret + ", mode: limited}]}",
 		"first key control":      "{keys: [{name: " + secret + ", mode: control}]}",
 		"unnamed keys control":   "{" + first + ", {name: other, mode: control}]}",
@@ -127,6 +136,15 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 	}
 	if err := ValidateV8Config([]byte("config-version: 8\n" + keyBudgetsGood)); err != nil {
 		t.Errorf("saving refuses a good block: %v", err)
+	}
+}
+
+func TestTheDashboardsAddress(t *testing.T) {
+	for _, address := range []string{"", "https://dash.example.com", "https://dash.example.com:8443/panel/#/logins?tab=all"} {
+		block := parseKeyBudgets(t, "key-budgets: {dashboard-url: '"+address+"'}\n").KeyBudgets
+		if block.Problem != "" || block.DashboardURL != address {
+			t.Errorf("%q: %q %s", address, block.DashboardURL, block.Problem)
+		}
 	}
 }
 

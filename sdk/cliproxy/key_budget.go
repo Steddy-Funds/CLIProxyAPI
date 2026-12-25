@@ -25,6 +25,9 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 	deps := keybudget.Deps{
 		Enabled:    s.coreManager.LoginEnabled,
 		ProviderOf: s.coreManager.LoginProvider,
+
+		SignInNeededSince: s.coreManager.LoginNeedsSignInSince,
+		HeldByProvider:    s.coreManager.LoginHeldByProvider,
 	}
 	budgets := keybudget.New(deps)
 	s.keyBudgetFeed = keybudget.NewEventFeed(budgets.Neighbours().Store, time.Now)

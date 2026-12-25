@@ -480,7 +480,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
-	defer func() { budget.finish(err) }()
+	defer func() { budget.finish(m.whyTheCallFailed(ctx, budget, err, steps, opts)) }()
 	if routed {
 		resp, err = m.executeRouted(ctx, plan, req, opts)
 		return resp, m.whyNoLogin(ctx, err, steps, opts)
@@ -803,7 +803,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if err != nil {
 		return nil, err
 	}
-	defer func() { result = budget.finishWithStream(ctx, result, err) }()
+	defer func() {
+		result = budget.finishWithStream(ctx, result, m.whyTheCallFailed(ctx, budget, err, steps, opts))
+	}()
 	if routed {
 		result, err = m.executeRoutedStream(ctx, plan, req, opts)
 		return result, m.whyNoLogin(ctx, err, steps, opts)

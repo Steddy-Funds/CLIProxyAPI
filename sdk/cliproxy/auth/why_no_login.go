@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -18,7 +19,12 @@ type NoLogin struct {
 	usedUp     bool
 	toldWhen   bool
 	providers  []string
+	opensOn    string
 	opens, now time.Time
+}
+
+func (e *NoLogin) UsedUp() (provider string, opens time.Time, usedUp bool) {
+	return e.opensOn, e.opens, e.usedUp
 }
 
 func (e *NoLogin) Error() string {
@@ -134,14 +140,33 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 		return err
 	}
 	now := time.Now()
+	left := m.whatBlocksEveryLogin(ctx, steps, opts, now)
+	switch {
+	case len(left.usedUp) > 0:
+		return left.usedUpError(err, now)
+	case len(left.refused) > 0 && !coolingDown:
+		return &NoLogin{err: err, providers: left.refused}
+	}
+	return err
+}
+
+type blockedLogins struct {
+	usedUp, refused []string
+	opensOn         string
+	opens           time.Time
+	toldWhen        bool
+}
+
+func (b blockedLogins) usedUpError(err error, now time.Time) *NoLogin {
+	return &NoLogin{err: err, usedUp: true, toldWhen: b.toldWhen, providers: b.usedUp, opensOn: b.opensOn, opens: b.opens, now: now}
+}
+
+func (m *Manager) whatBlocksEveryLogin(ctx context.Context, steps []modelRouteStep, opts cliproxyexecutor.Options, now time.Time) (left blockedLogins) {
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	eligibility.budget = nil
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	cfg, models := m.runtimeConfigSnapshot(), registry.GetGlobalRegistry()
 
-	var usedUp, refused []string
-	var opens time.Time
-	var toldWhen bool
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, step := range steps {
@@ -154,22 +179,37 @@ func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteS
 			block := whyLoginIsBlocked(ctx, auth, m.selectionModelForAuth(auth, step.model), now, opts)
 			switch block.why {
 			case limitUsedUp:
-				usedUp = append(usedUp, step.provider)
-				if opens.IsZero() || block.opens.Before(opens) {
-					opens, toldWhen = block.opens, block.toldWhen
+				left.usedUp = append(left.usedUp, step.provider)
+				if left.opens.IsZero() || block.opens.Before(left.opens) {
+					left.opensOn, left.opens, left.toldWhen = step.provider, block.opens, block.toldWhen
 				}
 			case signInRefused:
-				refused = append(refused, step.provider)
+				left.refused = append(left.refused, step.provider)
 			default:
-				return err
+				return blockedLogins{}
 			}
 		}
 	}
-	switch {
-	case len(usedUp) > 0:
-		return &NoLogin{err: err, usedUp: true, toldWhen: toldWhen, providers: usedUp, opens: opens, now: now}
-	case len(refused) > 0 && !coolingDown:
-		return &NoLogin{err: err, providers: refused}
+	return left
+}
+
+func (m *Manager) whyTheCallFailed(ctx context.Context, view View, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	if err == nil || view.reportFailed == nil {
+		return err
+	}
+	if _, refused := errors.AsType[*BudgetDenied](err); refused {
+		return err
+	}
+	if _, explained := errors.AsType[*NoLogin](err); explained {
+		return err
+	}
+	err = m.whyNoLogin(ctx, unwrapExecutionBoundaryError(err), steps, opts)
+	if _, explained := errors.AsType[*NoLogin](err); explained || statusCodeFromError(err) != http.StatusTooManyRequests {
+		return err
+	}
+	now := time.Now()
+	if left := m.whatBlocksEveryLogin(ctx, steps, opts, now); len(left.usedUp) > 0 {
+		return left.usedUpError(err, now)
 	}
 	return err
 }
