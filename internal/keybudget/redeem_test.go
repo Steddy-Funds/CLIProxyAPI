@@ -3,6 +3,7 @@ package keybudget
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -161,7 +162,9 @@ func TestTheFreshReadDecides(t *testing.T) {
 		change func(a, b *fakeLogin)
 		want   []string
 	}{
-		"the farthest reset has quota again": {func(a, _ *fakeLogin) { a.used = 94 }, []string{"b"}},
+		"the farthest reset has quota again": {func(a, _ *fakeLogin) { a.used = 94 }, nil},
+		"one was just refilled by hand":      {func(a, _ *fakeLogin) { a.used = 0 }, nil},
+		"the last to reset has quota again":  {func(_, b *fakeLogin) { b.used = 94 }, nil},
 		"both have quota again":              {func(a, b *fakeLogin) { a.used, b.used = 94, 20 }, nil},
 		"its grant is gone":                  {func(a, _ *fakeLogin) { a.grant = "" }, []string{"b"}},
 		"48 hours left are too few":          {func(a, b *fakeLogin) { a.resets, b.resets = hours(48), hours(47) }, nil},
@@ -179,15 +182,77 @@ func TestTheFreshReadDecides(t *testing.T) {
 			bench.wantRedeemed(name, c.want...)
 		})
 	}
-	t.Run("the usage can't be read", func(t *testing.T) {
+	for _, unreadable := range []string{"ab", "a", "b"} {
+		t.Run("the usage can't be read of "+unreadable, func(t *testing.T) {
+			bench := newRedeemBench(t)
+			bench.fake.readsAs = func(w http.ResponseWriter, login string) bool {
+				if strings.Contains(unreadable, login) {
+					w.WriteHeader(http.StatusTooManyRequests)
+				}
+				return strings.Contains(unreadable, login)
+			}
+			bench.refused()
+			bench.wantRedeemed("the usage can't be read")
+		})
+	}
+	t.Run("a login without a free reset has quota again", func(t *testing.T) {
 		bench := newRedeemBench(t)
-		bench.fake.readsAs = func(w http.ResponseWriter, _ string) bool {
-			w.WriteHeader(http.StatusTooManyRequests)
-			return true
-		}
+		bench.poll(only("b", func(login *LoginLevels) { login.FreeResets = 0 }))
+		bench.fake.logins["b"].used = 10
 		bench.refused()
-		bench.wantRedeemed("the usage can't be read")
+		bench.wantRedeemed("b serves")
 	})
+	t.Run("a login that is out by its 5 hours has them again", func(t *testing.T) {
+		bench := newRedeemBench(t)
+		bench.poll(only("b", func(login *LoginLevels) {
+			login.Levels = []Level{{Window: Window7d, Used: 40, ResetsAt: hours(72)}, {Window: Window5h, Used: 100, ResetsAt: hours(2)}}
+		}))
+		five := `{"seven_day":{"utilization":40,"resets_at":"` + hours(72).Format(time.RFC3339) + `"},"five_hour":{"utilization":%d,"resets_at":"` + hours(2).Format(time.RFC3339) + `"}}`
+		bench.fake.logins["b"].usage = fmt.Sprintf(five, 3)
+		bench.refused()
+		bench.wantRedeemed("b serves")
+		bench.fake.logins["b"].usage = fmt.Sprintf(five, 100)
+		bench.at(testNow.Add(looksAgainAfter))
+		bench.refused()
+		bench.wantRedeemed("b is out for its 5 hours", "a")
+	})
+}
+
+func TestALoginSeenRefilledServesAtOnce(t *testing.T) {
+	b := newRedeemBench(t)
+	b.fake.logins["a"].used = 0
+	b.refused()
+	b.wantRedeemed("a was refilled by hand")
+	if got := b.clearedLogins(); !slices.Equal(got, []string{"auth-a"}) || len(b.published) != 1 || b.published[0][0].Levels[0].Used != 0 {
+		t.Fatalf("cleared %v, published %v", got, b.published)
+	}
+	b.at(testNow.Add(5 * time.Minute))
+	b.poll(only("a", func(login *LoginLevels) { login.RefilledAt = b.clock() }))
+	if got := b.clearedLogins(); len(got) != 1 {
+		t.Errorf("the poll that saw the same refill cleared it again: %v", got)
+	}
+}
+
+func TestWhatChangesDuringTheLookCounts(t *testing.T) {
+	for name, change := range map[string]func(b *redeemBench){
+		"the key is no longer nitro": func(b *redeemBench) { b.setMode("sprint", config.KeyBudgetModeLimited) },
+		"budgets stop enforcing":     func(b *redeemBench) { b.enforce(false) },
+		"the hours were raised": func(b *redeemBench) {
+			block := *b.block
+			block.Nitro.MinHoursToReset = 150
+			b.budgets.Apply(&block)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newRedeemBench(t)
+			b.fake.readsAs = func(http.ResponseWriter, string) bool {
+				change(b)
+				return false
+			}
+			b.refused()
+			b.wantRedeemed(name)
+		})
+	}
 }
 
 func TestAGrantIsUsedOnlyWhenItsEveryFieldAllowsIt(t *testing.T) {
@@ -470,6 +535,42 @@ func TestALongNitroOverSeveralEmptiesRedeemsOnceADay(t *testing.T) {
 	b.wantRedeemed("the next day in the block's zone", "a", "b")
 }
 
+func TestALoginThatEmptiesAfterALookIsFoundByTheNextOne(t *testing.T) {
+	b := newRedeemBench(t)
+	b.fake.logins["a"].used = 94
+	stillEmpty := func(login *LoginLevels) { login.Levels[0].Used = 95 }
+	b.poll(stillEmpty)
+	b.refused()
+	b.wantRedeemed("the fresh read shows quota left")
+	reads := func() int {
+		b.fake.mu.Lock()
+		defer b.fake.mu.Unlock()
+		return len(b.fake.reads)
+	}
+	firstLook := reads()
+	if firstLook == 0 {
+		t.Fatal("the first look read nothing")
+	}
+	b.at(testNow.Add(time.Minute))
+	b.fake.mu.Lock()
+	b.fake.logins["a"].used = 96
+	b.fake.mu.Unlock()
+	b.poll(stillEmpty)
+	for minute := 1; minute < 10; minute++ {
+		b.at(testNow.Add(time.Duration(minute) * time.Minute))
+		b.refused()
+	}
+	b.at(testNow.Add(looksAgainAfter - time.Second))
+	b.refused()
+	if got := reads(); got != firstLook {
+		t.Errorf("%d reads within the ten minutes, want none", got-firstLook)
+	}
+	b.wantRedeemed("within the ten minutes")
+	b.at(testNow.Add(looksAgainAfter))
+	b.refused()
+	b.wantRedeemed("ten minutes after the first look, with a refusal every minute", "a")
+}
+
 func TestAClockSetBackFreesNothing(t *testing.T) {
 	for _, back := range []time.Duration{time.Hour, 26 * time.Hour, 5 * 24 * time.Hour} {
 		b := newRedeemBench(t)
@@ -534,13 +635,63 @@ func TestARefillByHandIsClearedOnce(t *testing.T) {
 			t.Error("a Codex login refilled by hand wasn't cleared")
 		}
 	})
-	t.Run("again when it failed", func(t *testing.T) {
+	t.Run("our own once, and the next one by hand again", func(t *testing.T) {
+		b := newRedeemBench(t)
+		b.refused()
+		b.wantRedeemed("a nitro key found nothing", "a")
+		refilledNow := func(login *LoginLevels) { login.RefilledAt = b.clock() }
+		b.at(testNow.Add(5 * time.Minute))
+		b.poll(only("a", refilledNow))
+		if got := b.clearedLogins(); !slices.Equal(got, []string{"auth-a"}) {
+			t.Errorf("our own refill: cleared %v", got)
+		}
+		b.at(testNow.Add(3 * time.Hour))
+		b.poll(only("a", refilledNow))
+		if got := b.clearedLogins(); len(got) != 2 {
+			t.Errorf("a later refill by hand: cleared %v", got)
+		}
+	})
+	t.Run("our own that no poll calls a refill, then one by hand", func(t *testing.T) {
+		b := newRedeemBench(t)
+		b.refused()
+		b.at(testNow.Add(5 * time.Minute))
+		b.poll()
+		b.at(testNow.Add(3 * time.Hour))
+		b.poll(only("a", func(login *LoginLevels) { login.RefilledAt = b.clock() }))
+		if got := b.clearedLogins(); len(got) != 2 {
+			t.Errorf("cleared %v, want our own and the one by hand", got)
+		}
+	})
+	t.Run("not when enforce went off during the call", func(t *testing.T) {
+		b := newRedeemBench(t)
+		b.fake.answers = func(w http.ResponseWriter, r *http.Request, login *fakeLogin) {
+			block := *b.block
+			block.Enforce = config.KeyBudgetEnforceOff
+			b.budgets.Apply(&block)
+			b.fake.resets(w, r, login)
+		}
+		b.refused()
+		b.wantRedeemed("it was on when the call left", "a")
+		if got := b.clearedLogins(); len(got) != 0 {
+			t.Errorf("cleared %v", got)
+		}
+	})
+	t.Run("while its 5 hours are out", func(t *testing.T) {
+		b := newRedeemBench(t)
+		b.poll(only("a", refilled), only("a", func(login *LoginLevels) {
+			login.Levels = append(login.Levels, Level{Window: Window5h, Used: 100, ResetsAt: testNow.Add(3 * time.Hour)})
+		}))
+		if got := b.clearedLogins(); !slices.Equal(got, []string{"auth-a"}) {
+			t.Errorf("cleared %v", got)
+		}
+	})
+	t.Run("once when it wasn't written", func(t *testing.T) {
 		b := newRedeemBench(t)
 		b.refillErr = errors.New("the file " + tokenMark + "a can't be written")
 		b.poll(only("a", refilled))
 		b.refillErr = nil
 		b.poll(only("a", refilled))
-		if len(b.clearedLogins()) != 2 || strings.Contains(b.logs.String(), tokenMark) {
+		if len(b.clearedLogins()) != 1 || strings.Contains(b.logs.String(), tokenMark) {
 			t.Errorf("cleared %v, and logged %s", b.cleared, b.logs)
 		}
 	})

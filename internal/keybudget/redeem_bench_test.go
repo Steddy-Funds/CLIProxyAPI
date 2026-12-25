@@ -2,6 +2,7 @@ package keybudget
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -142,6 +143,7 @@ type redeemBench struct {
 	mu        sync.Mutex
 	now       time.Time
 	disabled  map[string]bool
+	modes     map[string]string
 	enforcing bool
 
 	withoutStore bool
@@ -165,7 +167,7 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 func newRedeemBench(t *testing.T) *redeemBench {
 	t.Helper()
 	b := &redeemBench{
-		t: t, now: testNow, enforcing: true, disabled: map[string]bool{}, kv: openStore(t), feed: &gateFeed{}, logs: &bytes.Buffer{},
+		t: t, now: testNow, enforcing: true, disabled: map[string]bool{}, modes: map[string]string{}, kv: openStore(t), feed: &gateFeed{}, logs: &bytes.Buffer{},
 		fake: &fakeClaude{logins: map[string]*fakeLogin{
 			"a": {used: 100, resets: testNow.Add(120 * time.Hour), grant: "grant-a", organization: "org-a"},
 			"b": {used: 97, resets: testNow.Add(72 * time.Hour), grant: "grant-b", organization: "org-b"},
@@ -211,6 +213,12 @@ func (b *redeemBench) enforce(on bool) {
 	b.enforcing = on
 }
 
+func (b *redeemBench) setMode(key, mode string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.modes[key] = mode
+}
+
 func (b *redeemBench) restart() {
 	b.t.Helper()
 	enabled := func(authID string) bool {
@@ -242,6 +250,11 @@ func (b *redeemBench) restart() {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			return b.enforcing && provider == "claude"
+		},
+		ModeNow: func(key string, _ time.Time) string {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return cmp.Or(b.modes[key], config.KeyBudgetModeNitro)
 		},
 		Refilled: func(_ context.Context, authID string, before time.Time) error {
 			b.mu.Lock()
