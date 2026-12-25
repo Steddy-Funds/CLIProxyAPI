@@ -3031,7 +3031,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	selectionCtx := withCredentialPolicy(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), policy)
 	selected, _, errPick := m.selectWithinBudget(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
-		return nil, unwrapExecutionBoundaryError(errPick)
+		return nil, m.whyNoLogin(selectionCtx, unwrapExecutionBoundaryError(errPick), stepsOf([]string{provider}, model), opts)
 	}
 	if selected == nil || !CredentialPolicyAllows(policy, selected) {
 		return nil, &Error{Code: "auth_not_found", Message: "selector returned no eligible auth"}
