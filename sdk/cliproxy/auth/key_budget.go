@@ -17,7 +17,7 @@ import (
 )
 
 type KeyBudget interface {
-	Admit(key string, reachableProviders []string, now time.Time) (View, *BudgetDenied)
+	Admit(key, askedModel string, reachableProviders []string, now time.Time) (View, *BudgetDenied)
 	Release(View)
 	HoldsInForce(provider string, now time.Time) bool
 }
@@ -167,6 +167,7 @@ func (m *Manager) budgetHoldsInForce(provider string, now time.Time) bool {
 }
 
 type budgetKeyContextKey struct{}
+type budgetModelContextKey struct{}
 type budgetViewContextKey struct{}
 type budgetRequestContextKey struct{}
 
@@ -177,6 +178,21 @@ func WithBudgetKey(ctx context.Context, name string) context.Context {
 func BudgetKeyFromContext(ctx context.Context) string {
 	name, _ := ctx.Value(budgetKeyContextKey{}).(string)
 	return name
+}
+
+func WithBudgetModel(ctx context.Context, askedByTheClient string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, namedFurtherOut := BudgetModelFromContext(ctx); namedFurtherOut {
+		return ctx
+	}
+	return context.WithValue(ctx, budgetModelContextKey{}, askedByTheClient)
+}
+
+func BudgetModelFromContext(ctx context.Context) (askedByTheClient string, named bool) {
+	askedByTheClient, named = ctx.Value(budgetModelContextKey{}).(string)
+	return askedByTheClient, named
 }
 
 type budgetRequest struct {
@@ -231,9 +247,9 @@ func (m *Manager) admitToBudget(ctx context.Context, providers []string) (contex
 	var view View
 	var denied *BudgetDenied
 	if request, ok := ctx.Value(budgetRequestContextKey{}).(*budgetRequest); ok {
-		view, denied = request.admitOnce(budget, BudgetKeyFromContext(ctx), canonical)
+		view, denied = request.admitOnce(ctx, budget, canonical)
 	} else {
-		view, denied = askKeyBudget(budget, BudgetKeyFromContext(ctx), canonical)
+		view, denied = askKeyBudget(ctx, budget, canonical)
 	}
 	if denied != nil {
 		return ctx, View{}, denied
@@ -244,27 +260,28 @@ func (m *Manager) admitToBudget(ctx context.Context, providers []string) (contex
 	return context.WithValue(ctx, budgetViewContextKey{}, &view), view, nil
 }
 
-func (r *budgetRequest) admitOnce(budget KeyBudget, key string, providers []string) (View, *BudgetDenied) {
+func (r *budgetRequest) admitOnce(ctx context.Context, budget KeyBudget, providers []string) (View, *BudgetDenied) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.admittedFor(providers) {
 		return r.view, r.denied
 	}
-	view, denied := askKeyBudget(budget, key, providers)
+	view, denied := askKeyBudget(ctx, budget, providers)
 	if !r.admitted {
 		r.admitted, r.providers, r.view, r.denied = true, providers, view, denied
 	}
 	return view, denied
 }
 
-func askKeyBudget(budget KeyBudget, key string, providers []string) (view View, denied *BudgetDenied) {
+func askKeyBudget(ctx context.Context, budget KeyBudget, providers []string) (view View, denied *BudgetDenied) {
 	defer func() {
 		if panicked := recover(); panicked != nil {
 			log.WithField("panic", fmt.Sprintf("%T", panicked)).Error("key budgets: admission failed, so the request is served")
 			view, denied = View{}, nil
 		}
 	}()
-	return budget.Admit(key, providers, time.Now())
+	askedModel, _ := BudgetModelFromContext(ctx)
+	return budget.Admit(BudgetKeyFromContext(ctx), askedModel, providers, time.Now())
 }
 
 func (m *Manager) AdmitPluginExecutor(ctx context.Context, executorID string) error {
@@ -274,6 +291,13 @@ func (m *Manager) AdmitPluginExecutor(ctx context.Context, executorID string) er
 	_, view, err := m.admitToBudget(ctx, []string{executorID})
 	view.End()
 	return err
+}
+
+func (m *Manager) admitRequestToBudget(ctx context.Context, steps []modelRouteStep, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (context.Context, View, error) {
+	if m.activeKeyBudget() == nil {
+		return ctx, View{}, nil
+	}
+	return m.admitStepsToBudget(WithBudgetModel(ctx, requestedModelAliasFromOptions(opts, req.Model)), steps, opts)
 }
 
 func (m *Manager) admitStepsToBudget(ctx context.Context, steps []modelRouteStep, opts cliproxyexecutor.Options) (context.Context, View, error) {

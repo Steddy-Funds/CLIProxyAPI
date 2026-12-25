@@ -31,14 +31,18 @@ func (s *Service) newKeyBudgets() *keybudget.Budgets {
 	budgets.Join(keybudget.Neighbours{Feed: s.keyBudgetFeed})
 	s.keyBudgetGate = keybudget.NewGate(nil, deps, budgets.Neighbours())
 	budgets.Join(keybudget.Neighbours{Pots: s.keyBudgetGate})
+	s.keyBudgetRedeemer = keybudget.NewRedeemer(budgets, s.keyBudgetRedeemDeps(budgets))
+	s.keyBudgetGate.RefillWith(s.keyBudgetRedeemer)
+	s.flushBeforeKeyBudgetLedger("a free reset being redeemed", s.keyBudgetRedeemer.Finish)
 	s.keyBudgetControl = keybudget.NewControl(budgets.Neighbours(), keybudget.ControlDeps{
-		Levels:    budgets.Levels,
-		Enabled:   deps.Enabled,
-		Enforcing: s.keyBudgetGate.Enforcing,
+		Levels:      budgets.Levels,
+		Enabled:     deps.Enabled,
+		Enforcing:   s.keyBudgetGate.Enforcing,
+		Redemptions: s.keyBudgetRedeemer.Redemptions,
 	})
 	s.keyBudgetGate.SetControls(s.keyBudgetControl)
 	budgets.Join(keybudget.Neighbours{Controls: s.keyBudgetControl})
-	for _, part := range []keybudget.Describer{s.keyBudgetGate, s.keyBudgetControl, s.keyBudgetFeed} {
+	for _, part := range []keybudget.Describer{s.keyBudgetGate, s.keyBudgetRedeemer, s.keyBudgetControl, s.keyBudgetFeed} {
 		budgets.DescribeWith(part)
 	}
 	s.stopKeyBudgetGate = func() {}
@@ -67,6 +71,7 @@ func (s *Service) applyKeyBudgetsConfig(cfg *config.Config) {
 	if cfg.Home.Enabled {
 		block = nil
 	}
+	s.keyBudgetControl.HideClientKeys(cfg.APIKeys)
 	counted := s.keyBudgets.Counting()
 	s.keyBudgets.Apply(block)
 	s.keyBudgetControl.Apply(s.keyBudgets.Block(), time.Now())
@@ -91,9 +96,7 @@ func (s *Service) startKeyBudgetRates() {
 }
 
 func (s *Service) setKeyBudgetLevels(levels []keybudget.LoginLevels) {
-	s.keyBudgets.SetLevels(levels)
-	s.keyBudgetRates.Learn(levels)
-	s.keyBudgetGate.SetLevels(levels)
+	s.keyBudgetRedeemer.SetLevels(levels)
 }
 
 type loginSwitches struct {

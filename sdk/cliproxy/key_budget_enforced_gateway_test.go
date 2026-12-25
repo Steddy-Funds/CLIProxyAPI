@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -195,15 +197,53 @@ func TestAnEmptyPotOnARealPaceRefusesALimitedKey(t *testing.T) {
 
 func (e *enforcedGateway) checkLog() {
 	e.t.Helper()
-	const upstreamsOwnLineNamesTheLoginFile = "was superseded during computation"
+	upstreamsOwnLinesNameTheLoginFile := []string{"was superseded during computation", "auth unavailable: ", "upstream execution failed: "}
 	for line := range strings.Lines(e.log.String()) {
-		if strings.Contains(line, upstreamsOwnLineNamesTheLoginFile) {
-			continue
+		never := []string{"panic", "DATA RACE", "made-up-token", "client-agent", "client-manager", "client-product", "client-long"}
+		if !slices.ContainsFunc(upstreamsOwnLinesNameTheLoginFile, func(own string) bool { return strings.Contains(line, own) }) {
+			never = append(never, "anna@", "bert@")
 		}
-		for _, never := range []string{"panic", "DATA RACE", "made-up-token", "anna@", "client-agent", "client-manager", "client-product", "client-long"} {
-			if strings.Contains(line, never) {
-				e.t.Errorf("%q is in the log: %s", never, line)
+		for _, secret := range never {
+			if strings.Contains(line, secret) {
+				e.t.Errorf("%q is in the log: %s", secret, line)
 			}
 		}
+	}
+}
+
+func TestARouteThatIsServedElsewhereLeavesNoLastRefusal(t *testing.T) {
+	t.Parallel()
+	e := startEnforcedGateway(t, "on", "limited", percentUsedWithAFullPot)
+	eventually(t, "budgets are enforced", func() bool { return e.provider("claude").Get("pot").IsObject() }, func() string { return e.status("client-manager").Raw })
+	if shown := e.used("agent").Get("last_refused").Raw; shown != "[]" {
+		t.Errorf("before any refusal: %s", shown)
+	}
+	e.emptyThePot()
+	e.refusal("pace")
+	last := e.used("agent").Get("last_refused")
+	if last.Get("#").Int() != 1 || last.Get("0.provider").String() != "claude" || last.Get("0.model").String() != "claude-opus-5-5" || last.Get("0.reason").String() != "pace" {
+		t.Errorf("%s", last.Raw)
+	}
+
+	e.files.edit(t, noRoutes, claudeAndCodexRoutes)
+	servedByCodex := func() bool {
+		status, _ := e.call(http.MethodPost, "/v1/messages", "client-agent", claudeCall, nil)
+		return status == http.StatusOK
+	}
+	eventually(t, "the route goes on to Codex", servedByCodex, e.log.String)
+	before := e.used("agent")
+	for range 3 {
+		if !servedByCodex() {
+			t.Error("the route stopped")
+		}
+	}
+	if after := e.used("agent"); after.Get("last_refused").Raw != before.Get("last_refused").Raw || after.Get("refused").Raw != before.Get("refused").Raw {
+		t.Errorf("before %s %s, after %s %s", before.Get("last_refused").Raw, before.Get("refused").Raw, after.Get("last_refused").Raw, after.Get("refused").Raw)
+	}
+
+	e.restart(syscall.SIGTERM)
+	eventually(t, "the day's counts are back", func() bool { return e.used("agent").Get("refused.pace").Int() > 0 }, func() string { return e.used("agent").Raw })
+	if shown := e.used("agent").Get("last_refused").Raw; shown != "[]" {
+		t.Errorf("after a restart: %s", shown)
 	}
 }

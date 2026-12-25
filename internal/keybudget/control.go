@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -59,14 +60,15 @@ type ControlDeps struct {
 	Levels      func() []LoginLevels
 	Enabled     func(authID string) bool
 	Enforcing   func(provider string, now time.Time) bool
-	Redemptions func(now time.Time) int
+	Redemptions func(now time.Time) (used int, known bool)
 }
 
 type Control struct {
 	n    Neighbours
 	deps ControlDeps
 
-	changing sync.Mutex
+	changing   sync.Mutex
+	clientKeys atomic.Pointer[clientKeys]
 
 	mu                            sync.RWMutex
 	cfg                           *config.KeyBudgetsConfig
@@ -533,7 +535,7 @@ func (s controlState) copy() controlState {
 }
 
 func (c *Control) Change(ctx context.Context, caller string, request ChangeRequest, clock func() time.Time) (Change, *APIError) {
-	request.Reason, request.Thread = hideSecrets(request.Reason), hideSecrets(request.Thread)
+	request.Reason, request.Thread = c.textToKeep(request.Reason, maxReasonLength), c.textToKeep(request.Thread, maxThreadLength)
 	c.changing.Lock()
 	defer c.changing.Unlock()
 	afterTheWait := withoutMonotonic(clock())
@@ -563,7 +565,7 @@ func (c *Control) change(ctx context.Context, caller string, request ChangeReque
 	if !validID(request.ID) {
 		return Change{}, refuse(CodeBadRequest, "id must be 1 to %d visible ASCII characters.", maxIDLength)
 	}
-	if hideSecrets(request.ID) != request.ID {
+	if c.hideSecrets(request.ID) != request.ID {
 		return Change{}, refuse(CodeBadRequest, "id must not hold a key or an email address.")
 	}
 
@@ -618,7 +620,7 @@ func (c *Control) prepare(caller string, request ChangeRequest, redeemed *int, n
 }
 
 func (c *Control) Malformed(caller, thread, why string) *APIError {
-	thread = hideSecrets(thread)
+	thread = c.textToKeep(thread, maxThreadLength)
 	c.mu.RLock()
 	refusal := c.admit(caller)
 	c.mu.RUnlock()
@@ -738,9 +740,12 @@ func (c *Control) checkDay(record *changeRecord, redeemed *int, now time.Time) *
 
 func (c *Control) redemptions(now time.Time) *int {
 	count := func() *int {
-		var redeemed int
-		if c.deps.Redemptions != nil {
-			redeemed = c.deps.Redemptions(now)
+		if c.deps.Redemptions == nil {
+			return new(int)
+		}
+		redeemed, known := c.deps.Redemptions(now)
+		if !known {
+			return nil
 		}
 		return &redeemed
 	}
@@ -830,8 +835,20 @@ var (
 	keyLike   = regexp.MustCompile(`\b(sk-|sk_|AIza|ghp_|gho_|github_pat_|xai-|ya29\.|eyJ)[A-Za-z0-9._-]{8,}`)
 )
 
-func hideSecrets(text string) string {
-	return keyLike.ReplaceAllString(fullEmail.ReplaceAllString(text, "[email]"), "[key]")
+const hiddenKey, hiddenEmail = "[key]", "[email]"
+
+func (c *Control) HideClientKeys(keys []string) { c.clientKeys.Store(hashedClientKeys(keys)) }
+
+func (c *Control) textToKeep(text string, most int) string {
+	if refusedForItsLength := utf8.RuneCountInString(text) > most; refusedForItsLength {
+		return ""
+	}
+	return c.hideSecrets(text)
+}
+
+func (c *Control) hideSecrets(text string) string {
+	text = c.clientKeys.Load().hideIn(text)
+	return keyLike.ReplaceAllString(fullEmail.ReplaceAllString(text, hiddenEmail), hiddenKey)
 }
 
 func validID(id string) bool {

@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1249,7 +1250,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return ok && current != nil && !current.Disabled && current.Status != coreauth.StatusDisabled
 				})
 				boundPrincipal, firstTurnCtx := usage.APIKeyFromContext(cliCtx), cliCtx
-				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte) ([]byte, error) {
+				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte, modelInTheFrame string) ([]byte, error) {
 					principal, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, turnPayload, modelName, false)
 					if errAuth == nil && principal != "" && principal != boundPrincipal {
 						errAuth = &interfaces.ErrorMessage{
@@ -1258,7 +1259,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						}
 					}
 					if errAuth == nil {
-						return h.admitNextResponsesWebsocketTurn(firstTurnCtx, budgetTurn, principal, upgradeRequest, turnPayload)
+						return h.admitNextResponsesWebsocketTurn(coreauth.WithBudgetModel(firstTurnCtx, strings.Clone(cmp.Or(modelInTheFrame, modelName))), budgetTurn, principal, upgradeRequest, turnPayload)
 					}
 					return buildResponsesWebsocketErrorPayload(errAuth)
 				})

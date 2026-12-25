@@ -318,7 +318,7 @@ func (b *gateBench) setPot(provider string, usd float64, now time.Time) {
 }
 
 func (b *gateBench) serves(key, provider string, now time.Time) (view auth.View, reason string) {
-	view, denied := b.gate.Admit(key, []string{provider}, now)
+	view, denied := b.gate.Admit(key, "made-up", []string{provider}, now)
 	if denied != nil {
 		return view, denied.Reason
 	}
@@ -326,7 +326,7 @@ func (b *gateBench) serves(key, provider string, now time.Time) (view auth.View,
 }
 
 func (b *gateBench) withheld(key, provider string, now time.Time) []string {
-	view, _ := b.gate.Admit(key, []string{provider}, now)
+	view, _ := b.gate.Admit(key, "made-up", []string{provider}, now)
 	defer view.End()
 	ids := make([]string, 0, len(view.Withheld))
 	for id := range view.Withheld {
