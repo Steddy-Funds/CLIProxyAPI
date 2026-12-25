@@ -16,6 +16,7 @@
 | [#28](https://github.com/Steddy-Funds/CLIProxyAPI/pull/28) | Key budgets, release 2: guarantees, an even pace, changes by one managing key, spare capacity and nitro. A client is told why no login can serve and until when, and a route goes on past a model whose logins are switched off | [Key budgets](docs/key-budgets.md). `enforce: off` refuses no call but a `spare` key's. The last two need no configuration. |
 | [#39](https://github.com/Steddy-Funds/CLIProxyAPI/pull/39) | Key budgets, release 3: holds and pace get ready ahead of time for a percent that changes its worth, and the status says why a provider is out. A route goes on past a login its provider blocked | [Key budgets](docs/key-budgets.md). `rates-since`, `dashboard-url` and `except-keys` are unset by default. Take them out of the config before going back to release 2. |
 | [#43](https://github.com/Steddy-Funds/CLIProxyAPI/pull/43) | `/v1/budgets` says for every key what each pool of logins has left of its week, over how many logins, and the next reset. It only informs | [Key budgets](docs/key-budgets.md), `providers[].week`. Nothing to configure |
+| [#42](https://github.com/Steddy-Funds/CLIProxyAPI/pull/42) | Antigravity's own `agy`, in its gateway mode, is listed the models this gateway's Antigravity logins offer, with their thinking levels, in one fixed order. Every other client's list stays as it was | Nothing to set. `agy` is told by its User-Agent. |
 
 ## Updating the fork
 
