@@ -30,6 +30,7 @@ const (
 	EventChange            = "change"
 	EventChangeEnded       = "change_ended"
 	EventChangeRefused     = "change_refused"
+	EventRateJump          = "rate_jump"
 )
 
 type Disabled struct {
@@ -57,6 +58,7 @@ type Status struct {
 	Events         []Event          `json:"events"`
 	Next           string           `json:"next"`
 	Problems       []Problem        `json:"problems"`
+	DashboardURL   **string         `json:"dashboard_url,omitempty"`
 }
 
 type Caller struct {
@@ -84,6 +86,7 @@ type ProviderStatus struct {
 	Provider       string        `json:"provider"`
 	Enforcing      *bool         `json:"enforcing"`
 	ErrorCheck     *ErrorCheck   `json:"error_check"`
+	RatesSince     *time.Time    `json:"rates_since"`
 	PaceUSDPerHour *float64      `json:"pace_usd_per_hour"`
 	Pot            *Pot          `json:"pot"`
 	Spare          *Spare        `json:"spare"`
@@ -97,6 +100,7 @@ type ErrorCheck struct {
 	Margin           float64    `json:"margin"`
 	MarginThatPasses *float64   `json:"margin_that_passes"`
 	FailingSince     *time.Time `json:"failing_since"`
+	RateJump         *RateJump  `json:"rate_jump"`
 	OutsideUse       int        `json:"outside_use"`
 }
 
@@ -121,18 +125,25 @@ type Spare struct {
 }
 
 type LoginStatus struct {
-	Login              string     `json:"login"`
-	Index              string     `json:"index"`
-	UsedPercent        *float64   `json:"used_percent"`
-	ResetsAt           *time.Time `json:"resets_at"`
-	HeldPercent        *float64   `json:"held_percent"`
-	CushionPercent     *float64   `json:"cushion_percent"`
-	Enabled            bool       `json:"enabled"`
-	FreeResets         *int       `json:"free_resets"`
-	FreeResetExpiresAt *time.Time `json:"free_reset_expires_at"`
-	USDPerPercent      *float64   `json:"usd_per_percent"`
-	RedeemBlocked      *string    `json:"redeem_blocked"`
-	OutsideUse         *int       `json:"outside_use"`
+	Login              string        `json:"login"`
+	Index              string        `json:"index"`
+	UsedPercent        *float64      `json:"used_percent"`
+	ResetsAt           *time.Time    `json:"resets_at"`
+	HeldPercent        *float64      `json:"held_percent"`
+	CushionPercent     *float64      `json:"cushion_percent"`
+	Enabled            bool          `json:"enabled"`
+	FreeResets         *int          `json:"free_resets"`
+	FreeResetExpiresAt *time.Time    `json:"free_reset_expires_at"`
+	USDPerPercent      *float64      `json:"usd_per_percent"`
+	RedeemBlocked      *string       `json:"redeem_blocked"`
+	OutsideUse         *int          `json:"outside_use"`
+	SignInNeededSince  *time.Time    `json:"sign_in_needed_since"`
+	ProviderHold       *ProviderHold `json:"provider_hold"`
+}
+
+type ProviderHold struct {
+	Reason string     `json:"reason"`
+	Since  *time.Time `json:"since"`
 }
 
 type KeyStatus struct {

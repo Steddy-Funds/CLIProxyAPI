@@ -56,8 +56,12 @@ func (v View) End() {
 
 func (v View) finish(err error) {
 	v.End()
+	v.ReportFailure(err, time.Now())
+}
+
+func (v View) ReportFailure(err error, now time.Time) {
 	if err != nil && v.reportFailed != nil {
-		v.reportFailed(err, time.Now())
+		v.reportFailed(err, now)
 	}
 }
 
@@ -330,7 +334,7 @@ func (m *Manager) selectWithinBudget(ctx context.Context, provider, model string
 	if err != nil {
 		err = m.budgetDenialOr(ctx, err, []string{provider}, model, opts)
 		err = m.loginsOffOr(ctx, err, steps, opts)
-		view.finish(err)
+		view.finish(m.usedUpOr(ctx, view, err, steps, opts))
 		return nil, nil, err
 	}
 	if ctx != nil && ctx.Done() != nil {

@@ -29,4 +29,7 @@ type LoginLevels struct {
 type Deps struct {
 	Enabled    func(authID string) bool
 	ProviderOf func(authID string) string
+
+	SignInNeededSince func(authID string) (since time.Time, needed bool)
+	HeldByProvider    func(authID string) (reason string, since time.Time, held bool)
 }
