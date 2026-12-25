@@ -966,6 +966,16 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 	}, nil
 }
 
+var errAntigravityAttemptSuperseded = errors.New("antigravity attempt retried on the same credential")
+
+func antigravityUsageBuffer(usageRaw []byte) helps.StreamUsageBuffer {
+	var buffer helps.StreamUsageBuffer
+	if len(usageRaw) > 0 {
+		buffer.Observe(helps.ParseAntigravityUsage(helps.InjectAntigravityUsageMetadata([]byte("{}"), usageRaw)), true)
+	}
+	return buffer
+}
+
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -1103,7 +1113,9 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 		nextToken         string
 		contTok           string
 		sawCont           bool
+		seenUsage         helps.StreamUsageBuffer
 	)
+	reporter.TrackStreamUsage(&seenUsage)
 claudeLegLoop:
 	for leg := 1; leg <= helps.AntigravityMaxContinuationLegs; leg++ {
 		isContinuationLeg := leg > 1
@@ -1362,6 +1374,11 @@ claudeLegLoop:
 			}
 			helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 
+			if len(legUsageRaw) > 0 {
+				supersededUsage := antigravityUsageBuffer(legUsageRaw)
+				reporter.PublishSupersededAttempt(ctx, &supersededUsage, errAntigravityAttemptSuperseded)
+				seenUsage = antigravityUsageBuffer(accumulatedUsage)
+			}
 			legRawPayloads = nil
 			legPendingPayload = nil
 			legPendingFilterMsg = ""
@@ -1484,6 +1501,7 @@ claudeLegLoop:
 					}
 					if rawUsage := helps.ExtractAntigravityUsageMetadataRaw(payload); len(rawUsage) > 0 {
 						legUsageRaw = rawUsage
+						seenUsage = antigravityUsageBuffer(helps.AccumulateAntigravityUsageMetadata(accumulatedUsage, legUsageRaw))
 					}
 					if helps.HasTerminalAntigravityFinishReason(payload) {
 						legSawTerminalFinish = true

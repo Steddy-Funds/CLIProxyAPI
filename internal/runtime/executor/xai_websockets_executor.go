@@ -934,7 +934,13 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 		}
 
 		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		reporter.TrackStreamUsage(&streamUsage)
+		defer func() {
+			if terminateErr != nil {
+				reporter.PublishFailure(ctx, terminateErr)
+			}
+			reporter.PublishStreamEnd(ctx, true)
+		}()
 
 		// Validation ends the upstream attempt before downstream delivery or session reuse.
 		invalidatePatchAttempt := func() {
@@ -1029,7 +1035,7 @@ func (e *XAIWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliprox
 			}
 
 			for _, payload := range xaiNormalizeReasoningSummaryDataEvents(payload) {
-				if rawEventType := ojson.GetBytesNoCopy(payload, "type").String(); rawEventType == "response.output_item.done" || rawEventType == "response.completed" || rawEventType == "response.incomplete" || rawEventType == "response.done" {
+				if rawEventType := ojson.GetBytesNoCopy(payload, "type").String(); rawEventType == "response.output_item.done" || rawEventType == "response.completed" || rawEventType == "response.incomplete" || rawEventType == "response.failed" || rawEventType == "response.done" {
 					streamUsage.ObserveResponsesStream(payload)
 				}
 				prepared.applyPatch.RememberDispatcherEvent(payload)

@@ -198,9 +198,12 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 	if errRelay != nil {
 		t.Fatalf("create media relay: %v", errRelay)
 	}
+	observedEvents := make(chan string, 4)
 	session, relayOffer, errSession := relay.NewSession(context.Background(), clientOffer, mediaSessionRoute{
 		credential: "Voice credential",
 		authIndex:  "auth-index",
+
+		observeUpstream: func(event []byte) { observedEvents <- string(event) },
 	})
 	if errSession != nil {
 		t.Fatalf("create media relay session: %v", errSession)
@@ -282,6 +285,14 @@ func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
 	}
 	if got := receiveDataMessage(t, clientMessages); !got.IsString || string(got.Data) != "from-upstream" {
 		t.Fatalf("client DataChannel message = %#v, want text from-upstream", got)
+	}
+	select {
+	case got := <-observedEvents:
+		if got != "from-upstream" {
+			t.Fatalf("observed %q, want only upstream events", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream DataChannel message was not observed")
 	}
 	if errSend := clientData.Send([]byte{0x01, 0x02, 0x03}); errSend != nil {
 		t.Fatalf("send client binary DataChannel message: %v", errSend)

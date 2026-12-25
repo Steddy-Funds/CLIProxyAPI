@@ -1029,12 +1029,13 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
 		var streamUsage helps.StreamUsageBuffer
 		streamUsage.SetRequestPayload(body)
-		defer streamUsage.Publish(ctx, reporter)
+		var terminalDelivered bool
+		reporter.TrackStreamUsage(&streamUsage)
+		defer func() { reporter.PublishStreamEnd(ctx, terminalDelivered) }()
 		var streamErr error
 		defer func() {
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 		}()
-		var terminalDelivered bool
 		var sawFinishReason bool
 		var replayCommitted bool
 		var pendingFilterLine []byte
@@ -1479,12 +1480,13 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
 		var streamUsage helps.StreamUsageBuffer
 		streamUsage.SetRequestPayload(body)
-		defer streamUsage.Publish(ctx, reporter)
+		var terminalDelivered bool
+		reporter.TrackStreamUsage(&streamUsage)
+		defer func() { reporter.PublishStreamEnd(ctx, terminalDelivered) }()
 		var streamErr error
 		defer func() {
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 		}()
-		var terminalDelivered bool
 		var sawFinishReason bool
 		var replayCommitted bool
 		var pendingFilterLine []byte
@@ -2431,7 +2433,9 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 		}
 		claudeInputTokens := helps.NewClaudeInputTokenState(opts.SourceFormat, sdktranslator.FormatInteractions, responseFormat, originalRequest)
 		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		sawTerminal := false
+		reporter.TrackStreamUsage(&streamUsage)
+		defer func() { reporter.PublishStreamEnd(ctx, sawTerminal) }()
 		var param any
 		helps.InitializeApplyPatchStream(ctx, sdktranslator.FormatInteractions, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, &param)
 		var frame []byte
@@ -2450,6 +2454,9 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 				reporter.ObserveResponseModel(payload)
 				if detail, ok := helps.ParseInteractionsStreamUsage(payload); ok {
 					streamUsage.Observe(detail, true)
+				}
+				if isGoogleUltraInteractionsTerminalEvent(payload) {
+					sawTerminal = true
 				}
 			}
 			if responseFormat == sdktranslator.FormatInteractions {
@@ -2515,7 +2522,9 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 			return
 		}
 		if errScan != nil {
-			reporter.PublishFailure(ctx, errScan)
+			if ctx.Err() == nil || !sawTerminal {
+				reporter.PublishFailure(ctx, errScan)
+			}
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():

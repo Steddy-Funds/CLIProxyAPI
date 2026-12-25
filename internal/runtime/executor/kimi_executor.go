@@ -374,6 +374,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		scanner.Buffer(nil, helps.StreamScannerBuffer) // 50MB
 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
 		var streamUsage helps.StreamUsageBuffer
+		reporter.TrackStreamUsage(&streamUsage)
 		var terminalDelivered bool
 		defer func() {
 			if errCtx := ctx.Err(); errCtx != nil && !terminalDelivered {
@@ -830,6 +831,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 		}
 		bridge := helps.NewApplyPatchResponsesState(opts.SourceFormat, originalRequest, originalRequest)
 		var streamUsage helps.StreamUsageBuffer
+		reporter.TrackStreamUsage(&streamUsage)
 		var terminalDelivered bool
 		var pendingTerminalFrame bool
 		var pendingFailureFrame bool

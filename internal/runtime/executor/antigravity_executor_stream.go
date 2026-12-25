@@ -417,6 +417,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		}
 		var streamUsage helps.StreamUsageBuffer
 		streamUsage.SetRequestPayload(canonicalTranslated)
+		reporter.TrackStreamUsage(&streamUsage)
 		var streamErr error
 		var translatedClaudeErr error
 		var translatedErrorStopped bool
@@ -738,6 +739,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		for {
 			if resetLogicalState {
 				claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+				reporter.PublishSupersededAttempt(ctx, &streamUsage, errAntigravityAttemptSuperseded)
 				streamUsage = helps.StreamUsageBuffer{}
 				streamUsage.SetRequestPayload(canonicalTranslated)
 				if resumedReplayAcc != nil {

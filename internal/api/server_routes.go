@@ -551,6 +551,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		return
 	}
 	cfg := s.getConfig()
+	reporter := helps.NewUsageReporter(ctx, "codex", routeModel, selected)
 	resp, err := performRequest(selected)
 	if err != nil {
 		if errors.Is(err, errMissingBaseURL) {
@@ -560,6 +561,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 			return
 		}
+		reporter.PublishFailure(ctx, err)
 		if selection != nil {
 			selection.End("request_failed")
 		}
@@ -578,6 +580,8 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		if errBind := selection.Bind(closeResponseBody); errBind != nil {
 			if resp.StatusCode == http.StatusUnauthorized {
 				s.handlers.AuthManager.ReportHomeUnauthorized(ctx, selected, "codex", selectionModel)
+			} else {
+				reporter.PublishFailure(ctx, errBind)
 			}
 			selection.End("response_bind_failed")
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": errBind.Error()})
@@ -593,6 +597,8 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		helps.AppendAPIResponseChunk(ctx, cfg, upstreamBody)
 		if selection != nil && resp.StatusCode == http.StatusUnauthorized {
 			s.handlers.AuthManager.ReportHomeUnauthorized(ctx, selected, "codex", selectionModel, upstreamBody)
+		} else {
+			reporter.PublishFailure(ctx, err)
 		}
 		helps.RecordAPIResponseError(ctx, cfg, err)
 		c.JSON(clienterror.HTTPStatusFromErrorOr(err, http.StatusBadGateway), gin.H{"error": "Failed to read Codex search response"})
@@ -602,6 +608,8 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	if selection != nil && resp.StatusCode == http.StatusUnauthorized {
 		s.handlers.AuthManager.ReportHomeUnauthorized(ctx, selected, "codex", selectionModel, upstreamBody)
 		log.WithField("status", resp.StatusCode).Warnf("codex alpha search upstream request failed: %s", logging.SafeDiagnosticForLog(string(upstreamBody)))
+	} else {
+		reporter.PublishRelayedResponse(ctx, resp.StatusCode, upstreamBody)
 	}
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		c.Header("Content-Type", contentType)

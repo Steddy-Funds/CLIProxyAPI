@@ -53,6 +53,7 @@ type liveSession struct {
 	clientSecretPrincipal string
 	homeSelection         *auth.HomeDispatchSelection
 	media                 mediaRelaySession
+	usage                 *callUsage
 	resources             *liveSessionResources
 	token                 uint64
 }
@@ -124,6 +125,7 @@ func (s *sessionStore) put(callID string, session liveSession) liveSession {
 				log.WithError(errClose).Debug("codex live media: close replaced session")
 			}
 		}
+		previous.session.usage.end()
 		if previous.session.homeSelection != session.homeSelection {
 			endHomeSelection(previous.session, "session_replaced")
 		}
@@ -248,6 +250,7 @@ func endLiveSession(session liveSession, reason string) {
 			log.WithError(errClose).Debug("codex live media: close stored session")
 		}
 	}
+	session.usage.end()
 	endHomeSelection(session, reason)
 }
 
@@ -449,6 +452,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 		return dialer.DialContext(ctx, upstreamURL, req.Header)
 	}
 
+	reporter := helps.NewUsageReporter(ctx, "codex", session.model, selected)
 	upstream, handshakeResponse, errDial := dialUpstream(selected)
 	if errDial != nil {
 		handshakeStatus := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)
@@ -463,6 +467,8 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 			}
 			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", session.model, diagnosticBody)
 			log.WithField("status", handshakeStatus).Warnf("codex live sideband upstream handshake failed: %s", logging.SafeDiagnosticForLog(string(diagnosticBody)))
+		} else {
+			reporter.PublishFailure(ctx, &auth.Error{HTTPStatus: handshakeStatus, Message: errDial.Error()})
 		}
 		return
 	}
@@ -509,7 +515,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	}
 	consumeSession = true
 
-	if errRelay := relayWebsockets(downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
+	if errRelay := relayWebsockets(downstream, upstream, session.usage.observe); errRelay != nil && !isNormalWebsocketClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, runtimeConfig, "relay", errRelay)
 		log.WithError(errRelay).Debug("codex live sideband relay closed")
 	}
@@ -632,10 +638,10 @@ func websocketCloseFunc(name string, conn *websocket.Conn) func() error {
 	}
 }
 
-func relayWebsockets(downstream, upstream *websocket.Conn) error {
+func relayWebsockets(downstream, upstream *websocket.Conn, observeUpstream func([]byte)) error {
 	results := make(chan error, 2)
 	go func() { results <- copyWebsocket(upstream, downstream) }()
-	go func() { results <- copyWebsocket(downstream, upstream) }()
+	go func() { results <- copyObservedWebsocket(downstream, upstream, observeUpstream) }()
 
 	firstErr := <-results
 	closeCode, closeReason := websocketCloseDetails(firstErr)
@@ -654,19 +660,23 @@ func copyWebsocket(destination, source *websocket.Conn) error {
 		if errReader != nil {
 			return errReader
 		}
-		writer, errWriter := destination.NextWriter(messageType)
-		if errWriter != nil {
-			return errWriter
-		}
-		_, errCopy := io.Copy(writer, reader)
-		errClose := writer.Close()
-		if errCopy != nil {
-			return errCopy
-		}
-		if errClose != nil {
-			return errClose
+		if errForward := forwardWebsocketFrame(destination, messageType, reader); errForward != nil {
+			return errForward
 		}
 	}
+}
+
+func forwardWebsocketFrame(destination *websocket.Conn, messageType int, reader io.Reader) error {
+	writer, errWriter := destination.NextWriter(messageType)
+	if errWriter != nil {
+		return errWriter
+	}
+	_, errCopy := io.Copy(writer, reader)
+	errClose := writer.Close()
+	if errCopy != nil {
+		return errCopy
+	}
+	return errClose
 }
 
 func websocketCloseDetails(err error) (int, string) {

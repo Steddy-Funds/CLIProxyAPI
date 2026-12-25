@@ -31,6 +31,11 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const (
+	realtimeInputDetailsKey  = "input_token_details"
+	realtimeOutputDetailsKey = "output_token_details"
+)
+
 type UsageReporter struct {
 	requestID            string
 	traceID              string
@@ -70,6 +75,7 @@ type UsageReporter struct {
 	ttftStart            time.Time
 	ttftSet              bool
 	once                 sync.Once
+	streamUsage          *StreamUsageBuffer
 
 	responseModelMu sync.RWMutex
 	// responseModel holds the latest model name reported by the upstream response.
@@ -682,6 +688,11 @@ func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.De
 		return usage.Record{}, false
 	}
 	rec := r.buildRecordForModel(model, detail, false, usage.Failure{})
+	markAdditionalRecord(&rec)
+	return rec, true
+}
+
+func markAdditionalRecord(rec *usage.Record) {
 	rec.RequestID = uuid.NewString()
 	if rec.HomeSelection != nil {
 		// Split billing details do not represent another scheduled request.
@@ -690,10 +701,42 @@ func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.De
 		selection.Additional = true
 		rec.HomeSelection = &selection
 	}
-	return rec, true
+}
+
+func (r *UsageReporter) TrackStreamUsage(b *StreamUsageBuffer) {
+	if r != nil {
+		r.streamUsage = b
+	}
+}
+
+func (r *UsageReporter) PublishStreamEnd(ctx context.Context, upstreamFinished bool) {
+	if r == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil && !upstreamFinished {
+		r.PublishFailure(ctx, ctx.Err())
+		return
+	}
+	if !r.streamUsage.Publish(ctx, r) {
+		r.EnsurePublished(ctx)
+	}
+}
+
+func (r *UsageReporter) PublishSupersededAttempt(ctx context.Context, observed *StreamUsageBuffer, err error) {
+	if _, reported := observed.Detail(); r == nil || !reported {
+		return
+	}
+	detail := normalizeUsageDetailTotal(observed.publishDetail(), r.provider, r.executorType)
+	record := r.buildRecordForModel(r.model, detail, true, r.failFromErrors(ctx, err))
+	markAdditionalRecord(&record)
+	r.publishRecord(ctx, record)
 }
 
 func (r *UsageReporter) PublishFailure(ctx context.Context, errs ...error) {
+	if r != nil && r.streamUsage != nil {
+		r.streamUsage.PublishFailure(ctx, r, errs...)
+		return
+	}
 	r.publishWithOutcome(ctx, usage.Detail{}, true, r.failFromErrors(ctx, errs...))
 }
 
@@ -746,6 +789,21 @@ func (r *UsageReporter) EnsurePublished(ctx context.Context) {
 	r.once.Do(func() {
 		r.publishAttemptRecord(ctx, r.buildRecord(usage.Detail{}, false, usage.Failure{}))
 	})
+}
+
+func (r *UsageReporter) PublishRelayedResponse(ctx context.Context, statusCode int, body []byte) {
+	if r == nil {
+		return
+	}
+	var detail usage.Detail
+	if bytes.Contains(body, []byte(`"usage"`)) {
+		detail = ParseOpenAIUsage(body)
+	}
+	if statusCode >= http.StatusBadRequest {
+		r.PublishFailureWithDetail(ctx, detail, &cliproxyauth.Error{HTTPStatus: statusCode, Message: string(body)})
+		return
+	}
+	r.Publish(ctx, detail)
 }
 
 // publishAttemptRecord emits the record for one upstream attempt and the
@@ -2163,11 +2221,11 @@ func parseOpenAIStyleUsageNode(usageNode ojson.Result) usage.Detail {
 			hasBucketFields = true
 		case "prompt_tokens_details":
 			promptDetails = val
-		case "input_tokens_details":
+		case "input_tokens_details", realtimeInputDetailsKey:
 			inputDetails = val
 		case "completion_tokens_details":
 			compDetails = val
-		case "output_tokens_details":
+		case "output_tokens_details", realtimeOutputDetailsKey:
 			outputDetails = val
 		}
 		return true
