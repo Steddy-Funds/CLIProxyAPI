@@ -109,6 +109,24 @@ func (r *plainRule) walkTheHours(dayOfHour []int, hoursInDay map[int]int, key, h
 	return needed
 }
 
+func (r *plainRule) stillOwedAtTheChange(dayOfHour []int, hoursInDay map[int]int, key, hoursToReset int) (usd float64) {
+	daily, _ := r.promised(key)
+	thatDay := dayOfHour[r.hoursToChange]
+	usd, hoursOfThatDay := daily, float64(hoursInDay[thatDay])
+	if thatDay == dayOfHour[0] {
+		usd, hoursOfThatDay = max(0, daily-r.usedToday(key)), r.lengthOfToday()
+	}
+	if dayOfHour[hoursToReset] == thatDay {
+		return min(usd, daily*float64(hoursToReset-r.hoursToChange)/hoursOfThatDay)
+	}
+	for _, day := range dayOfHour[r.hoursToChange:hoursToReset] {
+		if day != thatDay {
+			usd += daily / float64(hoursInDay[day])
+		}
+	}
+	return usd
+}
+
 func (r *plainRule) keepBack(margin float64) {
 	const farEnough = 9 * 24
 	dayOfHour, hoursInDay := make([]int, farEnough), map[int]int{}
@@ -134,16 +152,16 @@ func (r *plainRule) keepBack(margin float64) {
 		farthestFirst = append(farthestFirst, some...)
 	}
 	for _, key := range r.guaranteed {
-		missing, missingThen := math.NaN(), 0.0
+		missing := math.NaN()
 		for _, i := range farthestFirst {
 			login := &r.logins[i]
 			untilItResets := r.walkTheHours(dayOfHour, hoursInDay, key, login.hoursToReset)
 			neededThen := 0.0
-			if r.hoursToChange > 0 && r.hoursToChange < login.hoursToReset {
-				neededThen = max(0, untilItResets-r.walkTheHours(dayOfHour, hoursInDay, key, r.hoursToChange))
+			if r.hoursToChange > 0 && r.hoursToChange < login.hoursToReset && r.dollarsPerPercentThen < login.dollarsPerPercent {
+				neededThen = r.stillOwedAtTheChange(dayOfHour, hoursInDay, key, login.hoursToReset)
 			}
 			if math.IsNaN(missing) {
-				missing, missingThen = untilItResets, neededThen
+				missing = untilItResets
 			}
 			room := login.left
 			for _, kept := range login.kept {
@@ -154,14 +172,13 @@ func (r *plainRule) keepBack(margin float64) {
 				neededHere = 0
 			}
 			percentThen := 0.0
-			if neededThen = min(neededHere, neededThen, missingThen); neededThen > 0 {
+			if neededThen = min(neededHere, neededThen); neededThen > 0 {
 				percentThen = min(neededThen*margin/r.dollarsPerPercentThen, max(0, room))
 			}
 			percent := min((neededHere-neededThen)*margin/login.dollarsPerPercent, max(0, room-percentThen))
 			login.kept = append(login.kept, percent+percentThen)
 			login.owedBy = append(login.owedBy, neededHere > 0)
 			missing -= percent*login.dollarsPerPercent/margin + percentThen*r.dollarsPerPercentThen/margin
-			missingThen = max(0, missingThen-percentThen*r.dollarsPerPercentThen/margin)
 		}
 	}
 }

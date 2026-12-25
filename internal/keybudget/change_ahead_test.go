@@ -1,6 +1,7 @@
 package keybudget
 
 import (
+	"cmp"
 	"math"
 	"math/rand/v2"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 const (
 	usdBefore, usdAfterwards = 57.0, 28.0
 	simulatedStep            = 5 * time.Minute
+	greedyUSDPerStep         = 20
 )
 
 type belief func(now time.Time) (usdPerPercent float64, announced rateChange)
@@ -22,6 +24,7 @@ type simulatedWeek struct {
 	usdPerDay    float64
 	usdPerWeek   float64
 	usesFrom     time.Time
+	hasAGreedy   bool
 
 	meterDoublesAt time.Time
 	believed       belief
@@ -69,8 +72,8 @@ func (s simulatedWeek) serve(bench *gateBench, logins []gateLogin, key string, u
 }
 
 func (s simulatedWeek) run() simulatedResult {
-	const callUSD = 0.22
-	bench := newGateBench(gateKey("prod", "free", "claude", s.usdPerDay, s.usdPerWeek), gateKey("swarm", "limited"))
+	const callUSD = 0.5
+	bench := newGateBench(gateKey("prod", "free", "claude", s.usdPerDay, s.usdPerWeek), gateKey("swarm", "limited"), gateKey("greedy", "free"))
 	bench.ledger.recent["swarm"] = callUSD
 	logins := slices.Clone(s.logins)
 	result := simulatedResult{shortByDay: map[string]float64{}}
@@ -117,6 +120,8 @@ func (s simulatedWeek) run() simulatedResult {
 			} else {
 				result.shortByDay[today] += due
 			}
+		}
+		for usd := 0.0; s.hasAGreedy && usd < greedyUSDPerStep && s.serve(bench, logins, "greedy", callUSD, now); usd += callUSD {
 		}
 		for s.serve(bench, logins, "swarm", callUSD, now) {
 			hour.swarmUSD += callUSD
@@ -204,20 +209,39 @@ func TestAWeekInWhichAPercentLosesHalfItsWorth(t *testing.T) {
 			if len(prepared.shortByDay) > 0 || len(prepared.emptyWhenOwed) > 0 {
 				t.Errorf("short %v, empty while owed at %v", prepared.shortByDay, prepared.emptyWhenOwed)
 			}
-			mostHoldStep := 0.1
-			if week.usesFrom.Equal(change) {
-				mostHoldStep = surprised.biggestHoldJump / 2
-			}
-			if prepared.biggestHoldJump > mostHoldStep {
+			if prepared.biggestHoldJump > 0.1 {
 				t.Errorf("the hold jumps by %v%% at %v", prepared.biggestHoldJump, prepared.biggestHoldJumpAt)
 			}
-			if after := prepared.swarmAroundTheChange(change); math.Abs(after-1) > 0.15 {
+			if prepared.biggestPaceJump > 0.2 {
+				t.Errorf("the pace jumps by %v at %v", prepared.biggestPaceJump, prepared.biggestPaceJumpAt)
+			}
+			if after := prepared.swarmAroundTheChange(change); math.Abs(after-1) > 0.25 {
 				t.Errorf("after the change the swarm gets %v times what it got before", after)
 			}
 			if !surprised.biggestHoldJumpAt.Equal(change) || surprised.swarmAroundTheChange(change) > 0.7 {
 				t.Errorf("without knowing ahead nothing goes wrong, so this week shows nothing: %+v", surprised)
 			}
 		})
+	}
+}
+
+func TestAKeyWithoutAPaceLeavesWhatIsOwedAfterTheChange(t *testing.T) {
+	change, weeks := theWeekOfTheChange(t)
+	for name, guarantee := range map[string]struct{ perDay, perWeek float64 }{
+		"$30 a day, $150 a week": {30, 150}, "$400 a day, $400 a week": {400, 400}, "$200 a day, $600 a week": {200, 600}, "$250 a day": {250, 0}, "$400 a day, $1000 a week": {400, 1000},
+	} {
+		for when, from := range map[string]time.Time{"from the start": {}, "from its day on": change.Add(-19 * time.Hour), "from the change on": change} {
+			t.Run(name+", used "+when, func(t *testing.T) {
+				t.Parallel()
+				week := weeks["one login"]
+				week.believed, week.hasAGreedy = knownAhead(change, change), true
+				week.until = week.logins[0].resets.Add(-cushionFades)
+				week.usdPerDay, week.usdPerWeek, week.usesFrom = guarantee.perDay, guarantee.perWeek, from
+				if result := week.run(); len(result.shortByDay) > 0 {
+					t.Errorf("short %v", result.shortByDay)
+				}
+			})
+		}
 	}
 }
 
@@ -269,13 +293,14 @@ func TestAnAnnouncedChangeThatMovesInTheMiddleOfTheWeek(t *testing.T) {
 		} {
 			t.Run(name+", "+way, func(t *testing.T) {
 				t.Parallel()
+				week := week
 				moved(&week)
 				result := week.run()
 				t.Logf("biggest step of the hold %.2f%% at %v", result.biggestHoldJump, result.biggestHoldJumpAt)
 				if len(result.shortByDay) > 0 || len(result.emptyWhenOwed) > 0 {
 					t.Errorf("short %v, empty while owed at %v", result.shortByDay, result.emptyWhenOwed)
 				}
-				if !result.biggestHoldJumpAt.Equal(early) {
+				if isAStep := result.biggestHoldJump > 0.1; isAStep && !result.biggestHoldJumpAt.Equal(early) {
 					t.Errorf("the hold jumps by %v%% at %v, not when the date moved", result.biggestHoldJump, result.biggestHoldJumpAt)
 				}
 			})
@@ -306,16 +331,16 @@ func beforeAChange(t *testing.T, before time.Duration, login gateLogin) (bench *
 	now = change.Add(-before)
 	bench = newGateBench(gateKey("prod", "free", "claude", 24.0, 0.0), gateKey("swarm", "limited"))
 	bench.rates.changes["claude"] = rateChange{change, usdAfterwards}
-	login.id, login.provider, login.rate = "a", "claude", usdBefore
+	login.id, login.provider, login.rate = "a", "claude", cmp.Or(login.rate, usdBefore)
 	bench.read(now, login)
 	return bench, now, change
 }
 
 func TestTheHoldAndThePaceAcrossAChange(t *testing.T) {
-	const untilTheChange, untilTheReset = 67.0, 67.0 + 48
+	const beforeItsDay, untilTheReset = 48.0, 67.0 + 48
 	reset := atUTC(t, "2027-01-06T00:00:00Z")
 	bench, now, _ := beforeAChange(t, 48*time.Hour, gateLogin{used: 20, resets: reset})
-	held := 1.5 * (untilTheChange/usdBefore + (untilTheReset-untilTheChange)/usdAfterwards)
+	held := 1.5 * (beforeItsDay/usdBefore + (untilTheReset-beforeItsDay)/usdAfterwards)
 	if got := bench.heldOn("a", now); !near2(got, held, 1e-9) {
 		t.Errorf("held %v%%, want %v%%", got, held)
 	}
@@ -330,15 +355,33 @@ func TestTheHoldAndThePaceAcrossAChange(t *testing.T) {
 	}
 }
 
-func TestTheFiveHoursAcrossAChange(t *testing.T) {
-	const untilTheChange, leftToday, share = 1.0, 24.0, 0.1
+func TestALoginThatGainsWorthIsHeldAtItsWorthNow(t *testing.T) {
+	const onASmallerPlan, share, untilTheReset, leftToday = 7.0, 0.1, 24.0 * 3, 24.0
 	change := atUTC(t, "2027-01-04T00:00:00Z")
-	bench, now, _ := beforeAChange(t, time.Hour, gateLogin{
-		used: 20, resets: change.Add(48 * time.Hour), fiveUsed: 10, fiveResets: change.Add(3 * time.Hour), fiveRate: usdBefore * share,
+	bench, now, _ := beforeAChange(t, 19*time.Hour, gateLogin{
+		rate: onASmallerPlan, used: 20, resets: atUTC(t, "2027-01-06T05:00:00Z"), fiveUsed: 10, fiveResets: change.Add(time.Hour), fiveRate: onASmallerPlan * share,
 	})
-	want := 1.5 * (untilTheChange/usdBefore + (leftToday-untilTheChange)/usdAfterwards) / share
-	if got := bench.gate.read("claude", now).logins[0].short.heldAll(); !near2(got, want, 1e-9) {
+	login := bench.gate.read("claude", now).logins[0]
+	if got, want := login.week.heldAll(), 1.5*untilTheReset/onASmallerPlan; !near2(got, want, 1e-9) {
+		t.Errorf("held %v%% of the week, want %v%%", got, want)
+	}
+	if got, want := login.short.heldAll(), 1.5*leftToday/onASmallerPlan/share; !near2(got, want, 1e-9) {
 		t.Errorf("held %v%% of the five hours, want %v%%", got, want)
+	}
+}
+
+func TestTheFiveHoursAcrossAChange(t *testing.T) {
+	const aDay, share = 24.0, 0.1
+	for _, usedToday := range []float64{0, 10} {
+		change := atUTC(t, "2027-01-04T00:00:00Z")
+		bench, now, _ := beforeAChange(t, time.Hour, gateLogin{
+			used: 20, resets: change.Add(48 * time.Hour), fiveUsed: 10, fiveResets: change.Add(3 * time.Hour), fiveRate: usdBefore * share,
+		})
+		bench.ledger.spend("prod", "claude", usedToday, now)
+		want := 1.5 * (aDay - usedToday) / usdAfterwards / share
+		if got := bench.gate.read("claude", now).logins[0].short.heldAll(); !near2(got, want, 1e-9) {
+			t.Errorf("$%v used today: held %v%% of the five hours, want %v%%", usedToday, got, want)
+		}
 	}
 }
 

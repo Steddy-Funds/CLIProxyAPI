@@ -115,28 +115,31 @@ func (w window) evenRate(now time.Time) float64 {
 	return (before + after) / (before/w.rate + after/w.rateAfter)
 }
 
-func (w window) neededAfterTheChange(guarantee owed, need float64, now time.Time, zone *time.Location) float64 {
-	if !w.changesItsWorth() {
+func (w window) losesWorth() bool { return w.changesItsWorth() && w.rateAfter < w.rate }
+
+func (w window) mostNeededAtLessWorth(guarantee owed, zone *time.Location) float64 {
+	if !w.losesWorth() {
 		return 0
 	}
-	return max(0, need-guarantee.needUntil(w.changesAt, now, zone))
+	ifNothingIsUsedBefore := owed{day: guarantee.day}
+	return ifNothingIsUsedBefore.needUntil(w.resetsAt, w.changesAt, zone)
 }
 
 type holding struct {
-	percent, usd, usdAfter float64
-	unmet                  bool
+	percent, usd float64
+	unmet        bool
 }
 
-func (w window) hold(usd, usdAfter, margin float64) holding {
+func (w window) hold(usd, mostAtLessWorth, margin float64) holding {
 	room := max(0, w.left-w.heldAll())
+	usdAfter := min(usd, mostAtLessWorth)
 	wantedAfter := usdAfter * margin / w.rateAfter
 	wanted := (usd-usdAfter)*margin/w.rate + wantedAfter
 	if wanted <= room {
-		return holding{wanted, usd, usdAfter, false}
+		return holding{wanted, usd, false}
 	}
 	after := min(wantedAfter, room)
-	usdAfter = after * w.rateAfter / margin
-	return holding{room, (room-after)*w.rate/margin + usdAfter, usdAfter, true}
+	return holding{room, ((room-after)*w.rate + after*w.rateAfter) / margin, true}
 }
 
 func (w window) heldAbove(place int) float64 {
@@ -231,25 +234,27 @@ func placeHolds(logins []loginBook, guarantees []owed, margin, cushion float64, 
 
 	short := make([]float64, len(guarantees))
 	for place, guarantee := range guarantees {
-		rest, restAfter := 0.0, 0.0
+		rest := 0.0
 		for i, login := range order {
 			need := guarantee.needUntil(login.week.resetsAt, now, zone)
-			needAfter := login.week.neededAfterTheChange(guarantee, need, now, zone)
 			if i == 0 {
-				rest, restAfter = need, needAfter
+				rest = need
 			}
 			usd := min(rest, need)
 			if usd < crumbUSD {
 				continue
 			}
-			held := login.week.hold(usd, min(usd, needAfter, restAfter), margin)
+			held := login.week.hold(usd, login.week.mostNeededAtLessWorth(guarantee, zone), margin)
 			login.week.held[place], login.week.heldUSD[place], login.week.unmet[place] = held.percent, held.usd*margin, held.unmet
 			rest -= held.usd
-			restAfter -= held.usdAfter
 
 			if login.short.known {
 				today := min(guarantee.leftToday(), held.usd)
-				short := login.short.hold(today, login.short.neededAfterTheChange(guarantee, today, now, zone), margin)
+				atLessWorth := 0.0
+				if login.short.losesWorth() {
+					atLessWorth = today
+				}
+				short := login.short.hold(today, atLessWorth, margin)
 				login.short.held[place], login.short.unmet[place] = short.percent, short.unmet
 			}
 		}
