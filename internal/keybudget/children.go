@@ -48,6 +48,7 @@ type ChildUse struct {
 
 type Children interface {
 	Find(keySHA256 [sha256.Size]byte, now time.Time) (Child, ChildState)
+	State(childID string, now time.Time) ChildState
 	Spent(childID string) (usedUSD float64, capUSD *float64)
 	Book(childID string, use ChildUse, now time.Time)
 	Refused(childID string, now time.Time)
@@ -63,9 +64,10 @@ var (
 func (NoChildren) Find([sha256.Size]byte, time.Time) (Child, ChildState) {
 	return Child{}, ChildUnknown
 }
-func (NoChildren) Spent(string) (float64, *float64) { return 0, nil }
-func (NoChildren) Book(string, ChildUse, time.Time) {}
-func (NoChildren) Refused(string, time.Time)        {}
+func (NoChildren) State(string, time.Time) ChildState { return ChildUnknown }
+func (NoChildren) Spent(string) (float64, *float64)   { return 0, nil }
+func (NoChildren) Book(string, ChildUse, time.Time)   {}
+func (NoChildren) Refused(string, time.Time)          {}
 
 var (
 	ErrChildOfAnotherKey  = errors.New("key budgets: no such child key")
@@ -192,13 +194,27 @@ func (c *ChildKeys) Find(keySHA256 [sha256.Size]byte, now time.Time) (Child, Chi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	known := c.byID[c.idOf[keySHA256]]
+	state := c.stateOf(known, now)
+	if state == ChildUnknown {
+		return Child{}, ChildUnknown
+	}
+	return known.child.copy(), state
+}
+
+func (c *ChildKeys) State(childID string, now time.Time) ChildState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stateOf(c.byID[childID], now)
+}
+
+func (c *ChildKeys) stateOf(known *childRecord, now time.Time) ChildState {
 	switch {
 	case known == nil || !slices.Contains(c.parents, known.child.Parent):
-		return Child{}, ChildUnknown
+		return ChildUnknown
 	case known.child.Ended || !now.Before(known.child.ExpiresAt):
-		return known.child.copy(), ChildEnded
+		return ChildEnded
 	}
-	return known.child.copy(), ChildKnown
+	return ChildKnown
 }
 
 func (c *ChildKeys) canTell() bool {
@@ -471,7 +487,7 @@ func (c *ChildKeys) save(ctx context.Context, now time.Time, wanted func(id stri
 	}
 	c.synced(failed == nil)
 	if failed != nil {
-		c.markUnsaved(ids != nil, slices.Collect(maps.Keys(records)))
+		c.markUnsaved(true, c.idsOf(wanted))
 	}
 	return failed
 }
@@ -485,7 +501,27 @@ func (c *ChildKeys) syncIsDue() bool {
 func (c *ChildKeys) synced(done bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.unsynced = !done
+	c.unsynced = !done || c.unsynced && c.isAnyUnsaved()
+}
+
+func (c *ChildKeys) isAnyUnsaved() bool {
+	for _, known := range c.byID {
+		if known.unsaved {
+			return true
+		}
+	}
+	return c.unsavedIndex
+}
+
+func (c *ChildKeys) idsOf(wanted func(id string) bool) (ids []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id := range c.byID {
+		if wanted(id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (c *ChildKeys) forgetOld(now time.Time) {

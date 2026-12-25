@@ -20,7 +20,7 @@ type BudgetTurn struct {
 	loginID string
 	view    View
 	closed  bool
-	child   *ChildCall
+	calls   childTurns
 
 	askedModel, servedModel string
 }
@@ -28,7 +28,13 @@ type BudgetTurn struct {
 type budgetTurnContextKey struct{}
 
 func WithBudgetTurn(ctx context.Context) (context.Context, *BudgetTurn) {
-	turn := &BudgetTurn{child: childCallFrom(ctx)}
+	turn := &BudgetTurn{}
+	if childID := ChildFromContext(ctx); childID != "" {
+		var call *ChildCall
+		ctx, call = WithChildCall(ctx, childID)
+		turn.calls.admitted(call)
+		ctx = cliproxyexecutor.WithWebsocketTurns(ctx, &turn.calls)
+	}
 	context.AfterFunc(ctx, turn.close)
 	return context.WithValue(ctx, budgetTurnContextKey{}, turn), turn
 }
@@ -78,30 +84,18 @@ func (m *Manager) isFallbackNotForItsKey(ctx context.Context, asked string, serv
 }
 
 func (t *BudgetTurn) End() {
+	t.calls.endedOnTheWayToTheClient()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.view.End()
-	t.child.End()
 }
 
 func (t *BudgetTurn) close() {
+	t.calls.close()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
 	t.view.End()
-	t.child.End()
-}
-
-func (t *BudgetTurn) goesOnAs(next *ChildCall) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if next != t.child {
-		t.child.End()
-	}
-	t.child = next
-	if t.closed {
-		next.End()
-	}
 }
 
 func (t *BudgetTurn) current() View {
@@ -135,7 +129,7 @@ func (m *Manager) AdmitNextTurn(ctx context.Context, turn *BudgetTurn) error {
 		child.End()
 		return err
 	}
-	turn.goesOnAs(child)
+	turn.calls.admitted(child)
 	return nil
 }
 

@@ -52,9 +52,11 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
 	fellBackToHTTP := false
 	defer func() {
-		if !fellBackToHTTP {
-			reporter.TrackFailure(ctx, &err)
+		if fellBackToHTTP {
+			reporter.LeavesTheReportToOthers()
+			return
 		}
+		reporter.TrackFailure(ctx, &err)
 	}()
 
 	from := opts.SourceFormat

@@ -3,6 +3,8 @@ package keybudget
 import (
 	"context"
 	"crypto/sha256"
+	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -157,7 +159,7 @@ func TestACallWaitsForABookingOnlySoLong(t *testing.T) {
 		b.wantServed("a new child")()
 		started := time.Now()
 		b.wantServed("a booking that never comes")()
-		if waited := time.Since(started); waited != longestWaitForABooking {
+		if waited := time.Since(started); waited != time.Second {
 			t.Errorf("waited %s", waited)
 		}
 		b.wantRefused("what was never booked still counts")
@@ -192,5 +194,124 @@ func TestOneChildsCallsAreNotAnothers(t *testing.T) {
 	b.wantRefused("its second call")
 	if _, denied := b.cap.AdmitChild(t.Context(), "child-2", "agents", []string{"claude"}, testNow); denied != nil {
 		t.Errorf("the other child: %v", denied)
+	}
+}
+
+type costByProvider struct {
+	Ledger
+	usd map[string]float64
+}
+
+func (l costByProvider) Recent(_, provider string, _ time.Time) float64 { return l.usd[provider] }
+
+func TestACallThatMayRunOnSeveralProvidersCountsAsTheDearest(t *testing.T) {
+	for _, providers := range [][]string{{"claude", "codex"}, {"codex", "claude"}} {
+		b := newCapBench(t, new(5.0))
+		b.cap = NewChildCap(b.children, costByProvider{usd: map[string]float64{"claude": 1, "codex": 5}}, func(reached func()) { reached() })
+		if _, denied := b.admit(providers...); denied != nil {
+			t.Fatal(denied)
+		}
+		b.wantRefused("a call that may cost all of the cap is under way")
+	}
+}
+
+func TestACallIsUnderWayUntilItsUseIsReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(2.0))
+		ctx, _ := auth.WithChildCall(t.Context(), "child-1")
+		failed, served := auth.OpenUseReport(ctx), auth.OpenUseReport(ctx)
+		end, denied := b.cap.AdmitChild(ctx, "child-1", "agents", nil, testNow)
+		if denied != nil {
+			t.Fatal(denied)
+		}
+		end()
+		failed()
+		failed()
+		go func() {
+			time.Sleep(time.Second / 2)
+			b.spend(5)
+			served()
+		}()
+		b.wantRefused("its use was reported after its answer")
+	})
+}
+
+func TestACallThatNeverReportsIsUnderWayForASecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(0.25))
+		ctx, _ := auth.WithChildCall(t.Context(), "child-1")
+		auth.OpenUseReport(ctx)
+		end, _ := b.cap.AdmitChild(ctx, "child-1", "agents", nil, testNow)
+		end()
+		time.Sleep(time.Second + time.Millisecond)
+		synctest.Wait()
+		b.wantServed("a second later")
+	})
+}
+
+func TestTheNextCallWaitsForEveryCallThatEnded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newCapBench(t, new(2.0))
+		slowCtx, _ := auth.WithChildCall(t.Context(), "child-1")
+		reported := auth.OpenUseReport(slowCtx)
+		endSlow, _ := b.cap.AdmitChild(slowCtx, "child-1", "agents", nil, testNow)
+		endQuick := b.wantServed("beside it")
+		endSlow()
+		endQuick()
+		go func() {
+			time.Sleep(time.Second / 2)
+			b.spend(5)
+			reported()
+		}()
+		b.wantRefused("the slow report is in")
+	})
+}
+
+func TestAChildWhoseKeyEndedIsRefusedAlsoBelowItsCap(t *testing.T) {
+	for want, change := range map[string]func(b *capBench, child *Child){
+		"child_key_ended":   func(_ *capBench, child *Child) { child.Ended = true },
+		"child_key_unknown": func(b *capBench, _ *Child) { b.children.SetParents(nil) },
+	} {
+		b := newCapBench(t, nil)
+		child := Child{ID: "child-1", Parent: "agents", ExpiresAt: testNow.Add(time.Hour)}
+		change(b, &child)
+		if _, err := b.children.Put(child, sha256.Sum256([]byte("child-1")), testNow); err != nil {
+			t.Fatal(err)
+		}
+		if _, denied := b.admit("claude"); denied == nil || denied.ErrorCode() != want {
+			t.Errorf("%v, want %s", denied, want)
+		}
+		if b.refused() != 0 || len(b.cap.underWay) != 0 {
+			t.Errorf("%s: %d refusals counted, %d children with calls under way", want, b.refused(), len(b.cap.underWay))
+		}
+	}
+	b := newCapBench(t, nil)
+	if _, denied := b.cap.AdmitChild(t.Context(), "child-1", "agents", nil, testNow.Add(time.Hour)); denied == nil || denied.ErrorCode() != "child_key_ended" {
+		t.Errorf("an expired key: %v", denied)
+	}
+}
+
+func TestOnlyARefusalForRunningCallsNamesThem(t *testing.T) {
+	b := newCapBench(t, new(0.8))
+	for range 8 {
+		b.spend(0.1)
+	}
+	_, atTheCap := b.admit("claude")
+	b = newCapBench(t, new(0.2))
+	b.wantServed("the first")
+	_, whileItRuns := b.admit("claude")
+	for denied, namesThem := range map[*auth.ChildKeyDenied]bool{atTheCap: false, whileItRuns: true} {
+		if denied == nil || strings.Contains(denied.Error(), "running calls") != namesThem {
+			t.Errorf("%v, want its running calls named: %v", denied, namesThem)
+		}
+	}
+}
+
+func TestAChildWithAnImmenseCapIsServed(t *testing.T) {
+	for _, capUSD := range []float64{9_007_199_254_740_991, math.MaxFloat64} {
+		b := newCapBench(t, &capUSD)
+		b.spend(5)
+		b.wantServed("far below the cap")
+		b.wantServed("a second one beside it")
 	}
 }

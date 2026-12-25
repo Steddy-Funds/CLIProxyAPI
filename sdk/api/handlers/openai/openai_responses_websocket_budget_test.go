@@ -76,6 +76,7 @@ type steeredGateway struct {
 	mu     sync.Mutex
 	turns  []string
 	finish chan struct{}
+	refuse map[int]string
 }
 
 const (
@@ -104,7 +105,12 @@ func steeredGatewayOf(t *testing.T, prepare func(*OpenAIResponsesAPIHandler), lo
 			}
 			g.mu.Lock()
 			g.turns = append(g.turns, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+			refusal := g.refuse[len(g.turns)]
 			g.mu.Unlock()
+			if refusal != "" {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(refusal))
+				continue
+			}
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":"r%d"}}`, turn)))
 			select {
 			case <-g.finish:

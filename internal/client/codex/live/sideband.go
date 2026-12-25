@@ -191,6 +191,28 @@ func (s *sessionStore) complete(session liveSession, reason string) {
 	endLiveSession(entry.session, reason)
 }
 
+func (s *sessionStore) completeUnlessJoined(usage *callUsage, reason string) {
+	if s == nil {
+		return
+	}
+	var ended []liveSession
+	s.mu.Lock()
+	for callID, entry := range s.sessions {
+		if entry.session.usage != usage || entry.claimed {
+			continue
+		}
+		delete(s.sessions, callID)
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		ended = append(ended, entry.session)
+	}
+	s.mu.Unlock()
+	for _, session := range ended {
+		endLiveSession(session, reason)
+	}
+}
+
 func (s *sessionStore) closeAll(reason string) {
 	if s == nil {
 		return
@@ -454,6 +476,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	}
 
 	reporter := helps.NewUsageReporter(ctx, "codex", session.model, selected)
+	defer reporter.LeavesTheReportToOthers()
 	upstream, handshakeResponse, errDial := dialUpstream(selected)
 	if errDial != nil {
 		handshakeStatus := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)
@@ -481,6 +504,8 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 			}
 		}
 	}
+
+	reporter.LeavesTheReportToOthers()
 
 	closeUpstream := websocketCloseFunc("upstream", upstream)
 	if selection != nil {
@@ -515,6 +540,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 		session.resources.add(closeUpstream, closeDownstream)
 	}
 	consumeSession = true
+	session.usage.goesOnWithTheCallOf(ctx)
 
 	if errRelay := relayWebsockets(downstream, upstream, session.usage.observe); errRelay != nil && !isNormalWebsocketClose(errRelay) {
 		helps.RecordAPIWebsocketError(ctx, runtimeConfig, "relay", errRelay)
@@ -639,7 +665,7 @@ func websocketCloseFunc(name string, conn *websocket.Conn) func() error {
 	}
 }
 
-func relayWebsockets(downstream, upstream *websocket.Conn, observeUpstream func([]byte)) error {
+func relayWebsockets(downstream, upstream *websocket.Conn, observeUpstream func([]byte) error) error {
 	results := make(chan error, 2)
 	go func() { results <- copyWebsocket(upstream, downstream) }()
 	go func() { results <- copyObservedWebsocket(downstream, upstream, observeUpstream) }()

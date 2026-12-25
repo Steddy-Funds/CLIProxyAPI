@@ -23,9 +23,9 @@ type ChildKeyDenied struct {
 	status        int
 }
 
-func NewChildKeySpent(usedUSD, capUSD float64) *ChildKeyDenied {
+func NewChildKeySpent(usedUSD, capUSD float64, runningCallsMayUseTheRest bool) *ChildKeyDenied {
 	message := fmt.Sprintf("Thread budget: this thread has used $%.2f of its $%.2f. It goes on when its budget is raised", usedUSD, capUSD)
-	if usedUSD < capUSD {
+	if runningCallsMayUseTheRest {
 		message = fmt.Sprintf("Thread budget: this thread has used $%.2f of its $%.2f, and its running calls may use the rest. It goes on when they are done, or when its budget is raised", usedUSD, capUSD)
 	}
 	return &ChildKeyDenied{code: childKeySpentCode, message: message, status: http.StatusTooManyRequests}

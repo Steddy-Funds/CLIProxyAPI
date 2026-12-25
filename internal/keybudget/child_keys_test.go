@@ -508,6 +508,89 @@ func TestAStoreSwappedBeforeTheFirstWriteGetsEveryChild(t *testing.T) {
 	}
 }
 
+func TestAChildSyncedToTheOldStoreOnlyIsSyncedToTheNewOne(t *testing.T) {
+	b := newChildBench(t)
+	b.client.syncErr = errors.New("disk trouble")
+	if _, refusal := b.PutChildKey(context.Background(), "k-agents", Child{ID: "b", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("2"))); refusal == nil {
+		t.Fatal("stored though the sync failed")
+	}
+	b.client = openStore(t)
+	b.mustPut("a", "1", nil)
+	tried := b.client.synced
+	b.flush(context.Background())
+	if !slices.Contains(b.client.sets, storePrefix+childStoreKey("b")) || b.client.synced != tried+1 {
+		t.Errorf("wrote %v and synced %d times more", b.client.sets, b.client.synced-tried)
+	}
+	b.flush(context.Background())
+	if b.client.synced != tried+1 {
+		t.Error("synced again with nothing left to sync")
+	}
+}
+
+func TestAChildAFlushWroteBeforeItsFailedSyncIsWrittenAgain(t *testing.T) {
+	b := newChildBench(t)
+	if _, err := b.children.Put(Child{ID: "a", Parent: "agents", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("1")), b.now); err != nil {
+		t.Fatal(err)
+	}
+	b.flush(context.Background())
+	b.client.syncErr = errors.New("disk trouble")
+	if err := b.children.SaveNow(context.Background(), "a", b.now); err == nil {
+		t.Fatal("saved though the sync failed")
+	}
+	b.client.syncErr, b.client.sets = nil, nil
+	b.flush(context.Background())
+	if !slices.Contains(b.client.sets, storePrefix+childStoreKey("a")) || !slices.Contains(b.client.sets, storePrefix+childIndexKey) {
+		t.Errorf("wrote %v", b.client.sets)
+	}
+}
+
+func TestAPutRightAfterTheStoreIsSwitchedOnKeepsTheChildsUse(t *testing.T) {
+	b := newChildBench(t)
+	b.mustPut("a", "1", nil)
+	b.used("a", 1_000_000)
+	b.Shutdown(context.Background())
+	store := b.client
+	b.client = nil
+	b.boot()
+	b.client = store
+	if _, refusal := b.PutChildKey(context.Background(), "k-long", Child{ID: "a", ExpiresAt: b.now.Add(time.Hour)}, hashOfKey(madeUpChildKey("1"))); refusal == nil || refusal.Code != CodeNoSuchChildKey {
+		t.Errorf("another parent's put: %+v", refusal)
+	}
+	if answer := b.mustPut("a", "1", nil); !closeTo(answer.UsedUSD, 4) {
+		t.Errorf("used %v, want 4", answer.UsedUSD)
+	}
+}
+
+func TestChildKeysNobodyMayHaveAreNoProblem(t *testing.T) {
+	b := newChildBench(t)
+	b.client.getErr = func(key string) error {
+		if key == storePrefix+childIndexKey {
+			return errors.New("not now")
+		}
+		return nil
+	}
+	b.boot()
+	if codes := problemCodes(b.Budgets); !strings.Contains(codes, ProblemChildKeysNotLoaded) {
+		t.Errorf("problems %q", codes)
+	}
+	b.Apply(b.block())
+	b.flush(context.Background())
+	if codes := problemCodes(b.Budgets); codes != "" {
+		t.Errorf("problems %q", codes)
+	}
+}
+
+func TestAFlushOfTheChildKeysHasATimeLimit(t *testing.T) {
+	b := newChildBench(t)
+	b.mustPut("a", "1", nil)
+	b.used("a", 1_000_000)
+	b.client.bounded = false
+	b.flushChildKeys(context.Background(), b.now)
+	if !b.client.bounded {
+		t.Error("no time limit")
+	}
+}
+
 func TestChildrenInMemoryAreForgottenToo(t *testing.T) {
 	b := newChildBench(t)
 	b.Budgets = b.withoutItsFlusher(storeOn(nil))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -74,6 +75,47 @@ func TestEachTurnOfAChildsWebsocketIsACallOfItsOwn(t *testing.T) {
 	}
 	if turn, err = server.settleWebsocketTurn(context.Background(), productKey, http.Header{}, nil); err != nil || coreauth.ChildFromContext(turn) != "" {
 		t.Errorf("error %v, a child %q out of nowhere", err, coreauth.ChildFromContext(turn))
+	}
+}
+
+type countingCap struct{ admitted, ended int }
+
+func (c *countingCap) AdmitChild(context.Context, string, string, []string, time.Time) (func(), *coreauth.ChildKeyDenied) {
+	c.admitted++
+	return func() { c.ended++ }, nil
+}
+
+func TestAChildsCallEndsWithItsRequest(t *testing.T) {
+	server := budgetServer(t, true)
+	server.accessManager.SetProviders([]sdkaccess.Provider{childAccess{}})
+	calls := &countingCap{}
+	server.handlers.AuthManager.SetChildBudget(calls)
+	var during countingCap
+	server.engine.GET("/test-child", server.authMiddleware(), func(c *gin.Context) {
+		if err := server.handlers.AuthManager.AdmitPluginExecutor(c.Request.Context(), "some-plugin"); err != nil {
+			t.Error(err)
+		}
+		during = *calls
+	})
+	answerTo(server, http.MethodGet, "/test-child", "a-child")
+	if during != (countingCap{1, 0}) || *calls != (countingCap{1, 1}) {
+		t.Errorf("during the request %+v, after it %+v", during, *calls)
+	}
+}
+
+func TestATurnIsAdmittedAlsoWhenTheUpgradeWas(t *testing.T) {
+	server := budgetServer(t, true)
+	calls := &countingCap{}
+	server.handlers.AuthManager.SetChildBudget(calls)
+	ctx, _ := coreauth.WithChildCall(context.Background(), "child-1")
+	for turn := 1; turn <= 3; turn++ {
+		if err := server.handlers.AuthManager.AdmitPluginExecutor(ctx, "some-plugin"); err != nil || calls.admitted != turn {
+			t.Fatalf("turn %d: error %v, admitted %d times", turn, err, calls.admitted)
+		}
+		var err error
+		if ctx, err = server.settleWebsocketTurn(ctx, productKey, http.Header{}, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

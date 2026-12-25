@@ -130,6 +130,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 	}
 
 	reporter := helps.NewUsageReporter(ctx, "codex", selectionModel, selected)
+	defer reporter.LeavesTheReportToOthers()
 	upstream, handshakeResponse, errDial := dialUpstream(selected)
 	if errDial != nil {
 		status := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)
@@ -190,7 +191,9 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
 		return
 	}
 	closeHandshakeBody(handshakeResponse, "direct websocket handshake")
-	responses := newCallUsage(ctx, selectionModel, selected)
+	reporter.LeavesTheReportToOthers()
+	responses := newCallUsage(ctx, selectionModel, selected).heldToTheChildsCap(h.authManager)
+	responses.goesOnWithTheCallOf(ctx)
 	errSessionEnd := errRealtimeNotRelayed
 	defer func() {
 		if !responses.end() {

@@ -1498,6 +1498,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					requestJSON = failoverDoc.Bytes()
 					requestJSON, toolCacheTurn = prepareResponsesWebsocketFallbackTurn(downstreamSessionKey, requestJSON)
 					nextLastRequest = requestJSON
+					budgetTurn.End()
 					continue
 				}
 				if pinnedAuthAttempted && shouldReleaseResponsesWebsocketPinnedAuth(forwardErrMsg) {

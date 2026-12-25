@@ -18,7 +18,7 @@ func TestAChildKeysRefusalOnEveryPath(t *testing.T) {
 		status                           int
 		code, message, errorType, onCode string
 	}{
-		{NewChildKeySpent(20.131, 20), http.StatusTooManyRequests, "child_key_spent", spent, "rate_limit_error", "usage_limit_reached"},
+		{NewChildKeySpent(20.131, 20, false), http.StatusTooManyRequests, "child_key_spent", spent, "rate_limit_error", "usage_limit_reached"},
 		{NewChildKeyEnded(), http.StatusUnauthorized, "child_key_ended", "Thread key: this thread's key has ended", "authentication_error", "authentication_error"},
 		{NewChildKeyUnknown(), http.StatusUnauthorized, "child_key_unknown", "Thread key: the gateway doesn't know this thread's key", "authentication_error", "authentication_error"},
 		{NewChildKeyNotAllowed(), http.StatusForbidden, "child_key_not_allowed", "Thread key: a thread's key can't be used for this", "permission_error", "permission_error"},
@@ -70,7 +70,7 @@ func TestAChildKeysRefusalOnEveryPath(t *testing.T) {
 
 func TestAChildRefusedForItsRunningCallsSaysSo(t *testing.T) {
 	const want = "Thread budget: this thread has used $19.80 of its $20.00, and its running calls may use the rest. It goes on when they are done, or when its budget is raised"
-	if got := NewChildKeySpent(19.8, 20).Error(); got != want {
+	if got := NewChildKeySpent(19.8, 20, true).Error(); got != want {
 		t.Errorf("%q", got)
 	}
 }

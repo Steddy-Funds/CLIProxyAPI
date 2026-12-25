@@ -21,9 +21,11 @@ type ChildCap struct {
 }
 
 type childCalls struct {
-	count   int
-	micros  int64
-	booking chan struct{}
+	count  int
+	micros int64
+
+	unbooked  int
+	allBooked chan struct{}
 }
 
 var _ auth.ChildBudget = (*ChildCap)(nil)
@@ -34,6 +36,12 @@ func NewChildCap(children Children, ledger Ledger, afterBooked func(reached func
 
 func (c *ChildCap) AdmitChild(ctx context.Context, childID, parent string, providers []string, now time.Time) (end func(), denied *auth.ChildKeyDenied) {
 	c.waitUntilEndedCallsAreBooked(ctx, childID)
+	switch c.children.State(childID, now) {
+	case ChildUnknown:
+		return nil, auth.NewChildKeyUnknown()
+	case ChildEnded:
+		return nil, auth.NewChildKeyEnded()
+	}
 	expected := c.expectedMicros(parent, providers, now)
 
 	c.mu.Lock()
@@ -45,48 +53,58 @@ func (c *ChildCap) AdmitChild(ctx context.Context, childID, parent string, provi
 	usedUSD, capUSD := c.children.Spent(childID)
 	if capUSD != nil && microsOf(usedUSD)+calls.micros >= microsOf(*capUSD) {
 		c.children.Refused(childID, now)
-		return nil, auth.NewChildKeySpent(usedUSD, *capUSD)
+		runningCallsMayUseTheRest := microsOf(usedUSD) < microsOf(*capUSD)
+		return nil, auth.NewChildKeySpent(usedUSD, *capUSD, runningCallsMayUseTheRest)
 	}
 	c.underWay[childID] = calls
 	calls.count++
 	calls.micros += expected
-	return func() { c.end(childID, calls, expected) }, nil
+	return sync.OnceFunc(func() { c.end(ctx, childID, calls, expected) }), nil
 }
 
-func (c *ChildCap) end(childID string, calls *childCalls, expected int64) {
-	booked := make(chan struct{})
+func (c *ChildCap) end(ctx context.Context, childID string, calls *childCalls, expected int64) {
 	c.mu.Lock()
-	calls.booking = booked
+	if calls.unbooked == 0 {
+		calls.allBooked = make(chan struct{})
+	}
+	calls.unbooked++
 	c.mu.Unlock()
-	c.afterBooked(func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		defer close(booked)
-		calls.count--
-		calls.micros -= expected
-		if calls.booking == booked {
-			calls.booking = nil
-		}
-		if calls.count == 0 {
-			delete(c.underWay, childID)
-		}
+	book := sync.OnceFunc(func() { c.afterBooked(func() { c.release(childID, calls, expected) }) })
+	neverReported := time.AfterFunc(longestWaitForABooking, book)
+	auth.WhenUseIsReported(ctx, func() {
+		neverReported.Stop()
+		book()
 	})
+}
+
+func (c *ChildCap) release(childID string, calls *childCalls, expected int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	calls.count--
+	calls.micros -= expected
+	if calls.unbooked--; calls.unbooked == 0 {
+		close(calls.allBooked)
+		calls.allBooked = nil
+	}
+	if calls.count == 0 {
+		delete(c.underWay, childID)
+	}
 }
 
 func (c *ChildCap) waitUntilEndedCallsAreBooked(ctx context.Context, childID string) {
 	c.mu.Lock()
-	var booking chan struct{}
+	var allBooked chan struct{}
 	if calls := c.underWay[childID]; calls != nil {
-		booking = calls.booking
+		allBooked = calls.allBooked
 	}
 	c.mu.Unlock()
-	if booking == nil {
+	if allBooked == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, longestWaitForABooking)
 	defer cancel()
 	select {
-	case <-booking:
+	case <-allBooked:
 	case <-ctx.Done():
 	}
 }
@@ -102,4 +120,10 @@ func (c *ChildCap) expectedMicros(parent string, providers []string, now time.Ti
 	return microsOf(usd)
 }
 
-func microsOf(usd float64) int64 { return int64(math.Round(usd * 1e6)) }
+func microsOf(usd float64) int64 {
+	micros := math.Round(usd * 1e6)
+	if micros >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(micros)
+}

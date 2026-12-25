@@ -147,6 +147,9 @@ Realtime client secret too. Two different child keys in one request are `child_k
 | `child_key_unknown` | 401 | the gateway doesn't know it, or its parent may no longer have children |
 | `child_key_not_allowed` | 403 | on `/v1/budgets/keys`, for a new Realtime client secret, and on `/v1/tunnel` and `/v1/ws` |
 
+On an open websocket each turn is asked anew. A Realtime connection or call is asked after each
+response, and ends with the refusal once its child may not go on.
+
 They hold with `enforce: off` too, and count nowhere as a refusal of the parent's. While the
 stored child keys can't be read, their calls get a `503` and `problems` says
 `child_keys_not_loaded`.
