@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -32,6 +33,10 @@ func (f *loginFile) Save(ctx context.Context, auth *Auth) (string, error) {
 	f.saved.Metadata["disabled"] = auth.Disabled
 	f.saves++
 	return auth.ID, nil
+}
+
+func (f *loginFile) List(context.Context) ([]*Auth, error) {
+	return nil, nil
 }
 
 func (f *loginFile) loaded(t *testing.T) *Manager {
@@ -587,4 +592,122 @@ func TestSavingANoteMakesWayForAnUpdate(t *testing.T) {
 		t.Fatal("the update waits for the note")
 	}
 	<-asked
+}
+
+func TestANoteWaitsForTokensThatAreNotInTheFileYet(t *testing.T) {
+	inBoth := func(auth *Auth) {
+		auth.Metadata["use_siwc"], auth.Metadata["siwc"] = true, map[string]any{"access_token": "made-up-inner", "refresh_token": "made-up-inner-refresh"}
+	}
+	rotation := func(auth *Auth) {
+		before := CloneMetadata(auth.Metadata)
+		auth.Metadata["access_token"], auth.Metadata["refresh_token"] = "rotated", "rotated-refresh"
+		auth.CodexRefreshPatch = codex.NewCredentialRefreshPatch(before, auth.Metadata, true, false)
+	}
+	for name, test := range map[string]struct {
+		hasPath bool
+		change  func(*Auth)
+		saves   int
+	}{
+		"nothing rotated":                          {true, func(*Auth) {}, 1},
+		"a rotation to save":                       {true, rotation, 0},
+		"a rotation nobody will save":              {true, func(auth *Auth) { rotation(auth); auth.CodexRefreshPatch = nil }, 0},
+		"a rotation to save where no path is told": {false, rotation, 0},
+		"a saved rotation where no path is told": {false, func(auth *Auth) {
+			rotation(auth)
+			auth.CodexRefreshPatch.RecordPersistence(auth.Metadata)
+		}, 1},
+		"a login that was never saved": {false, func(auth *Auth) { auth.Storage = &codex.CodexTokenStorage{} }, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin("codex", inBoth)
+			if test.hasPath {
+				file.onDisk(t, func(map[string]any) {})
+			}
+			m, id := file.loaded(t), file.saved.ID
+			m.change(t, id, refusedForGood)
+			m.change(t, id, test.change)
+			if _, needed := m.LoginNeedsSignInSince(id); !needed || file.saves != test.saves {
+				t.Fatalf("needed %t, saved %d times, want %d", needed, file.saves, test.saves)
+			}
+			if test.saves > 0 && (file.saved.CodexRefreshPatch != nil || !hasSavedNote(file.saved)) {
+				t.Errorf("saved with a rotation, or without the note: %v", file.saved.Metadata)
+			}
+		})
+	}
+}
+
+func TestALoginSwitchedBackOnByHandIsNotNotedAsHeld(t *testing.T) {
+	leftover := func(file map[string]any) { file[antigravityTOSDisabledReasonKey] = "TOS_VIOLATION" }
+	file := madeUpLogin("antigravity", nil)
+	file.onDisk(t, leftover)
+	m, id := file.loaded(t), file.saved.ID
+	m.change(t, id, againstGooglesTerms)
+	if why, _, _ := m.LoginHeldByProvider(id); why != "terms" || file.saves != 0 {
+		t.Errorf("held for %q, saved %d times over a file that is switched on", why, file.saves)
+	}
+
+	file = madeUpLogin("antigravity", nil)
+	file.onDisk(t, leftover)
+	m = file.loaded(t)
+	m.change(t, id, signedOut)
+	if _, needed := m.LoginNeedsSignInSince(id); !needed || file.saves != 1 {
+		t.Errorf("needed %t, saved %d times", needed, file.saves)
+	}
+}
+
+func TestOneSaveAtATimeForALogin(t *testing.T) {
+	file := madeUpLogin("claude", nil)
+	m, id := file.loaded(t), file.saved.ID
+	m.change(t, id, refusedForGood)
+	saving, goOn, saved := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	tries := 0
+	file.refuse = func(context.Context) error {
+		tries++
+		if tries == 1 {
+			close(saving)
+			<-goOn
+		}
+		return errors.New("no room on the disk")
+	}
+	go func() {
+		defer close(saved)
+		m.LoginNeedsSignInSince(id)
+	}()
+	<-saving
+	for range 50 {
+		if _, needed := m.LoginNeedsSignInSince(id); !needed {
+			t.Error("not needed while it is being saved")
+		}
+	}
+	m.change(t, id, heldByAnthropic)
+	_, since, _ := m.LoginHeldByProvider(id)
+	close(goOn)
+	<-saved
+	if tries != 2 {
+		t.Errorf("tried %d times, want once for the sign-in and once for the hold", tries)
+	}
+	file.refuse = nil
+	if _, again, held := m.LoginHeldByProvider(id); !held || !again.Equal(since) || file.saves != 1 {
+		t.Errorf("since %v, then %v, saved %d times", since, again, file.saves)
+	}
+}
+
+func TestARemovedLoginTakesItsNoteAlong(t *testing.T) {
+	for name, remove := range map[string]func(*Manager, string) error{
+		"removed":              func(m *Manager, id string) error { m.Remove(context.Background(), id); return nil },
+		"gone when all reload": func(m *Manager, _ string) error { return m.Load(context.Background()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := madeUpLogin("claude", nil)
+			m, id := file.loaded(t), file.saved.ID
+			m.change(t, id, refusedForGood)
+			m.LoginNeedsSignInSince(id)
+			if err := remove(m, id); err != nil {
+				t.Fatal(err)
+			}
+			if _, stays := m.givenUp[id]; stays {
+				t.Error("the note stays")
+			}
+		})
+	}
 }

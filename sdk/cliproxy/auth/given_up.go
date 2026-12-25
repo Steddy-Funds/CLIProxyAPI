@@ -137,9 +137,24 @@ func (m *Manager) noteGivingUpLocked(authID string, now time.Time) (note givenUp
 func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.Time) givenUpNote {
 	m.mu.Lock()
 	note, isSaved := m.noteGivingUpLocked(authID, now)
+	isMine := !isSaved && !m.savingGivenUp[authID]
+	if isMine {
+		if m.savingGivenUp == nil {
+			m.savingGivenUp = map[string]bool{}
+		}
+		m.savingGivenUp[authID] = true
+	}
 	m.mu.Unlock()
-	if !isSaved {
+	for tried := note; isMine; {
 		m.saveGivingUp(ctx, authID, now)
+		m.mu.Lock()
+		wanted, isSaved := m.noteGivingUpLocked(authID, now)
+		if isSaved || wanted == tried {
+			delete(m.savingGivenUp, authID)
+			isMine = false
+		}
+		m.mu.Unlock()
+		tried = wanted
 	}
 	return note
 }
@@ -187,22 +202,31 @@ func (m *Manager) saveGivingUp(ctx context.Context, authID string, now time.Time
 
 func asItsFileHasIt(auth *Auth, reason givenUpReason) (*Auth, bool) {
 	path := auth.Attributes[AttributePath]
+	isNotInAFileYet := path == "" && auth.Storage != nil
+	if isNotInAFileYet || auth.CodexRefreshPatch.Pending() {
+		return nil, false
+	}
+	inFile := auth.Clone()
+	inFile.Storage, inFile.CodexRefreshPatch = nil, nil
 	if path == "" {
-		return auth, true
+		return inFile, true
 	}
 	content, err := readAuthSnapshotFileFunc(path)
 	if err != nil {
 		return nil, false
 	}
-	inFile := auth.Clone()
-	inFile.Metadata, inFile.Storage, inFile.CodexRefreshPatch = nil, nil, nil
+	inFile.Metadata = nil
 	if json.Unmarshal(content, &inFile.Metadata) != nil || inFile.Metadata == nil {
 		return nil, false
 	}
 	inFile.Disabled, _ = ParseCredentialBool(inFile.Metadata["disabled"])
-	hold := whyHeld(&Auth{Provider: inFile.Provider, Disabled: inFile.Disabled, Metadata: inFile.Metadata})
+	var hold givenUpReason
+	if inFile.Disabled {
+		hold = whyHeld(&Auth{Provider: inFile.Provider, Disabled: true, Metadata: inFile.Metadata})
+	}
 	isSameHold := hold == reason || hold == "" && reason == signInNeeded
-	return inFile, isSameHold && grantInUse(inFile) == grantInUse(auth)
+	isSameLogin := grantInUse(inFile) == grantInUse(auth) && !secretGrantChanged(auth, inFile)
+	return inFile, isSameHold && isSameLogin
 }
 
 func (n givenUpNote) isAbout(reason givenUpReason, grant string) bool {
