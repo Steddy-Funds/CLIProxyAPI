@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -95,10 +96,10 @@ func TestLoginsOffIsSaidOnlyWhenEveryLoginIsSwitchedOffByHand(t *testing.T) {
 		"a bare Gemini family":                    {"gemini-4-neon", nil, setup{off("antigravity", nil)}, []string{"antigravity"}},
 		"Antigravity's list is pending":           {"gemini-4-neon", nil, setup{off("antigravity", nil), withoutModels("antigravity")}, nil},
 		"a model two providers have, both off":    {"claude-sonnet-4-6", nil, setup{off("claude", nil), off("antigravity", nil)}, []string{"claude", "antigravity"}},
-		"a route over two providers, both off":    {budgetModel, []string{codexModel}, setup{off("codex", nil), off("claude", nil)}, []string{"claude", "codex"}},
-		"a route over three providers, all off":   {budgetModel, []string{codexModel, "gemini-4-neon"}, setup{off("codex", nil), off("claude", nil), off("antigravity", nil)}, []string{"claude", "codex", "antigravity"}},
-		"a route's second provider is on":         {budgetModel, []string{codexModel}, setup{off("claude", nil), on("codex", nil)}, nil},
-		"a route's second provider is signed out": {budgetModel, []string{codexModel}, setup{off("claude", nil), off("codex", func(auth *Auth) { auth.RequiresSignIn = true })}, nil},
+		"a route over two providers, both off":    {budgetModel, []string{codexModel}, setup{off("codex", nil), off("claude", nil)}, []string{"claude"}},
+		"a route over three providers, all off":   {budgetModel, []string{codexModel, "gemini-4-neon"}, setup{off("codex", nil), off("claude", nil), off("antigravity", nil)}, []string{"claude"}},
+		"a route's second provider is on":         {budgetModel, []string{codexModel}, setup{off("claude", nil), on("codex", nil)}, []string{"claude"}},
+		"a route's second provider is signed out": {budgetModel, []string{codexModel}, setup{off("claude", nil), off("codex", func(auth *Auth) { auth.RequiresSignIn = true })}, []string{"claude"}},
 		"a route's fallback nobody serves":        {budgetModel, []string{"made-up"}, setup{off("claude", nil)}, []string{"claude"}},
 		"a route that allows one provider":        {"claude-sonnet-4-6", []string{"made-up"}, setup{off("claude", nil), off("antigravity", nil), allows("antigravity")}, []string{"antigravity"}},
 	} {
@@ -109,14 +110,145 @@ func TestLoginsOffIsSaidOnlyWhenEveryLoginIsSwitchedOffByHand(t *testing.T) {
 				prepare(r)
 			}
 			var got []string
-			refusal := r.manager.LoginsOffForUnroutable(test.model)
+			refusal, goesOnFrom := r.manager.LoginsOffForUnroutable(test.model)
 			if refusal != nil {
 				got = refusal.Providers
 			}
 			if !slices.Equal(got, test.want) {
 				t.Errorf("switched off: %v, want %v", got, test.want)
 			}
+			var wantFrom []string
+			if len(test.fallbacks) > 0 {
+				wantFrom = test.want
+			}
+			if !slices.Equal(goesOnFrom, wantFrom) {
+				t.Errorf("the route goes on from %v, want %v", goesOnFrom, wantFrom)
+			}
 		})
+	}
+}
+
+func TestARouteGoesPastModelsWhoseLoginsAreSwitchedOff(t *testing.T) {
+	const gemini = "gemini-3.1-flash-lite"
+	signedOut := func(auth *Auth) { auth.RequiresSignIn = true }
+	for name, test := range map[string]struct {
+		setup     func(*modelRouteTest)
+		allowed   []string
+		providers []string
+		servedBy  string
+		off       []string
+	}{
+		"the second is on": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", nil)
+			r.loginAs("two", "codex", nil)
+			r.loginAs("three", "antigravity", nil)
+		}, servedBy: "two"},
+		"the third is on": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", nil)
+			r.switchedOff("two", "codex", nil)
+			r.loginAs("three", "antigravity", nil)
+		}, servedBy: "three"},
+		"all are off": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", nil)
+			r.switchedOff("two", "codex", nil)
+			r.switchedOff("three", "antigravity", nil)
+		}, off: []string{"claude", "codex", "antigravity"}},
+		"the others are signed out": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", nil)
+			r.switchedOff("two", "codex", signedOut)
+			r.switchedOff("three", "antigravity", signedOut)
+		}, off: []string{"claude"}},
+		"a provider the route doesn't allow has the model": {setup: func(r *modelRouteTest) {
+			r.switchedOff("one", "claude", nil)
+			r.add(&Auth{ID: "house", Provider: "house", Status: StatusActive}, budgetModel)
+		}, allowed: []string{"claude"}, providers: []string{"house"}, off: []string{"claude"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newModelRouteTest(t, budgetModel, codexModel, gemini)
+			r.cfg.ModelRouting.Routes[0].Providers = test.allowed
+			r.manager.SetConfig(r.cfg)
+			test.setup(r)
+			providers := test.providers
+			if providers == nil {
+				providers = []string{"claude"}
+			}
+			response, err := r.manager.Execute(context.Background(), providers, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
+			if test.servedBy != "" {
+				if err != nil || !strings.Contains(strings.Join(r.calls, " "), test.servedBy) || len(r.calls) != 1 {
+					t.Fatalf("%v %v %s", r.calls, err, response.Payload)
+				}
+				return
+			}
+			r.wantCalls()
+			if refusal, ok := errors.AsType[*LoginsOff](err); !ok || !slices.Equal(refusal.Providers, test.off) {
+				t.Errorf("%v, want %v switched off", err, test.off)
+			}
+		})
+	}
+}
+
+func TestARouteGoesOnWhileItsFirstLoginIsJustBackOn(t *testing.T) {
+	r := newModelRouteTest(t, budgetModel, codexModel)
+	r.loginAs("one", "claude", nil)
+	r.loginAs("two", "codex", nil)
+	registry.GetGlobalRegistry().UnregisterClient("one")
+	off, goesOnFrom := r.manager.LoginsOffForUnroutable(budgetModel)
+	if off != nil || !slices.Equal(goesOnFrom, []string{"claude"}) {
+		t.Fatalf("%v %v", off, goesOnFrom)
+	}
+	_, err := r.manager.Execute(context.Background(), goesOnFrom, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
+	if err != nil || r.lastLogin() != "two" {
+		t.Errorf("%v %v", r.calls, err)
+	}
+}
+
+func TestTheBudgetIsNotAskedAboutSwitchedOffLogins(t *testing.T) {
+	request := cliproxyexecutor.Request{Model: budgetModel}
+	calls := map[string]func(*modelRouteTest, cliproxyexecutor.Options) error{
+		"execute": func(r *modelRouteTest, opts cliproxyexecutor.Options) error {
+			_, err := executeOnClaude(r, request, opts)
+			return err
+		},
+		"stream": func(r *modelRouteTest, opts cliproxyexecutor.Options) error {
+			_, err := streamOnClaude(r, request, opts)
+			return err
+		},
+	}
+	pinned := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: "one"}}
+	for name, test := range map[string]struct {
+		claudeOff, codexOff bool
+		opts                cliproxyexecutor.Options
+		off                 []string
+		asked               [][]string
+	}{
+		"both are off":                           {claudeOff: true, codexOff: true, off: []string{"claude", "codex"}},
+		"both are off, and the route is skipped": {claudeOff: true, codexOff: true, opts: pinned, off: []string{"claude"}},
+		"the first is off":                       {claudeOff: true, asked: [][]string{{"codex"}}},
+		"the second is off":                      {codexOff: true, asked: [][]string{{"claude"}}},
+		"both are on":                            {asked: [][]string{{"claude", "codex"}}},
+	} {
+		for how, call := range calls {
+			t.Run(name+", "+how, func(t *testing.T) {
+				r := newModelRouteTest(t, budgetModel, codexModel)
+				add := map[bool]func(string, string, func(*Auth)){true: r.switchedOff, false: r.loginAs}
+				add[test.claudeOff]("one", "claude", nil)
+				add[test.codexOff]("two", "codex", nil)
+				budget := &managerBudget{whole: true}
+				r.manager.SetKeyBudget(budget)
+				err := call(r, test.opts)
+				r.wantCalls()
+				if !slices.EqualFunc(budget.asked, test.asked, slices.Equal[[]string]) {
+					t.Errorf("asked about %v, want %v", budget.asked, test.asked)
+				}
+				var off []string
+				if refusal, ok := errors.AsType[*LoginsOff](err); ok {
+					off = refusal.Providers
+				}
+				if _, denied := errors.AsType[*BudgetDenied](err); denied == (test.off != nil) || !slices.Equal(off, test.off) {
+					t.Errorf("%v, want %v switched off", err, test.off)
+				}
+			})
+		}
 	}
 }
 
@@ -154,6 +286,9 @@ func TestADirectSelectionSaysThatEveryLoginIsOff(t *testing.T) {
 			r := newModelRouteTest(t, "unrouted")
 			r.switchedOff("one", "codex", nil)
 			test.setup(r)
+			if test.off {
+				r.manager.SetKeyBudget(&managerBudget{whole: true})
+			}
 			_, err := r.manager.SelectAuthByKind(context.Background(), "codex", test.model, AuthKindOAuth, cliproxyexecutor.Options{})
 			if err == nil {
 				t.Fatal("a login was selected")
