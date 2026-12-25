@@ -3,6 +3,7 @@ package keybudget
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -207,7 +208,7 @@ func (f *EventFeed) write(ctx context.Context, queue []Event, last int64) ([]kep
 		}
 		last++
 		if event.ID == "" {
-			event.ID = "kb-" + strconv.FormatInt(last, 10)
+			event.ID = neverGivenTwice(last, event.At)
 		}
 		event.At = *At(event.At)
 		if event.Detail == nil {
@@ -228,6 +229,10 @@ func (f *EventFeed) write(ctx context.Context, queue []Event, last int64) ([]kep
 		return nil, nil
 	}
 	return written, f.store.SaveNow(ctx, seqKey, feedState{V: recordsVersion, Last: last}, 0)
+}
+
+func neverGivenTwice(seq int64, at time.Time) string {
+	return fmt.Sprintf("kb-%d-%d", seq, at.UnixMilli())
 }
 
 func asStored(event keptEvent) (keptEvent, error) {

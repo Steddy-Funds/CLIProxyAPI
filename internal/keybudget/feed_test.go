@@ -3,6 +3,7 @@ package keybudget
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -115,6 +116,33 @@ func TestALostFeedGivesNoIDOrCursorTwice(t *testing.T) {
 	}
 	if beyond := b.page("99999999999999999", 10); len(beyond.Events) != 1 {
 		t.Errorf("a cursor from a newer feed: %+v", beyond)
+	}
+}
+
+func TestAStoreSetBackToAnEarlierCopyGivesNoIDTwice(t *testing.T) {
+	b := newFeedBench(t)
+	told := map[string]int{}
+	addThree := func(reason string) {
+		for range 3 {
+			b.now = b.now.Add(time.Millisecond)
+			b.feed.Add(Event{Kind: EventRedemption, Reason: reason})
+		}
+		b.flush()
+		for _, event := range b.page("", 100).Events {
+			if event.Reason == reason {
+				told[event.ID]++
+			}
+		}
+	}
+	addThree("kept in the copy")
+	earlierCopy := maps.Clone(b.store.disk)
+	addThree("lost with the volume")
+	b.store = newDiskStore()
+	b.store.disk = earlierCopy
+	b.start()
+	addThree("after the copy is back")
+	if len(told) != 9 {
+		t.Errorf("9 events have %d ids: %v", len(told), told)
 	}
 }
 
