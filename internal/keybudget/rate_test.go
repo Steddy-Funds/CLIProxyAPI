@@ -952,6 +952,23 @@ func TestNewLoginsOnASmallerPlanAreNoJump(t *testing.T) {
 	}
 }
 
+func TestANewLoginBetweenTheTwoBlocksHidesNoJump(t *testing.T) {
+	known, added := claude("known"), claude("added")
+	r := newRig(known, added)
+	r.poll()
+	r.blocks(10, 57, known)
+	r.blocks(1, 28.5, known)
+	r.blocks(1, 28.5, added)
+	if check := r.book.Check("claude"); check.FailingSince.IsZero() || check.Jump != (RateJump{}) {
+		t.Fatalf("after the new login's first block: %+v", check)
+	}
+	r.restart()
+	r.blocks(1, 28.5, known)
+	if jump := r.book.Check("claude").Jump; !near(jump.ToUSD, 28.5, 0.01) || len(r.told()) != 1 {
+		t.Fatalf("jump %+v, told %+v", jump, r.told())
+	}
+}
+
 func TestAJumpSeenOnlyWithALowerMarginSaysWhenItWas(t *testing.T) {
 	a, b := claude("a"), claude("b")
 	r := newRig(a, b)
