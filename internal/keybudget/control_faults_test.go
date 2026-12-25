@@ -5,8 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -370,5 +374,185 @@ func TestTheStatusOfSpareKeepsItsTimesAndNamesNoDollarsWhileThePotIsUnknown(t *t
 	noDollars("closed, after a restart", noon.Add(3*time.Minute), false, noon)
 	if closed := b.status(noon.Add(3 * time.Minute)); !closed.LastClosedAt.Equal(noon.Add(2 * time.Minute)) {
 		t.Errorf("last closed at %v", closed.LastClosedAt)
+	}
+}
+
+func (s *diskStore) hangsAt(prefix string) (reads *atomic.Int32, answer func()) {
+	reads, goOn := &atomic.Int32{}, make(chan struct{})
+	s.beforeLoad = func(key string) {
+		if strings.HasPrefix(key, prefix) {
+			reads.Add(1)
+			<-goOn
+		}
+	}
+	return reads, sync.OnceFunc(func() { close(goOn); synctest.Wait() })
+}
+
+func (b *bench) refusedWithin(limit time.Duration, request ChangeRequest) {
+	b.t.Helper()
+	asked := time.Now()
+	b.refused(request, noon, CodeNotReady)
+	if waited := time.Since(asked); waited > limit {
+		b.t.Errorf("refused after %v, want %v at most", waited, limit)
+	}
+}
+
+func TestAStoreThatHangsDoesntHoldUpAChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t)
+		b.must(limitsOff(720), noon)
+		b.must(extra(100, 720), noon)
+		b.c.Overspent("swarm", "claude", 250, noon)
+		b.store.batch()
+		reads, answer := b.store.hangsAt(controlKey)
+		defer answer()
+		started := time.Now()
+		b.restart(noon)
+		if waited := time.Since(started); waited != loadingTimeout {
+			t.Errorf("the first look waited %v, want %v", waited, loadingTimeout)
+		}
+		b.refusedWithin(0, limitsOff(60))
+		b.c.Tick(noon)
+		if got := reads.Load(); got != 1 {
+			t.Errorf("%d reads wait for the store, want 1", got)
+		}
+		if !b.c.LimitsOn(noon) || b.c.ExtraUSD(noon) != 0 {
+			t.Error("a change is in force before it could be read")
+		}
+
+		answer()
+		b.must(mode("long", "off", 60), noon)
+		if b.c.LimitsOn(noon) || b.c.ExtraUSD(noon) != 50 || b.c.Mode("long", noon) != ModeOff {
+			t.Errorf("once it answers: limits on %v, extra %v, long is %s", b.c.LimitsOn(noon), b.c.ExtraUSD(noon), b.c.Mode("long", noon))
+		}
+		b.c.Tick(noon)
+		if got := reads.Load(); got != 1 || b.c.ExtraUSD(noon) != 50 {
+			t.Errorf("read %d times, extra %v", got, b.c.ExtraUSD(noon))
+		}
+	})
+}
+
+func TestAChangeDuringTheFirstReadWaitsForItAndLoadsOnce(t *testing.T) {
+	b := newBench(t)
+	b.must(extra(100, 720), noon)
+	b.c.Overspent("swarm", "claude", 20, noon)
+	b.store.batch()
+	reading, goOn := make(chan struct{}), make(chan struct{})
+	var reads atomic.Int32
+	b.store.beforeLoad = func(key string) {
+		if key == controlKey && reads.Add(1) == 1 {
+			close(reading)
+			<-goOn
+		}
+	}
+	b.c = NewControl(Neighbours{Store: b.store, Feed: b.events}, ControlDeps{})
+	b.c.Apply(budgetBlock(), noon)
+	var both sync.WaitGroup
+	both.Go(func() { b.c.Tick(noon) })
+	<-reading
+	asking := make(chan struct{})
+	var refusal *APIError
+	both.Go(func() {
+		request := limitsOff(60)
+		request.ID, request.Reason, request.Thread = "second", "r", "t"
+		_, refusal = b.c.Change(context.Background(), "manager", request, func() time.Time { close(asking); return noon })
+	})
+	<-asking
+	for range 1000 {
+		runtime.Gosched()
+	}
+	close(goOn)
+	both.Wait()
+	if refusal != nil {
+		t.Errorf("refused, though the store answered: %+v", *refusal)
+	}
+	if got := reads.Load(); got != 1 || b.c.ExtraUSD(noon) != 80 {
+		t.Errorf("read %d times, extra %v", got, b.c.ExtraUSD(noon))
+	}
+}
+
+func TestAHangingLookForAnEarlierChangeDoesntHoldUpTheNext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t)
+		made := mode("long", "off", 60)
+		made.ID = "made"
+		b.must(made, noon)
+		b.store.batch()
+		b.store.disk[changeKey+"aged"] = b.store.disk[changeKey+"made"]
+		reads, answer := b.store.hangsAt(changeKey)
+		defer answer()
+
+		aged := mode("swarm", "off", 60)
+		aged.ID = "aged"
+		b.refusedWithin(loadingTimeout, aged)
+		b.refusedWithin(0, extra(100, 60))
+		if got := reads.Load(); got != 1 {
+			t.Errorf("%d reads wait for the store, want 1", got)
+		}
+
+		answer()
+		b.must(extra(100, 60), noon)
+		b.refused(aged, noon, CodeIDReused)
+	})
+}
+
+func TestARepeatTakesTheLateAnswerForItsOwnID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t)
+		request := mode("long", "off", 60)
+		request.ID = "made"
+		first := b.must(request, noon)
+		b.store.batch()
+		delete(b.store.disk, controlKey)
+		b.restart(noon)
+		reads, answer := b.store.hangsAt(changeKey)
+		defer answer()
+		b.refusedWithin(loadingTimeout, request)
+		answer()
+		if again := b.must(request, noon.Add(time.Minute)); !again.Until.Equal(*first.Until) || again.ID != first.ID {
+			t.Errorf("the repeat got %+v, want %+v", again, first)
+		}
+		if got := reads.Load(); got != 1 {
+			t.Errorf("read %d times, want 1", got)
+		}
+		if b.c.Mode("long", noon) == ModeOff {
+			t.Error("the repeat made the change again")
+		}
+	})
+}
+
+func TestALateErrorIsReadAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t)
+		b.must(limitsOff(720), noon)
+		b.store.batch()
+		_, answer := b.store.hangsAt(controlKey)
+		defer answer()
+		b.restart(noon)
+		b.store.failLoad = errors.New("unreadable")
+		answer()
+		b.store.failLoad = nil
+		b.must(extra(100, 60), noon)
+		if b.c.LimitsOn(noon) {
+			t.Error("the change made earlier is lost")
+		}
+	})
+}
+
+func TestAStoreThatBreaksDownWhileItReadsRefusesAChange(t *testing.T) {
+	b := newBench(t)
+	b.must(limitsOff(720), noon)
+	b.store.batch()
+	b.store.beforeLoad = func(key string) {
+		if key == controlKey {
+			panic("a page is broken")
+		}
+	}
+	b.restart(noon)
+	b.refused(extra(100, 60), noon, CodeNotReady)
+	b.store.beforeLoad = nil
+	b.must(extra(100, 60), noon)
+	if b.c.LimitsOn(noon) {
+		t.Error("the change made earlier is lost")
 	}
 }

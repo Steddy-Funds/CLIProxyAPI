@@ -39,7 +39,7 @@ func (b *Budgets) Report(caller string) any {
 		USDBasis:       USDBasis,
 		PricesAt:       At(b.ledger.PricesAt()),
 		UnpricedModels: b.ledger.Unpriced(week),
-		Providers:      b.providerReports(readings, lastWeek, parts.Rates, manager),
+		Providers:      b.providerReports(current, readings, lastWeek, parts.Rates, manager),
 		Events:         []Event{},
 		Next:           "0",
 		Problems:       b.problems.list(),
@@ -51,6 +51,7 @@ func (b *Budgets) Report(caller string) any {
 
 	names := []string{caller}
 	if manager {
+		status.DashboardURL = nullIfNotSet(current.block.DashboardURL)
 		names = b.allKeys(current, lastWeek)
 	}
 	for _, name := range names {
@@ -138,7 +139,7 @@ func byProvider(today, week map[string]Spend) map[string]ProviderUsage {
 	return usage
 }
 
-func (b *Budgets) providerReports(readings []LoginLevels, used map[string]map[string]Spend, rates Rates, manager bool) []ProviderStatus {
+func (b *Budgets) providerReports(current *state, readings []LoginLevels, used map[string]map[string]Spend, rates Rates, manager bool) []ProviderStatus {
 	logins := map[string][]LoginStatus{}
 	for _, providers := range used {
 		for provider := range providers {
@@ -148,6 +149,10 @@ func (b *Budgets) providerReports(readings []LoginLevels, used map[string]map[st
 		}
 	}
 	for _, reading := range readings {
+		if !manager {
+			logins[reading.Provider] = nil
+			continue
+		}
 		logins[reading.Provider] = append(logins[reading.Provider], b.loginReport(reading, rates))
 	}
 	names := make([]string, 0, len(logins))
@@ -157,7 +162,7 @@ func (b *Budgets) providerReports(readings []LoginLevels, used map[string]map[st
 	slices.Sort(names)
 	reports := make([]ProviderStatus, 0, len(names))
 	for _, provider := range names {
-		report := ProviderStatus{Provider: provider, ErrorCheck: errorCheck(rates, provider)}
+		report := ProviderStatus{Provider: provider, ErrorCheck: errorCheck(rates, provider), RatesSince: At(current.block.RatesCountFrom(provider))}
 		if manager {
 			report.Logins = logins[provider]
 			if report.Logins == nil {
@@ -188,7 +193,25 @@ func (b *Budgets) loginReport(reading LoginLevels, rates Rates) LoginStatus {
 		outside := rates.OutsideUse(reading.Index)
 		report.USDPerPercent, report.OutsideUse = &usd, &outside
 	}
+	if b.deps.SignInNeededSince != nil {
+		if since, needed := b.deps.SignInNeededSince(reading.AuthID); needed {
+			report.SignInNeededSince = At(since)
+		}
+	}
+	if b.deps.HeldByProvider != nil {
+		if reason, since, held := b.deps.HeldByProvider(reading.AuthID); held {
+			report.ProviderHold = &ProviderHold{Reason: reason, Since: At(since)}
+		}
+	}
 	return report
+}
+
+func nullIfNotSet(text string) **string {
+	shown := &text
+	if text == "" {
+		shown = nil
+	}
+	return &shown
 }
 
 func errorCheck(rates Rates, provider string) *ErrorCheck {

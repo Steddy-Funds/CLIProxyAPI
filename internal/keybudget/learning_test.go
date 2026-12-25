@@ -92,7 +92,7 @@ func TestLearnedRatesAreShownAndSurviveARestart(t *testing.T) {
 	g := newGateway(t)
 	g.poll()
 	g.points(15, 30)
-	want := (20*15 + 10*30) / 30.0
+	want := 30.0
 	if !near(g.rate(), want, 0.01) || g.blocks() != 1 {
 		t.Fatalf("rate %v, blocks %d", g.rate(), g.blocks())
 	}
@@ -118,23 +118,23 @@ func TestNothingIsLearnedBeforeTheLedgerIsRead(t *testing.T) {
 		slow, off bool
 		rate      float64
 	}{
-		"the ledger is still being read": {slow: true, rate: 15},
+		"the ledger is still being read": {slow: true, rate: 28},
 		"the store is off":               {off: true, rate: 0},
 	} {
 		g := newGateway(t)
 		g.poll()
-		g.points(5, 15)
+		g.points(5, 28)
 		g.stop()
 		g.ledgerIsSlow, g.storeOff = tc.slow, tc.off
 		g.start()
-		g.points(3, 15)
+		g.points(3, 28)
 		if g.rate() != tc.rate || g.blocks() != 0 {
 			t.Errorf("%s: rate %v, blocks %d", name, g.rate(), g.blocks())
 		}
 		g.storeOff = false
 		g.budgets.flush(context.Background())
-		g.points(2, 15)
-		if check := g.budgets.Neighbours().Rates.Check("claude"); check.Blocks != 1 || check.Good != 1 || g.rate() != 15 {
+		g.points(2, 28)
+		if check := g.budgets.Neighbours().Rates.Check("claude"); check.Blocks != 1 || check.Good != 1 || g.rate() != 28 {
 			t.Errorf("%s, then read: rate %v, check %+v", name, g.rate(), check)
 		}
 	}
@@ -157,7 +157,7 @@ func TestWhileNothingIsCountedNothingIsLearned(t *testing.T) {
 		g.budgets.state.Store(inForce)
 		g.poll()
 		g.points(9, 30)
-		if g.blocks() != 0 || g.rate() != 15 {
+		if g.blocks() != 0 || g.rate() != 28 {
 			t.Errorf("%s: blocks %d, rate %v", name, g.blocks(), g.rate())
 		}
 		g.points(1, 30)

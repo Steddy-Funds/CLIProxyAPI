@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -12,6 +13,8 @@ import (
 const keyBudgetsGood = `key-budgets:
   enforce: off # comes last
   cushion-percent: 0
+  rates-since: {claude: 2027-01-04T00:00Z}
+  dashboard-url: "https://dash.example.com/#/logins"
   prices:
     example-model: {input: 3, output: 15}
   keys:
@@ -84,11 +87,23 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 		"infinite":               "{burst-hours: .inf}",
 		"negative price":         "{prices: {" + secret + ": {input: -1}}}",
 		"keep above open":        "{spare: {open-hours: 1}}",
+		"change without a time":  "{rates-since: {claude: " + secret + "}}",
+		"change without a zone":  "{rates-since: {" + secret + ": 2027-01-04T00:00:00}}",
+		"change of nobody":       "{rates-since: {\"\": 2027-01-04T00:00Z}}",
+		"change on a day":        "{rates-since: {" + secret + ": 2027-01-04}}",
 		"mode":                   "{" + first + ", {name: " + secret + ", mode: " + secret + "}]}",
 		"no mode":                "{keys: [{name: " + secret + "}]}",
 		"no name":                "{keys: [{mode: free}]}",
 		"name twice":             "{" + first + ", {name: product, mode: free}]}",
 		"negative guarantee":     "{keys: [{name: product, mode: free, guarantee: {" + secret + ": {usd-per-day: -1}}}]}",
+		"dashboard over http":    "{dashboard-url: 'http://" + secret + ".example.com'}",
+		"dashboard with a user":  "{dashboard-url: 'https://" + secret + "@example.com'}",
+		"dashboard, a password":  "{dashboard-url: 'https://a:" + secret + "@example.com'}",
+		"dashboard with a query": "{dashboard-url: 'https://example.com/?key=" + secret + "'}",
+		"dashboard, empty query": "{dashboard-url: 'https://" + secret + ".example.com/?'}",
+		"dashboard, no host":     "{dashboard-url: 'https:///" + secret + "'}",
+		"dashboard, no address":  "{dashboard-url: " + secret + "}",
+		"dashboard, bad address": "{dashboard-url: 'https://exa mple.com/" + secret + "'}",
 		"first key limited":      "{keys: [{name: " + secret + ", mode: limited}]}",
 		"first key control":      "{keys: [{name: " + secret + ", mode: control}]}",
 		"unnamed keys control":   "{" + first + ", {name: other, mode: control}]}",
@@ -127,6 +142,36 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 	}
 	if err := ValidateV8Config([]byte("config-version: 8\n" + keyBudgetsGood)); err != nil {
 		t.Errorf("saving refuses a good block: %v", err)
+	}
+}
+
+func TestKeyBudgetsRatesSince(t *testing.T) {
+	want := time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC)
+	for _, text := range []string{"2027-01-04T00:00Z", "2027-01-04T00:00:00Z", `"2027-01-04T00:00:00Z"`, "2027-01-03T19:00:00-05:00", `"2027-01-03T19:00-05:00"`} {
+		block := parseKeyBudgets(t, "key-budgets:\n  rates-since: {claude: "+text+"}\n").KeyBudgets
+		if got := block.RatesCountFrom("claude"); block.Problem != "" || got != want {
+			t.Errorf("%s: %v %s", text, got, block.Problem)
+		}
+		if got := block.RatesCountFrom("codex"); !got.IsZero() {
+			t.Errorf("%s: a time for a provider that has none: %v", text, got)
+		}
+	}
+	named := parseKeyBudgets(t, "key-budgets:\n  rates-since: {' Claude': 2027-01-04T00:00Z}\n").KeyBudgets
+	if got := named.RatesCountFrom("claude"); named.Problem != "" || got != want {
+		t.Errorf("a name in another case: %v %s", got, named.Problem)
+	}
+	blank := parseKeyBudgets(t, "key-budgets:\n  rates-since: {claude: }\n").KeyBudgets
+	if got := blank.RatesCountFrom("claude"); blank.Problem != "" || !got.IsZero() {
+		t.Errorf("a blank time: %v %s", got, blank.Problem)
+	}
+}
+
+func TestTheDashboardsAddress(t *testing.T) {
+	for _, address := range []string{"", "https://dash.example.com", "https://dash.example.com:8443/panel/#/logins?tab=all"} {
+		block := parseKeyBudgets(t, "key-budgets: {dashboard-url: '"+address+"'}\n").KeyBudgets
+		if block.Problem != "" || block.DashboardURL != address {
+			t.Errorf("%q: %q %s", address, block.DashboardURL, block.Problem)
+		}
 	}
 }
 

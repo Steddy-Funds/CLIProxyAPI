@@ -97,7 +97,13 @@ type gateRates struct {
 	perWeek map[string]float64
 	perFive map[string]float64
 	ready   map[string]bool
+	changes map[string]rateChange
 	panics  bool
+}
+
+type rateChange struct {
+	at       time.Time
+	usdAfter float64
 }
 
 func (*gateRates) Observe([]LoginLevels, Ledger, time.Time) {}
@@ -115,6 +121,16 @@ func (r *gateRates) PerPercent(login, window string) (float64, bool) {
 	}
 	usd, known := table[login]
 	return usd, known
+}
+
+func (r *gateRates) ChangeAhead(provider string, now time.Time) (at time.Time, usdPerPercentAfter float64, ahead bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	change, known := r.changes[provider]
+	if !known || !change.at.After(now) {
+		return time.Time{}, 0, false
+	}
+	return change.at, change.usdAfter, true
 }
 
 func (r *gateRates) Check(provider string) CheckState {
@@ -231,12 +247,13 @@ type gateBench struct {
 	disabled map[string]bool
 	brokenBy any
 	gate     *Gate
+	learning *learningBook
 }
 
 func newGateBench(keys ...config.KeyBudgetKey) *gateBench {
 	b := &gateBench{
 		block: config.DefaultKeyBudgetsConfig(), ledger: &gateLedger{recent: map[string]float64{}},
-		rates: &gateRates{perWeek: map[string]float64{}, perFive: map[string]float64{}, ready: map[string]bool{}},
+		rates: &gateRates{perWeek: map[string]float64{}, perFive: map[string]float64{}, ready: map[string]bool{}, changes: map[string]rateChange{}},
 		store: &gateStore{}, controls: &gateControls{modes: map[string]string{}}, feed: &gateFeed{},
 		disabled: map[string]bool{},
 	}
@@ -259,7 +276,11 @@ func (b *gateBench) restart() *gateBench {
 	if earlierUseIsReadAtOnce := len(b.ledger.uses) > 0; earlierUseIsReadAtOnce {
 		b.ledger.merges++
 	}
-	b.gate = NewGate(&b.block, Deps{Enabled: enabled}, Neighbours{Ledger: b.ledger, Rates: b.rates, Store: b.store, Feed: b.feed})
+	rates := Rates(b.rates)
+	if b.learning != nil {
+		rates = b.learning.book
+	}
+	b.gate = NewGate(&b.block, Deps{Enabled: enabled}, Neighbours{Ledger: b.ledger, Rates: rates, Store: b.store, Feed: b.feed})
 	b.gate.SetControls(b.controls)
 	return b
 }
@@ -282,16 +303,23 @@ type gateLogin struct {
 	fiveRate     float64
 }
 
+func (l gateLogin) index() string { return "index-" + l.id }
+
+func (l gateLogin) levels(now time.Time) LoginLevels {
+	login := LoginLevels{
+		AuthID: l.id, Index: l.index(), Provider: l.provider, Masked: "m…@example.com", ReadAt: now,
+		Levels: []Level{{Window: Window7d, Used: l.used, ResetsAt: l.resets}}, FreeResets: l.free, FreeResetsKnown: !l.freeUnread,
+	}
+	if !l.fiveResets.IsZero() {
+		login.Levels = append(login.Levels, Level{Window: Window5h, Used: l.fiveUsed, ResetsAt: l.fiveResets})
+	}
+	return login
+}
+
 func (b *gateBench) read(now time.Time, logins ...gateLogin) {
 	levels := make([]LoginLevels, 0, len(logins))
 	for _, l := range logins {
-		login := LoginLevels{
-			AuthID: l.id, Index: "index-" + l.id, Provider: l.provider, Masked: "m…@example.com", ReadAt: now,
-			Levels: []Level{{Window: Window7d, Used: l.used, ResetsAt: l.resets}}, FreeResets: l.free, FreeResetsKnown: !l.freeUnread,
-		}
-		if !l.fiveResets.IsZero() {
-			login.Levels = append(login.Levels, Level{Window: Window5h, Used: l.fiveUsed, ResetsAt: l.fiveResets})
-		}
+		login := l.levels(now)
 		b.rates.mu.Lock()
 		if l.rate > 0 {
 			b.rates.perWeek[login.Index] = l.rate

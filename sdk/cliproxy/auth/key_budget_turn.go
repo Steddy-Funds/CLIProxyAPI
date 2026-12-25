@@ -89,6 +89,12 @@ func (t *BudgetTurn) close() {
 	t.view.End()
 }
 
+func (t *BudgetTurn) current() View {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.view
+}
+
 func (t *BudgetTurn) reserve(view View) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

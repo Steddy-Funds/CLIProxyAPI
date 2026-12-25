@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gorilla/websocket"
 )
 
 type fakeProviders struct {
@@ -33,7 +34,10 @@ type fakeProviders struct {
 	noFreeReset           atomic.Bool
 	codexTellsZeroResets  atomic.Bool
 	claudeSays, codexSays atomic.Int32
+	accountOnHold         atomic.Bool
 	resets                fakeResets
+	instead               http.HandlerFunc
+	mainAsked             atomic.Value
 	opensAt               time.Time
 }
 
@@ -57,7 +61,13 @@ func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
 		t.Fatal(err)
 	}
 
-	providers := httptest.NewUnstartedServer(http.HandlerFunc(fake.answer))
+	providers := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fake.instead != nil {
+			fake.instead(w, r)
+			return
+		}
+		fake.answer(w, r)
+	}))
 	providers.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{certificate}, PrivateKey: key}}}
 	providers.EnableHTTP2 = true
 	providers.StartTLS()
@@ -98,6 +108,10 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 		f.resets.redeem(w, r, body)
 		return
 	}
+	if websocket.IsWebSocketUpgrade(r) {
+		f.useTheLimitUpInTheSecondTurn(w, r)
+		return
+	}
 	inFiveDays := time.Now().Add(5 * 24 * time.Hour)
 	switch r.URL.Path {
 	case "/v1/messages":
@@ -111,8 +125,12 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/v1/oauth/token", "/oauth/token":
+		reason := "Refresh token not found or invalid"
+		if f.accountOnHold.Load() {
+			reason = "account_on_hold"
+		}
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}`)
+		_, _ = fmt.Fprintf(w, `{"error":"invalid_grant","error_description":%q}`, reason)
 	case "/api/oauth/usage":
 		f.usageReads.Add(1)
 		freeResets := 1
@@ -141,6 +159,8 @@ const (
 	aLoginIsSignedOut
 	aLoginFails
 	aLoginIsUsedUpWithNoTime
+	aLoginIsUsedUpAsTheStreamOpens
+	aLoginIsUsedUpInMidStream
 )
 
 func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) bool {
@@ -150,6 +170,13 @@ func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) 
 	case aLoginIsUsedUpWithNoTime:
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`)
+	case aLoginIsUsedUpAsTheStreamOpens, aLoginIsUsedUpInMidStream:
+		w.Header().Set("Content-Type", "text/event-stream")
+		if says == aLoginIsUsedUpInMidStream {
+			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"half an ans\"}\n\n")
+			_ = http.NewResponseController(w).Flush()
+		}
+		_, _ = fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", f.usedUpInAStream())
 	case aLoginIsSignedOut:
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"Invalid authentication credentials"}}`)
@@ -158,6 +185,26 @@ func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) 
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"Internal server error"}}`)
 	}
 	return says != aLoginServes
+}
+
+func (f *fakeProviders) usedUpInAStream() string {
+	return fmt.Sprintf(`{"type":"response.failed","response":{"id":"r1","status":"failed","error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"The usage limit has been reached","resets_at":%d,"resets_in_seconds":%d}}}`, f.opensAt.Unix(), int(time.Until(f.opensAt).Seconds()))
+}
+
+func (f *fakeProviders) useTheLimitUpInTheSecondTurn(w http.ResponseWriter, r *http.Request) {
+	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	for _, answer := range []string{`{"type":"response.completed","response":{"id":"r1","output":[]}}`, f.usedUpInAStream()} {
+		if _, _, err = conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"r1"}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(answer))
+	}
+	_, _, _ = conn.ReadMessage()
 }
 
 func (f *fakeProviders) sayTheLimitIsUsedUp(w http.ResponseWriter, claude bool) {
@@ -214,11 +261,11 @@ func TestGatewayReadsLevelsAndLearnsWhatAPercentIsWorth(t *testing.T) {
 	}
 	t.Parallel()
 	const (
-		usdPerCall     = 24
+		usdPerCall     = 60
 		usdPerMillion  = usdPerCall * 1000
 		calls          = 5
 		points         = 10
-		learnedPercent = (15*20 + calls*usdPerCall) / (20 + points)
+		learnedPercent = calls * usdPerCall / points
 	)
 	fake := fakeProvidersBehindAProxy(t)
 	fake.claudeUsed.Store(20)
@@ -245,7 +292,7 @@ observability:
 	eventually(t, "the first poll's levels are shown", g.levelIs("claude", anna, "20"), shown)
 	eventually(t, "the rates know the first poll", func() bool { return g.login("claude", anna).Get("usd_per_percent").Type == ojson.Number }, shown)
 	g.expect("a Claude login before its first block", g.login("claude", anna), map[string]string{
-		"enabled": "true", "usd_per_percent": "15", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null", "redeem_blocked": `"no_organization_id"`,
+		"enabled": "true", "usd_per_percent": "28", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null", "redeem_blocked": `"no_organization_id"`,
 	})
 	g.expect("a disabled login", g.login("claude", bert), map[string]string{
 		"enabled": "false", "used_percent": "null", "free_resets": "null",

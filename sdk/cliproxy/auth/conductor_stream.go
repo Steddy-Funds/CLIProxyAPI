@@ -484,6 +484,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				applyRequestScopedActionToResult(chunk.Err, action, okAction, &result)
 				if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
 					m.recordExecutionResult(ctx, result, active, ephemeralResult)
+					reportStreamFailure(ctx, chunk.Err)
 				}
 				poolProviders := routeProvidersFromContext(ctx)
 				if len(poolProviders) == 0 && strings.TrimSpace(provider) != "" {

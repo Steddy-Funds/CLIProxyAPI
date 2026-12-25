@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"reflect"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ type KeyBudgetsConfig struct {
 	Enforce         string                `yaml:"enforce"`
 	Timezone        string                `yaml:"timezone"`
 	NamesFile       string                `yaml:"names-file"`
+	DashboardURL    string                `yaml:"dashboard-url"`
 	HoldMargin      float64               `yaml:"hold-margin"`
 	CushionPercent  float64               `yaml:"cushion-percent"`
 	CacheReadWeight float64               `yaml:"cache-read-weight"`
@@ -47,6 +49,7 @@ type KeyBudgetsConfig struct {
 	Nitro           KeyBudgetNitro        `yaml:"nitro"`
 	AgentLimits     KeyBudgetAgentLimits  `yaml:"agent-limits"`
 	Prices          map[string]ModelPrice `yaml:"prices"`
+	RatesSince      map[string]string     `yaml:"rates-since"`
 	Keys            []KeyBudgetKey        `yaml:"keys"`
 
 	Problem string    `yaml:"-"`
@@ -159,6 +162,9 @@ func (c *KeyBudgetsConfig) Validate() error {
 	if strings.TrimSpace(c.NamesFile) == "" {
 		return errors.New("key-budgets.names-file is empty")
 	}
+	if c.DashboardURL != "" && !isPlainHTTPSAddress(c.DashboardURL) {
+		return errors.New("key-budgets.dashboard-url must be an https address without a user, a password or a query")
+	}
 	for _, number := range []struct {
 		name     string
 		value    float64
@@ -186,7 +192,34 @@ func (c *KeyBudgetsConfig) Validate() error {
 			}
 		}
 	}
+	for provider, text := range c.RatesSince {
+		if _, ok := rateChangeTime(text); !ok || strings.TrimSpace(provider) == "" {
+			return errors.New("key-budgets.rates-since must give a provider a time with its zone, such as 2027-01-04T00:00Z")
+		}
+	}
 	return c.validateKeys()
+}
+
+func (c *KeyBudgetsConfig) RatesCountFrom(provider string) (from time.Time) {
+	for name, text := range c.RatesSince {
+		if at, _ := rateChangeTime(text); strings.EqualFold(strings.TrimSpace(name), provider) && at.After(from) {
+			from = at
+		}
+	}
+	return from
+}
+
+func rateChangeTime(text string) (at time.Time, ok bool) {
+	if text == "" {
+		return time.Time{}, true
+	}
+	const withoutSeconds = "2006-01-02T15:04Z07:00"
+	for _, layout := range []string{time.RFC3339, withoutSeconds} {
+		if parsed, err := time.Parse(layout, text); err == nil {
+			return parsed.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func (c *KeyBudgetsConfig) validateKeys() error {
@@ -230,6 +263,11 @@ func (c *KeyBudgetsConfig) validateKeys() error {
 		}
 	}
 	return nil
+}
+
+func isPlainHTTPSAddress(address string) bool {
+	parsed, err := url.Parse(address)
+	return err == nil && parsed.Scheme == "https" && parsed.Hostname() != "" && parsed.User == nil && parsed.RawQuery == "" && !parsed.ForceQuery
 }
 
 func validUSD(value float64) bool {

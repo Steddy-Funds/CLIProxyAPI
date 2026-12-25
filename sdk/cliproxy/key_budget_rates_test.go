@@ -163,7 +163,7 @@ func TestALoginDisabledInTheDashboardBetweenTwoPollsTeachesNothing(t *testing.T)
 		g.dashboard = dashboard
 		g.untilRead()
 		g.points(8, 30)
-		g.want("before the spell", 0, 15)
+		g.want("before the spell", 0, 28)
 
 		g.disable(true)
 		if login := g.claude().Get("logins.0"); login.Get("enabled").Bool() || login.Get("used_percent").Int() != 8 {
@@ -177,9 +177,9 @@ func TestALoginDisabledInTheDashboardBetweenTwoPollsTeachesNothing(t *testing.T)
 		}
 
 		g.points(10, 30)
-		g.want("nine points after the first reading since", 0, 15)
+		g.want("nine points after the first reading since", 0, 28)
 		g.points(1, 30)
-		g.want("ten points after it", 1, 20)
+		g.want("ten points after it", 1, 30)
 	})
 }
 
@@ -196,7 +196,7 @@ func TestALoginRemovedAndAddedAgainBetweenTwoPollsTeachesNothing(t *testing.T) {
 			t.Fatal(errRegister)
 		}
 		g.points(10, 30)
-		g.want("nine points after the first reading since", 0, 15)
+		g.want("nine points after the first reading since", 0, 28)
 	})
 }
 
@@ -206,15 +206,45 @@ func TestTheRatesSurviveARestartOfTheService(t *testing.T) {
 		g := startMeteredGateway(t, dir, upstream)
 		g.untilRead()
 		g.points(15, 30)
-		g.want("before the restart", 1, 20)
+		g.want("before the restart", 1, 30)
 		g.stop()
 
 		g = startMeteredGateway(t, dir, upstream)
-		if usd, known := g.keyBudgets.Neighbours().Rates.PerPercent(g.index, keybudget.Window7d); !known || usd != 20 {
+		if usd, known := g.keyBudgets.Neighbours().Rates.PerPercent(g.index, keybudget.Window7d); !known || usd != 30 {
 			t.Fatalf("before the first poll: %v %v", usd, known)
 		}
 		g.points(5, 30)
-		g.want("the block that was open closes", 2, 22.5)
+		g.want("the block that was open closes", 2, 30)
+	})
+}
+
+func TestATimeForTheRatesAppliesWithoutARestartAndSwitchesNothingOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := startMeteredGateway(t, t.TempDir(), &meteredUpstream{resetsAt: time.Now().Add(6 * 24 * time.Hour)})
+		g.untilRead()
+		g.points(100, 57)
+		g.want("after ten blocks", 10, 57)
+		if claude := g.claude(); !claude.Get("enforcing").Bool() || claude.Get("rates_since").Raw != "null" {
+			t.Fatalf("before the setting: %s", claude.Raw)
+		}
+
+		changed := *g.cfg
+		block := *g.cfg.KeyBudgets
+		at := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+		block.RatesSince = map[string]string{"claude": at.Format(time.RFC3339)}
+		changed.KeyBudgets = &block
+		g.applyKeyBudgetsConfig(&changed)
+		g.want("announced", 10, 57)
+		if claude := g.claude(); claude.Get("rates_since").String() != at.Format(time.RFC3339) {
+			t.Fatalf("the status doesn't say it: %s", claude.Raw)
+		}
+
+		time.Sleep(2*time.Hour + time.Second)
+		g.untilRead()
+		g.want("from its time on", 0, 28)
+		if claude := g.claude(); !claude.Get("enforcing").Bool() || claude.Get("error_check.failing_since").Raw != "null" {
+			t.Fatalf("the provider no longer enforces, or its check fails: %s", claude.Raw)
+		}
 	})
 }
 
@@ -230,6 +260,6 @@ func TestBudgetsSwitchedOffAndOnBetweenTwoPollsCutTheOpenBlock(t *testing.T) {
 		g.upstream.used.Add(uncounted)
 		g.applyKeyBudgetsConfig(g.cfg)
 		g.points(10, 30)
-		g.want("nine points after the first reading since", 0, 15)
+		g.want("nine points after the first reading since", 0, 28)
 	})
 }
