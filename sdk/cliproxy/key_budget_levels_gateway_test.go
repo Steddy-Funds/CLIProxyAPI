@@ -33,6 +33,7 @@ type fakeProviders struct {
 	noFreeReset           atomic.Bool
 	codexTellsZeroResets  atomic.Bool
 	claudeSays, codexSays atomic.Int32
+	resets                fakeResets
 	opensAt               time.Time
 }
 
@@ -45,7 +46,7 @@ func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
 	}
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		DNSNames: []string{"api.anthropic.com", "platform.claude.com", "chatgpt.com", "auth.openai.com"}, IsCA: true, BasicConstraintsValid: true,
+		DNSNames: []string{"api.anthropic.com", "platform.claude.com", "chatgpt.com", "auth.openai.com"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, IsCA: true, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -91,8 +92,12 @@ func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
 }
 
 func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
-	_, _ = io.Copy(io.Discard, r.Body)
+	body, _ := io.ReadAll(r.Body)
 	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/reset_rate_limits") {
+		f.resets.redeem(w, r, body)
+		return
+	}
 	inFiveDays := time.Now().Add(5 * 24 * time.Hour)
 	switch r.URL.Path {
 	case "/v1/messages":
@@ -114,7 +119,7 @@ func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
 		if f.noFreeReset.Load() {
 			freeResets = 0
 		}
-		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q},"cedar_ember":{"eligible":true,"grants":[{"resets_left":%d,"usable_now":true,"clears":["seven_day"]}]}}`, f.claudeUsed.Load(), inFiveDays.Format(time.RFC3339), freeResets)
+		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q},"cedar_ember":{"eligible":true,"next_grant_id":"grant-1","grants":[{"id":"grant-1","resets_left":%d,"usable_now":true,"clears":["seven_day"]}]}}`, f.claudeUsed.Load(), inFiveDays.Format(time.RFC3339), freeResets)
 	case "/backend-api/wham/usage":
 		f.usageReads.Add(1)
 		freeResets := ""

@@ -27,7 +27,7 @@ type emptyClaudeLogin struct {
 	refilled                bool
 	resets                  time.Time
 	served, refused, claims int
-	seen                    chan struct{}
+	claiming, shuttingDown  chan struct{}
 }
 
 func (l *emptyClaudeLogin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -38,11 +38,12 @@ func (l *emptyClaudeLogin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/usage") && l.refilled:
 		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":0,"resets_at":%q}}`, resets)
-		close(l.seen)
 	case strings.HasSuffix(r.URL.Path, "/usage"):
 		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":100,"resets_at":%q},"cedar_ember":{"eligible":true,"next_grant_id":"grant-1","grants":[{"id":"grant-1","resets_left":1,"usable_now":true,"clears":["five_hour","seven_day"]}]}}`, resets)
 	case strings.HasSuffix(r.URL.Path, "/reset_rate_limits"):
 		l.claims++
+		close(l.claiming)
+		<-l.shuttingDown
 		l.refilled = true
 		_, _ = io.WriteString(w, `{"result":"reset"}`)
 	case l.refilled:
@@ -60,6 +61,23 @@ func (l *emptyClaudeLogin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func redemptionsOnDisk(t *testing.T) string {
+	t.Helper()
+	feed := keybudget.NewEventFeed(keybudget.NewKV(nil), time.Now)
+	if err := feed.Flush(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	page, err := feed.Page("", 10, func(event keybudget.Event) bool { return event.Kind == keybudget.EventRedemption }, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var told []string
+	for _, event := range page.Events {
+		told = append(told, event.Reason)
+	}
+	return strings.Join(told, " ")
+}
+
 func TestANitroKeysRetryGetsThroughOnTheRefilledLogin(t *testing.T) {
 	const model = "claude-opus-5-5"
 	if err := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "kv.db")); err != nil {
@@ -68,7 +86,7 @@ func TestANitroKeysRetryGetsThroughOnTheRefilledLogin(t *testing.T) {
 	t.Cleanup(func() { _ = kvstore.ConfigureLocal(false, "") })
 
 	now := time.Now()
-	upstream := &emptyClaudeLogin{resets: now.Add(120 * time.Hour).UTC().Truncate(time.Second), seen: make(chan struct{})}
+	upstream := &emptyClaudeLogin{resets: now.Add(120 * time.Hour).UTC().Truncate(time.Second), claiming: make(chan struct{}), shuttingDown: make(chan struct{})}
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
 	claudeResetsBaseURL = server.URL
@@ -112,12 +130,15 @@ func TestANitroKeysRetryGetsThroughOnTheRefilledLogin(t *testing.T) {
 		t.Fatal("an empty login served")
 	}
 	select {
-	case <-upstream.seen:
+	case <-upstream.claiming:
 	case <-time.After(30 * time.Second):
-		t.Fatal("the refilled login was never read")
+		t.Fatal("the free reset was never redeemed")
 	}
-	if err := service.keyBudgetRedeemer.Finish(context.Background()); err != nil {
-		t.Fatal(err)
+	service.keyBudgetsCounting.Store(true)
+	close(upstream.shuttingDown)
+	service.flushKeyBudgetsBeforeStoreCloses()
+	if told := redemptionsOnDisk(t); told != "attempted worked" {
+		t.Errorf("after a shutdown during a redemption the feed on disk has %q", told)
 	}
 	if err := call(); err != nil {
 		t.Fatalf("the retry failed: %v", err)
