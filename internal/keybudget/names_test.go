@@ -27,7 +27,10 @@ func writeNames(t testing.TB, path string, names map[string]string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(path, content, 0o600); err != nil {
+	if err = os.WriteFile(path+".new", content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
 }

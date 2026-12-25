@@ -41,7 +41,8 @@ func (b *childBench) boot() {
 
 func (b *childBench) withoutItsFlusher(store *KV) *Budgets {
 	budgets := newBudgets(Deps{}, store, func() time.Time { return b.now })
-	budgets.stop = func() {}
+	budgets.stop, budgets.done = func() {}, make(chan struct{})
+	close(budgets.done)
 	return budgets
 }
 
