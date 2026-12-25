@@ -28,6 +28,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"gopkg.in/yaml.v3"
 )
 
@@ -383,15 +384,29 @@ func (r *realClis) usd(key string) float64 {
 
 func (r *realClis) charge(key, provider string) {
 	r.t.Helper()
+	if code, answer := r.tryToCharge(key, provider); code != http.StatusOK {
+		r.t.Fatalf("%s on %s: %d %s", key, provider, code, answer)
+	}
+}
+
+func (r *realClis) tryToCharge(key, provider string) (code int, answer string) {
+	r.t.Helper()
 	path, body := "/v1/messages", claudeCall
 	if provider == "codex" {
 		path, body = "/v1/responses", codexCall
 	}
 	before := r.usd(key)
-	if code, answer := r.call(http.MethodPost, path, "client-"+key, body, nil); code != http.StatusOK {
-		r.t.Fatalf("%s on %s: %d %s", key, provider, code, answer)
+	if code, answer = r.call(http.MethodPost, path, "client-"+key, body, nil); code != http.StatusOK {
+		return code, answer
 	}
 	eventually(r.t, "charged", func() bool { return r.usd(key) >= before+23 }, func() string { return r.budgets().Raw })
+	return code, answer
+}
+
+func usedItsPace(key string, code int, answer string) bool {
+	refusal := ojson.Get(answer, "error")
+	return code == http.StatusTooManyRequests && refusal.Get("code").String() == "gateway_key_budget" &&
+		refusal.Get("key").String() == key && refusal.Get("reason").String() == coreauth.BudgetReasonPace
 }
 
 func (r *realClis) waitForPots() {
@@ -418,7 +433,14 @@ func (r *realClis) emptyThePot(provider string) {
 		if calls > 40 {
 			r.t.Fatal(r.of(provider).Raw)
 		}
-		r.charge(r.firstOf("limited").Name, provider)
+		key := r.firstOf("limited").Name
+		code, answer := r.tryToCharge(key, provider)
+		if usedItsPace(key, code, answer) {
+			return
+		}
+		if code != http.StatusOK {
+			r.t.Fatalf("%s on %s: %d %s", key, provider, code, answer)
+		}
 		time.Sleep(200 * time.Millisecond)
 	}
 }
