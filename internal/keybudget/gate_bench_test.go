@@ -247,6 +247,7 @@ type gateBench struct {
 	disabled map[string]bool
 	brokenBy any
 	gate     *Gate
+	learning *learningBook
 }
 
 func newGateBench(keys ...config.KeyBudgetKey) *gateBench {
@@ -275,7 +276,11 @@ func (b *gateBench) restart() *gateBench {
 	if earlierUseIsReadAtOnce := len(b.ledger.uses) > 0; earlierUseIsReadAtOnce {
 		b.ledger.merges++
 	}
-	b.gate = NewGate(&b.block, Deps{Enabled: enabled}, Neighbours{Ledger: b.ledger, Rates: b.rates, Store: b.store, Feed: b.feed})
+	rates := Rates(b.rates)
+	if b.learning != nil {
+		rates = b.learning.book
+	}
+	b.gate = NewGate(&b.block, Deps{Enabled: enabled}, Neighbours{Ledger: b.ledger, Rates: rates, Store: b.store, Feed: b.feed})
 	b.gate.SetControls(b.controls)
 	return b
 }
@@ -298,16 +303,23 @@ type gateLogin struct {
 	fiveRate     float64
 }
 
+func (l gateLogin) index() string { return "index-" + l.id }
+
+func (l gateLogin) levels(now time.Time) LoginLevels {
+	login := LoginLevels{
+		AuthID: l.id, Index: l.index(), Provider: l.provider, Masked: "m…@example.com", ReadAt: now,
+		Levels: []Level{{Window: Window7d, Used: l.used, ResetsAt: l.resets}}, FreeResets: l.free, FreeResetsKnown: !l.freeUnread,
+	}
+	if !l.fiveResets.IsZero() {
+		login.Levels = append(login.Levels, Level{Window: Window5h, Used: l.fiveUsed, ResetsAt: l.fiveResets})
+	}
+	return login
+}
+
 func (b *gateBench) read(now time.Time, logins ...gateLogin) {
 	levels := make([]LoginLevels, 0, len(logins))
 	for _, l := range logins {
-		login := LoginLevels{
-			AuthID: l.id, Index: "index-" + l.id, Provider: l.provider, Masked: "m…@example.com", ReadAt: now,
-			Levels: []Level{{Window: Window7d, Used: l.used, ResetsAt: l.resets}}, FreeResets: l.free, FreeResetsKnown: !l.freeUnread,
-		}
-		if !l.fiveResets.IsZero() {
-			login.Levels = append(login.Levels, Level{Window: Window5h, Used: l.fiveUsed, ResetsAt: l.fiveResets})
-		}
+		login := l.levels(now)
 		b.rates.mu.Lock()
 		if l.rate > 0 {
 			b.rates.perWeek[login.Index] = l.rate

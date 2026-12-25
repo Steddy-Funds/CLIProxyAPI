@@ -95,8 +95,9 @@ func (c worthChange) times(share float64) worthChange {
 
 func (w window) changingWorth(change worthChange, now time.Time) window {
 	w.rateAfter = w.rate
+	losesWorth := change.usdAfter < w.rate
 	switch {
-	case !w.known || change.at.IsZero() || !change.at.Before(w.resetsAt):
+	case !w.known || !losesWorth || change.at.IsZero() || !change.at.Before(w.resetsAt):
 	case change.at.After(now):
 		w.changesAt, w.rateAfter = change.at, change.usdAfter
 	default:
@@ -105,17 +106,15 @@ func (w window) changingWorth(change worthChange, now time.Time) window {
 	return w
 }
 
-func (w window) changesItsWorth() bool { return !w.changesAt.IsZero() }
+func (w window) losesWorth() bool { return !w.changesAt.IsZero() }
 
 func (w window) evenRate(now time.Time) float64 {
-	if !w.changesItsWorth() {
+	if !w.losesWorth() {
 		return w.rate
 	}
 	before, after := hours(w.changesAt.Sub(now)), hours(w.resetsAt.Sub(w.changesAt))
 	return (before + after) / (before/w.rate + after/w.rateAfter)
 }
-
-func (w window) losesWorth() bool { return w.changesItsWorth() && w.rateAfter < w.rate }
 
 func (w window) mostNeededAtLessWorth(guarantee owed, zone *time.Location) float64 {
 	if !w.losesWorth() {
