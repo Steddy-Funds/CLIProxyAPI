@@ -2,6 +2,7 @@ package keybudget
 
 import (
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -48,7 +49,6 @@ const (
 	checkBlocks            = 10
 	checkNeeded            = 9
 	learnFor               = 7 * 24 * time.Hour
-	startWorthPoints       = 20
 	blocksKeptWithoutStart = 2
 	gapPoints              = 3
 	gapShareOfExpected     = 1.0 / 3
@@ -65,7 +65,7 @@ const (
 	ratesPrefix   = "ready:"
 )
 
-var startUSDPerWeekPercent = map[string]float64{"claude": 15}
+var startUSDPerWeekPercent = map[string]float64{"claude": 28}
 
 type RateBook struct {
 	store   Store
@@ -136,7 +136,8 @@ type block struct {
 	USD      float64   `json:"usd"`
 	ResetsAt time.Time `json:"resets_at,omitzero"`
 	Prices   string    `json:"prices,omitempty"`
-	Outside  bool      `json:"outside,omitzero"`
+
+	ThinnestJumpUSDPerPoint *float64 `json:"thinnest_jump,omitempty"`
 }
 
 func NewRateBook(deps Deps, neighbours Neighbours, margin func() float64, prices func() string) *RateBook {
@@ -221,17 +222,14 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 				changed[login.Provider] = true
 				continue
 			}
-			start := 0.0
-			if level.Window == Window7d {
-				start = startUSDPerWeekPercent[login.Provider]
-			}
-			result, read := w.read(login, level, start, prices, ledger, now)
+			rate, known := p.rate(login.Provider, login.Index, level.Window)
+			result, read := w.read(login, level, prices, ledger, now)
 			if !read {
 				continue
 			}
 			changed[login.Provider] = true
-			if result != nil && level.Window == Window7d {
-				p.Blocks = append(p.Blocks, *result)
+			if result != nil && known && level.Window == Window7d {
+				p.Blocks = append(p.Blocks, result.judgedBy(rate))
 				p.Blocks = slices.Clone(p.Blocks[max(0, len(p.Blocks)-checkBlocks):])
 			}
 		}
@@ -286,7 +284,16 @@ func (b *RateBook) Interrupt(now time.Time) {
 
 func (w *windowRate) interrupt(now time.Time) { w.Open, w.After = nil, now.UTC() }
 
-func (w *windowRate) read(login LoginLevels, level Level, start float64, prices string, ledger Ledger, now time.Time) (result *judged, read bool) {
+type closedBlock struct {
+	moved, spent float64
+	outside      bool
+}
+
+func (c closedBlock) judgedBy(rate float64) judged {
+	return judged{Moved: c.moved, Predicted: c.spent / rate, Outside: c.outside}
+}
+
+func (w *windowRate) read(login LoginLevels, level Level, prices string, ledger Ledger, now time.Time) (closed *closedBlock, read bool) {
 	if now.Sub(login.ReadAt) > maxReadingAge || !login.ReadAt.After(w.After) || (w.Open != nil && !login.ReadAt.After(w.Open.ReadAt)) {
 		return nil, false
 	}
@@ -302,27 +309,35 @@ func (w *windowRate) read(login LoginLevels, level Level, start float64, prices 
 		return nil, true
 	}
 
-	rate, known := w.rate(start)
-	usedOutside := func(points, usd float64) bool { return known && usd < points*rate*gapShareOfExpected }
-	if points := level.Used - open.Used; points >= gapPoints && usedOutside(points, usd-open.USD) {
-		open.Outside = true
+	if points := level.Used - open.Used; points >= gapPoints {
+		perPoint := (usd - open.USD) / points
+		if open.ThinnestJumpUSDPerPoint == nil || perPoint < *open.ThinnestJumpUSDPerPoint {
+			open.ThinnestJumpUSDPerPoint = &perPoint
+		}
 	}
 	open.ReadAt, open.Used, open.USD, open.ResetsAt, w.SeenAt = login.ReadAt, level.Used, usd, level.ResetsAt, now
 	moved, spent := open.Used-open.FromUsed, open.USD-open.FromUSD
 	if moved < blockPoints {
 		return nil, true
 	}
-	outside := open.Outside || usedOutside(moved, spent)
-	if known {
-		result = &judged{Moved: moved, Predicted: spent / rate, Outside: outside}
-	}
-	if outside {
+	closed = &closedBlock{moved: moved, spent: spent, outside: w.usedOutside(open, moved, spent)}
+	if closed.outside {
 		w.Outside = append(w.Outside, now)
-	} else if spent > 0 {
+	} else {
 		w.Learned = append(w.Learned, lesson{At: now, Points: moved, USD: spent})
 	}
 	w.open(login, level, prices, ledger, now)
-	return result, true
+	return closed, true
+}
+
+func (w *windowRate) usedOutside(open *block, moved, spent float64) bool {
+	expected, known := perPoint(w.Learned)
+	if !known {
+		expected = spent / moved
+	}
+	least := expected * gapShareOfExpected
+	jump := open.ThinnestJumpUSDPerPoint
+	return spent <= 0 || spent/moved < least || (jump != nil && *jump < least)
 }
 
 func (w *windowRate) open(login LoginLevels, level Level, prices string, ledger Ledger, now time.Time) {
@@ -346,12 +361,34 @@ func booked(ledger Ledger, login string, since, now time.Time) float64 {
 	return ledger.Sum(Filter{Login: login, Since: since}, now).MeterUSD
 }
 
-func (w *windowRate) rate(start float64) (usd float64, known bool) {
-	var points float64
-	if start > 0 {
-		points, usd = startWorthPoints, startWorthPoints*start
+func (p *providerRates) rate(provider, index, window string) (usd float64, known bool) {
+	if w := p.Windows[index][window]; w != nil {
+		if usd, known = perPoint(w.Learned); known {
+			return usd, true
+		}
 	}
-	for _, taught := range w.Learned {
+	if window != Window7d {
+		return 0, false
+	}
+	if usd, known = perPoint(p.learnedByAll(window)); known {
+		return usd, true
+	}
+	start := startUSDPerWeekPercent[provider]
+	return start, start > 0
+}
+
+func (p *providerRates) learnedByAll(window string) (lessons []lesson) {
+	for _, index := range slices.Sorted(maps.Keys(p.Windows)) {
+		if w := p.Windows[index][window]; w != nil {
+			lessons = append(lessons, w.Learned...)
+		}
+	}
+	return lessons
+}
+
+func perPoint(lessons []lesson) (usd float64, known bool) {
+	var points float64
+	for _, taught := range lessons {
 		points += taught.Points
 		usd += taught.USD
 	}
@@ -430,12 +467,10 @@ func (b *RateBook) publish() {
 		view.checks[name] = providerRates{Ready: p.Ready, FailingSince: p.FailingSince, Blocks: slices.Clone(p.Blocks)}
 		for index, windows := range p.Windows {
 			for window, w := range windows {
-				start := 0.0
 				if window == Window7d {
-					start = startUSDPerWeekPercent[name]
 					view.outside[index] = len(w.Outside)
 				}
-				if usd, known := w.rate(start); known {
+				if usd, known := p.rate(name, index, window); known {
 					view.rates[rateKey{index, window}] = usd
 				}
 			}

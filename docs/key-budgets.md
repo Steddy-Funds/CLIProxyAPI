@@ -230,12 +230,14 @@ key and every login, with the login's email masked. Without the block the answer
   for the whole login. `levels_stale` is true when it is over an hour old.
 - `providers[].logins[]`, for a `control` key: the week's `used_percent`, the free resets, and
   `usd_per_percent`, what one percent of the login's week is worth. It is learned over seven
-  days from the ledger's dollars and the login's own meter. Claude starts at $15, Codex at
-  `null` until its first 10 percent.
+  days from the ledger's dollars and the login's own meter, in blocks of 10 percent. Until a
+  login has a block of its own, it goes by the provider's other logins. When none has one,
+  Claude goes by $28 and Codex is `null`.
 - `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
   dollars predicted within `hold-margin`. 9 of them have to pass.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
-  login was used elsewhere. They teach no rate, and count in the check.
+  login was used elsewhere. They teach no rate, and count in the check. A login's first block
+  is measured against its own average, so steady use elsewhere shows only in the check.
 - `providers[].spare`: whether it is `open`, `since` when, when and why it last closed, what is
   left of it (`usd_now`), and what is expected by `expected_until` (`usd_expected`).
 - `limits`, `changes` and each key's `mode`, `mode_in_file` and `mode_until`: what is changed

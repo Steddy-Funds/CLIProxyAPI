@@ -163,7 +163,7 @@ func TestALoginDisabledInTheDashboardBetweenTwoPollsTeachesNothing(t *testing.T)
 		g.dashboard = dashboard
 		g.untilRead()
 		g.points(8, 30)
-		g.want("before the spell", 0, 15)
+		g.want("before the spell", 0, 28)
 
 		g.disable(true)
 		if login := g.claude().Get("logins.0"); login.Get("enabled").Bool() || login.Get("used_percent").Int() != 8 {
@@ -177,9 +177,9 @@ func TestALoginDisabledInTheDashboardBetweenTwoPollsTeachesNothing(t *testing.T)
 		}
 
 		g.points(10, 30)
-		g.want("nine points after the first reading since", 0, 15)
+		g.want("nine points after the first reading since", 0, 28)
 		g.points(1, 30)
-		g.want("ten points after it", 1, 20)
+		g.want("ten points after it", 1, 30)
 	})
 }
 
@@ -196,7 +196,7 @@ func TestALoginRemovedAndAddedAgainBetweenTwoPollsTeachesNothing(t *testing.T) {
 			t.Fatal(errRegister)
 		}
 		g.points(10, 30)
-		g.want("nine points after the first reading since", 0, 15)
+		g.want("nine points after the first reading since", 0, 28)
 	})
 }
 
@@ -206,15 +206,15 @@ func TestTheRatesSurviveARestartOfTheService(t *testing.T) {
 		g := startMeteredGateway(t, dir, upstream)
 		g.untilRead()
 		g.points(15, 30)
-		g.want("before the restart", 1, 20)
+		g.want("before the restart", 1, 30)
 		g.stop()
 
 		g = startMeteredGateway(t, dir, upstream)
-		if usd, known := g.keyBudgets.Neighbours().Rates.PerPercent(g.index, keybudget.Window7d); !known || usd != 20 {
+		if usd, known := g.keyBudgets.Neighbours().Rates.PerPercent(g.index, keybudget.Window7d); !known || usd != 30 {
 			t.Fatalf("before the first poll: %v %v", usd, known)
 		}
 		g.points(5, 30)
-		g.want("the block that was open closes", 2, 22.5)
+		g.want("the block that was open closes", 2, 30)
 	})
 }
 
@@ -230,6 +230,6 @@ func TestBudgetsSwitchedOffAndOnBetweenTwoPollsCutTheOpenBlock(t *testing.T) {
 		g.upstream.used.Add(uncounted)
 		g.applyKeyBudgetsConfig(g.cfg)
 		g.points(10, 30)
-		g.want("nine points after the first reading since", 0, 15)
+		g.want("nine points after the first reading since", 0, 28)
 	})
 }
