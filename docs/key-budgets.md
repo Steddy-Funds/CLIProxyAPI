@@ -82,9 +82,10 @@ the logins have taught is wrong from that moment on. Name the moment, with its z
 Until then nothing changes. From then on nothing learned earlier counts, neither for
 `usd_per_percent` nor in the error check, a block that was open is dropped, and each login
 starts as it would without a history. The check counts from zero, and a provider that
-enforces goes on enforcing meanwhile. A moment in the past works too: what began after it
-stays. What it drops doesn't come back when the setting goes. `providers[].rates_since`
-shows it.
+enforces goes on enforcing meanwhile. For Codex, which has no start value, that means no
+holds and no pace until one login has used 10 percent. A moment in the past works too: what
+the logins taught after it stays. What it drops doesn't come back when the setting goes.
+`providers[].rates_since` shows it.
 
 ### The names file
 
@@ -247,9 +248,10 @@ key and every login, with the login's email masked. Without the block the answer
   for the whole login. `levels_stale` is true when it is over an hour old.
 - `providers[].logins[]`, for a `control` key: the week's `used_percent`, the free resets, and
   `usd_per_percent`, what one percent of the login's week is worth. It is learned over seven
-  days from the ledger's dollars and the login's own meter, in blocks of 10 percent. Until a
-  login has a block of its own, it goes by the provider's other logins. When none has one,
-  Claude goes by $28 and Codex is `null`.
+  days, or from the last two blocks when those are older, from the ledger's dollars and the
+  login's own meter, in blocks of 10 percent. Until a login has a block of its own, it goes by
+  the provider's other logins, so on a smaller plan it holds too little until then. When none
+  has one, Claude goes by $28 and Codex is `null`.
 - `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
   dollars predicted within `hold-margin`. 9 of them have to pass. `failing_since` is set once
   that can't happen any more, so with the second bad one.

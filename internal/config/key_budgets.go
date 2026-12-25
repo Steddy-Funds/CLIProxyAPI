@@ -195,9 +195,13 @@ func (c *KeyBudgetsConfig) Validate() error {
 	return c.validateKeys()
 }
 
-func (c *KeyBudgetsConfig) RatesCountFrom(provider string) time.Time {
-	at, _ := rateChangeTime(c.RatesSince[provider])
-	return at
+func (c *KeyBudgetsConfig) RatesCountFrom(provider string) (from time.Time) {
+	for name, text := range c.RatesSince {
+		if at, _ := rateChangeTime(text); strings.EqualFold(strings.TrimSpace(name), provider) && at.After(from) {
+			from = at
+		}
+	}
+	return from
 }
 
 func rateChangeTime(text string) (at time.Time, ok bool) {

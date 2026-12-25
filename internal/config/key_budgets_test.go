@@ -146,6 +146,10 @@ func TestKeyBudgetsRatesSince(t *testing.T) {
 			t.Errorf("%s: a time for a provider that has none: %v", text, got)
 		}
 	}
+	named := parseKeyBudgets(t, "key-budgets:\n  rates-since: {' Claude': 2027-01-04T00:00Z}\n").KeyBudgets
+	if got := named.RatesCountFrom("claude"); named.Problem != "" || got != want {
+		t.Errorf("a name in another case: %v %s", got, named.Problem)
+	}
 	blank := parseKeyBudgets(t, "key-budgets:\n  rates-since: {claude: }\n").KeyBudgets
 	if got := blank.RatesCountFrom("claude"); blank.Problem != "" || !got.IsZero() {
 		t.Errorf("a blank time: %v %s", got, blank.Problem)

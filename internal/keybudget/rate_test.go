@@ -90,6 +90,7 @@ type rig struct {
 	margin float64
 	prices string
 	since  time.Time
+	only   string
 	meters []*meter
 }
 
@@ -118,8 +119,13 @@ func (r *rig) restart() {
 	}}, Neighbours{Store: r.store}, RateSettings{
 		Margin: func() float64 { return r.margin },
 		Prices: func() string { return r.prices },
-		Since:  func(string) time.Time { return r.since },
-		Now:    func() time.Time { return r.now },
+		Since: func(provider string) time.Time {
+			if r.only != "" && r.only != provider {
+				return time.Time{}
+			}
+			return r.since
+		},
+		Now: func() time.Time { return r.now },
 	})
 }
 
@@ -189,8 +195,8 @@ func TestClaudeStartsAtTheConstantAndThenGoesByItsOwnBlocks(t *testing.T) {
 	r.now = r.now.Add(learnFor)
 	r.poll()
 	r.poll()
-	if got := r.rate(t, m); got != 28 {
-		t.Fatalf("seven days later = %v: what it learned has not ended", got)
+	if got := r.rate(t, m); !near(got, 30, 0.01) {
+		t.Fatalf("idle for seven days = %v: its own last blocks are gone", got)
 	}
 }
 
@@ -469,6 +475,22 @@ func TestOneJumpOnNoDollarsIsEnough(t *testing.T) {
 	}
 }
 
+func TestAJumpIsStillKnownAfterARestart(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	r.use(m, 0, 4)
+	r.poll()
+	r.restart()
+	for range 6 {
+		r.use(m, 100, 1)
+		r.poll()
+	}
+	if check := r.book.Check("claude"); check.Blocks != 1 || check.OutsideUse != 1 {
+		t.Fatalf("check = %+v", check)
+	}
+}
+
 func TestAWholeBlockOnNoDollarsIsUseOutsideTheGateway(t *testing.T) {
 	m := claude("a")
 	r := newRig(m)
@@ -619,13 +641,69 @@ func TestATimeInThePastKeepsWhatBeganAfterIt(t *testing.T) {
 	r.poll()
 	r.since = changed
 	r.poll()
-	if check := r.book.Check("claude"); !near(r.rate(t, m), 30, 0.01) || check.Blocks != 1 {
-		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+	if check := r.book.Check("claude"); !near(r.rate(t, m), 30, 0.01) || check.Blocks != 0 {
+		t.Fatalf("rate %v, and a block judged by what no longer counts stays: %+v", r.rate(t, m), check)
 	}
 	r.use(m, 5*30, 5)
 	r.poll()
-	if check := r.book.Check("claude"); check.Blocks != 2 {
+	if check := r.book.Check("claude"); check.Blocks != 1 || check.Good != 1 {
 		t.Fatalf("the block that was open since is lost: %+v", check)
+	}
+}
+
+func TestATimeNamedLateEndsTheFailureTheChangeCaused(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for range 10 {
+		r.elevenPoints(m, 57)
+	}
+	changed := r.now
+	for r.book.Check("claude").FailingSince.IsZero() {
+		r.elevenPoints(m, 28.5)
+	}
+	r.since = changed.Add(poll)
+	r.poll()
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() || !near(r.rate(t, m), 28.5, 0.5) {
+		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+	}
+}
+
+func TestATimeForOneProviderLeavesTheOthersAlone(t *testing.T) {
+	x, y := claude("x"), codex("y")
+	r := newRig(x, y)
+	r.only = "claude"
+	r.poll()
+	r.elevenPoints(x, 57)
+	r.elevenPoints(y, 40)
+	r.elevenPoints(y, 40)
+	before := r.book.Check("codex")
+	r.since = r.now.Add(time.Minute)
+	r.poll()
+	if got := r.rate(t, x); got != 28 {
+		t.Errorf("claude goes on at %v", got)
+	}
+	if got := r.rate(t, y); !near(got, 40, 0.01) || r.book.Check("codex") != before || before.Blocks == 0 {
+		t.Errorf("codex: rate %v, check %+v, before %+v", got, r.book.Check("codex"), before)
+	}
+}
+
+func TestRatesOfTheVersionBeforeGoOn(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	m.used = 25
+	at := monday.Format(time.RFC3339)
+	r.store.values["ready:claude"] = `{"v":1,"ready":true,"blocks":[{"moved":10,"predicted":30}],"windows":{"a":{"7d":{"learned":[{"at":"` + at + `","points":10,"usd":570}],` +
+		`"open":{"since":"` + at + `","from_used":20,"from_usd":0,"read_at":"` + at + `","used":25,"usd":0,"resets_at":"` + m.resetsAt.Format(time.RFC3339) + `","outside":true},"seen_at":"` + at + `"}}}}`
+	r.restart()
+	r.poll()
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 1 || !near(r.rate(t, m), 57, 0.01) {
+		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+	}
+	r.use(m, 570, 5)
+	r.poll()
+	if check := r.book.Check("claude"); check.Blocks != 2 || check.Good != 1 {
+		t.Fatalf("the block that was open is lost: %+v", check)
 	}
 }
 
@@ -838,7 +916,7 @@ func TestOldLessonsEndInThePollThatAlsoTurnsTheCheck(t *testing.T) {
 	}
 	r.margin, r.now = 1, r.now.Add(learnFor+time.Hour)
 	r.poll()
-	if check := r.book.Check("claude"); check.FailingSince.IsZero() || r.rate(t, m) != 28 {
+	if check := r.book.Check("claude"); check.FailingSince.IsZero() || !near(r.rate(t, m), 38.5, 0.5) {
 		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
 	}
 }

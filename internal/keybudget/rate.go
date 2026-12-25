@@ -45,20 +45,20 @@ func (NoRates) ChangeAhead(string, time.Time) (time.Time, float64, bool) {
 }
 
 const (
-	blockPoints            = 10
-	checkBlocks            = 10
-	checkNeeded            = 9
-	learnFor               = 7 * 24 * time.Hour
-	blocksKeptWithoutStart = 2
-	gapPoints              = 3
-	gapShareOfExpected     = 1.0 / 3
-	resetFall              = 3
-	resetMoved             = 10 * time.Minute
-	maxReadingAge          = 10 * time.Minute
-	staleAfter             = time.Hour
-	callsAreBookedWithin   = time.Hour
-	ledgerLossUSD          = 0.01
-	forgetUnreadAfter      = 35 * 24 * time.Hour
+	blockPoints          = 10
+	checkBlocks          = 10
+	checkNeeded          = 9
+	learnFor             = 7 * 24 * time.Hour
+	blocksAlwaysKept     = 2
+	gapPoints            = 3
+	gapShareOfExpected   = 1.0 / 3
+	resetFall            = 3
+	resetMoved           = 10 * time.Minute
+	maxReadingAge        = 10 * time.Minute
+	staleAfter           = time.Hour
+	callsAreBookedWithin = time.Hour
+	ledgerLossUSD        = 0.01
+	forgetUnreadAfter    = 35 * 24 * time.Hour
 
 	defaultMargin = 1.5
 	ratesVersion  = 1
@@ -252,7 +252,7 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 		}
 	}
 	for name, p := range b.providers {
-		settled, expired := p.settle(b.marginNow(), now), p.expire(name, now)
+		settled, expired := p.settle(b.marginNow(), now), p.expire(now)
 		if settled || expired || changed[name] {
 			b.save(name, p)
 		}
@@ -422,8 +422,12 @@ func (p *providerRates) startOver(since time.Time) {
 		p.FailingSince = time.Time{}
 	}
 	for _, windows := range p.Windows {
-		for _, w := range windows {
+		for window, w := range windows {
+			learned := len(w.Learned)
 			w.Learned = slices.DeleteFunc(w.Learned, func(l lesson) bool { return l.From.Before(since) })
+			if blocksWereJudgedByIt := window == Window7d && len(w.Learned) < learned; blocksWereJudgedByIt {
+				p.Blocks, p.FailingSince = nil, time.Time{}
+			}
 			w.Outside = slices.DeleteFunc(w.Outside, func(at time.Time) bool { return at.Before(since) })
 			if w.Open != nil && w.Open.From.Before(since) {
 				w.Open = nil
@@ -470,7 +474,7 @@ func good(blocks []judged, margin float64) (count int) {
 	return count
 }
 
-func (p *providerRates) expire(provider string, now time.Time) (changed bool) {
+func (p *providerRates) expire(now time.Time) (changed bool) {
 	for index, windows := range p.Windows {
 		for window, w := range windows {
 			if now.Sub(w.SeenAt) > forgetUnreadAfter {
@@ -478,12 +482,8 @@ func (p *providerRates) expire(provider string, now time.Time) (changed bool) {
 				changed = true
 				continue
 			}
-			keep := blocksKeptWithoutStart
-			if window == Window7d && startUSDPerWeekPercent[provider] > 0 {
-				keep = 0
-			}
 			old := 0
-			for len(w.Learned)-old > keep && now.Sub(w.Learned[old].At) > learnFor {
+			for len(w.Learned)-old > blocksAlwaysKept && now.Sub(w.Learned[old].At) > learnFor {
 				old++
 			}
 			if old > 0 {
