@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
-	_ "time/tzdata" // the container image carries no zone database
+	_ "time/tzdata" // so that the zone does not depend on the image
 
 	"gopkg.in/yaml.v3"
 )
