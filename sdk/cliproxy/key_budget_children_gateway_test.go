@@ -172,8 +172,8 @@ func TestAChildsCallsCountOnItsParentAsTodayAndOnTheChild(t *testing.T) {
 	if got := all.Get("parent.used_usd_today").Float(); got != g.used("agent").Get("today.usd").Float() {
 		t.Errorf("the parent's day is %v", got)
 	}
-	if status := g.status(childKeyOf("thread-a")); status.Get("you.key").String() != "agent" || strings.Contains(status.Raw, "thread-a") {
-		t.Errorf("the status for a child: %s", status.Raw)
+	if status, answer := g.call(http.MethodGet, "/v1/budgets", childKeyOf("thread-a"), "", nil); status != http.StatusForbidden || ojson.Get(answer, "error.code").String() != "child_key_not_allowed" {
+		t.Errorf("the status for a child: %d %s", status, answer)
 	}
 
 	next := all.Get("next").String()
