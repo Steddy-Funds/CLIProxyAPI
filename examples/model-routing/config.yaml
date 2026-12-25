@@ -20,12 +20,15 @@ model-routing:
         - model: claude-opus-5-5
         - model: claude-opus-5-5-high
           providers: [antigravity]
+      # Calls of these key-budgets names get no fallback.
+      except-keys: [agents]
     - model: gemini-4-neon-xhigh
       fallbacks:
         - model: gpt-6.3-astra
         - model: claude-opus-5-5
         - model: claude-opus-5-5-high
           providers: [antigravity]
+      except-keys: [agents]
     - model: gemini-3.8-flash-tiered
       fallbacks:
         - model: claude-sonnet-5-5

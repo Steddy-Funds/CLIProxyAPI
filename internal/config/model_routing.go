@@ -60,6 +60,11 @@ func (c *ModelRoutingConfig) Normalize() {
 				clean.Fallbacks = append(clean.Fallbacks, target)
 			}
 		}
+		for _, name := range route.ExceptKeys {
+			if name = strings.TrimSpace(name); name != "" && !slices.Contains(clean.ExceptKeys, name) {
+				clean.ExceptKeys = append(clean.ExceptKeys, name)
+			}
+		}
 		routes = append(routes, clean)
 	}
 	c.Routes = routes
