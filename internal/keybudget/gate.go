@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -37,6 +38,8 @@ type Gate struct {
 
 	writing       sync.Mutex
 	spareOneByOne sync.Mutex
+
+	refills atomic.Pointer[Redeemer]
 
 	mu        sync.Mutex
 	policy    *policy
@@ -130,6 +133,8 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 func (g *Gate) SetControls(controls Controls) {
 	g.controls = steadyControls{Neighbours{Controls: controls}.OrNone().Controls}
 }
+
+func (g *Gate) RefillWith(redeemer *Redeemer) { g.refills.Store(redeemer) }
 
 func (g *Gate) SetRates(rates Rates) {
 	g.mu.Lock()
@@ -600,6 +605,7 @@ func (g *Gate) report(who standing, names []string, err error, now time.Time) {
 	if !enforces || len(names) == 0 {
 		return
 	}
+	g.refills.Load().Refused(who.name, who.modeNow(g.controls, now), names, err, now)
 	for _, name := range names {
 		if !g.read(name, now).spent {
 			return

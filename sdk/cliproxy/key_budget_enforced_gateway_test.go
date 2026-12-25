@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -195,14 +196,15 @@ func TestAnEmptyPotOnARealPaceRefusesALimitedKey(t *testing.T) {
 
 func (e *enforcedGateway) checkLog() {
 	e.t.Helper()
-	const upstreamsOwnLineNamesTheLoginFile = "was superseded during computation"
+	upstreamsOwnLinesNameTheLoginFile := []string{"was superseded during computation", "auth unavailable: ", "upstream execution failed: "}
 	for line := range strings.Lines(e.log.String()) {
-		if strings.Contains(line, upstreamsOwnLineNamesTheLoginFile) {
-			continue
+		never := []string{"panic", "DATA RACE", "made-up-token", "client-agent", "client-manager", "client-product", "client-long"}
+		if !slices.ContainsFunc(upstreamsOwnLinesNameTheLoginFile, func(own string) bool { return strings.Contains(line, own) }) {
+			never = append(never, "anna@", "bert@")
 		}
-		for _, never := range []string{"panic", "DATA RACE", "made-up-token", "anna@", "client-agent", "client-manager", "client-product", "client-long"} {
-			if strings.Contains(line, never) {
-				e.t.Errorf("%q is in the log: %s", never, line)
+		for _, secret := range never {
+			if strings.Contains(line, secret) {
+				e.t.Errorf("%q is in the log: %s", secret, line)
 			}
 		}
 	}

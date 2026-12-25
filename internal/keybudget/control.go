@@ -59,7 +59,7 @@ type ControlDeps struct {
 	Levels      func() []LoginLevels
 	Enabled     func(authID string) bool
 	Enforcing   func(provider string, now time.Time) bool
-	Redemptions func(now time.Time) int
+	Redemptions func(now time.Time) (used int, known bool)
 }
 
 type Control struct {
@@ -738,9 +738,12 @@ func (c *Control) checkDay(record *changeRecord, redeemed *int, now time.Time) *
 
 func (c *Control) redemptions(now time.Time) *int {
 	count := func() *int {
-		var redeemed int
-		if c.deps.Redemptions != nil {
-			redeemed = c.deps.Redemptions(now)
+		if c.deps.Redemptions == nil {
+			return new(int)
+		}
+		redeemed, known := c.deps.Redemptions(now)
+		if !known {
+			return nil
 		}
 		return &redeemed
 	}

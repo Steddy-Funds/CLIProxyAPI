@@ -98,6 +98,7 @@ type Service struct {
 	keyBudgetsCounting atomic.Bool
 	keyBudgetParts     []keyBudgetPart
 	keyBudgetGate      *keybudget.Gate
+	keyBudgetRedeemer  *keybudget.Redeemer
 	stopKeyBudgetGate  context.CancelFunc
 	keyBudgetRates     *keybudget.Learning
 	keyBudgetControl   *keybudget.Control
