@@ -258,6 +258,18 @@ key and every login, with the login's email masked. Without the block the answer
   `spare` keys are refused by the budget, and `empty` is listed for every key.
 - `providers[].enforcing`, `pace_usd_per_hour`, and `pot` with its dollars, its most, when it
   opens again (`opens_at`) and since when it has been under two hours of pace (`low_since`).
+- `providers[].week`, for every key: what the provider's logins have left of their week, as one
+  pool. It says nothing of what a key may still use, so a key can be refused with 30% left.
+  - `logins`: the enabled logins that can serve. One that needs a new sign-in or is held by
+    its provider doesn't count. Only Claude, Codex and Antigravity logins have limits the
+    gateway reads, so for any other provider this is 0.
+  - `read`: how many of those have a weekly level that is at most an hour old and whose reset
+    hasn't passed.
+  - `left_percent`: the average over the logins that were read, `null` when none was.
+  - `next_reset_at`: the earliest weekly reset among them.
+  - `used_up_until`: when the first login has room again, by its week and its 5-hour limit. It
+    is only set when every login that counts was read and none has room.
+  - Antigravity goes by its limits for Gemini. They are only shown: no budget goes by them.
 - `providers[].logins[]`: `held_percent` and `cushion_percent`. `redeem_blocked` says why a
   Claude login's free reset can't be redeemed: `no_organization_id` when its file lacks the
   id, `unread` when its levels can't be read. `null` when nothing is in the way.
