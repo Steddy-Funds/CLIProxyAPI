@@ -95,6 +95,7 @@ func GinLogrusLogger() gin.HandlerFunc {
 		if requestID == "" {
 			requestID = "--------"
 		}
+		path = util.HideChildKeys(path)
 		logLine := fmt.Sprintf("%3d | %13v | %15s | %-7s %q", statusCode, latency, clientIP, method, path)
 		if creditsUsed(c) {
 			logLine += " [credits]"
@@ -142,7 +143,7 @@ func GinLogrusRecovery() gin.HandlerFunc {
 		log.WithFields(log.Fields{
 			"panic": recovered,
 			"stack": string(debug.Stack()),
-			"path":  c.Request.URL.Path,
+			"path":  util.HideChildKeys(c.Request.URL.Path),
 		}).Error("recovered from panic")
 
 		c.AbortWithStatus(http.StatusInternalServerError)
