@@ -7,12 +7,11 @@ import (
 	"reflect"
 	"strings"
 	"time"
-	_ "time/tzdata" // so that the zone does not depend on the image
+	_ "time/tzdata"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Modes a key of the key-budgets block can have.
 const (
 	KeyBudgetModeFree    = "free"
 	KeyBudgetModeLimited = "limited"
@@ -21,7 +20,8 @@ const (
 	KeyBudgetModeControl = "control"
 )
 
-// Values of key-budgets.enforce.
+const KeyBudgetOtherKey = "other"
+
 const (
 	KeyBudgetEnforceWhenReady = "when-ready"
 	KeyBudgetEnforceOn        = "on"
@@ -35,88 +35,60 @@ const (
 	DefaultKeyBudgetNamesFile = "/run/gateway/key-names.json"
 )
 
-// KeyBudgetsConfig is the key-budgets block. Decoding it never fails the config
-// around it: a block that is wrong carries its reason in Problem, and Validate
-// returns it.
 type KeyBudgetsConfig struct {
-	// Enforce is when-ready (default), on or off.
-	Enforce string `yaml:"enforce"`
-	// Timezone sets where a day begins. Default: America/New_York.
-	Timezone string `yaml:"timezone"`
-	// NamesFile maps the hash of each client key to its name.
-	NamesFile string `yaml:"names-file"`
-	// HoldMargin multiplies what a guarantee is expected to need.
-	HoldMargin float64 `yaml:"hold-margin"`
-	// CushionPercent is kept free on every login.
-	CushionPercent float64 `yaml:"cushion-percent"`
-	// CacheReadWeight is how much of a cache read's price counts.
-	CacheReadWeight float64 `yaml:"cache-read-weight"`
-	// BurstHours caps a pot, in hours of its pace.
-	BurstHours  float64              `yaml:"burst-hours"`
-	Spare       KeyBudgetSpare       `yaml:"spare"`
-	Nitro       KeyBudgetNitro       `yaml:"nitro"`
-	AgentLimits KeyBudgetAgentLimits `yaml:"agent-limits"`
-	// Prices override the list prices in the binary, by upstream model ID.
-	Prices map[string]ModelPrice `yaml:"prices"`
-	// Keys are ranked: the first one is served before any other.
-	Keys []KeyBudgetKey `yaml:"keys"`
+	Enforce         string                `yaml:"enforce"`
+	Timezone        string                `yaml:"timezone"`
+	NamesFile       string                `yaml:"names-file"`
+	HoldMargin      float64               `yaml:"hold-margin"`
+	CushionPercent  float64               `yaml:"cushion-percent"`
+	CacheReadWeight float64               `yaml:"cache-read-weight"`
+	BurstHours      float64               `yaml:"burst-hours"`
+	Spare           KeyBudgetSpare        `yaml:"spare"`
+	Nitro           KeyBudgetNitro        `yaml:"nitro"`
+	AgentLimits     KeyBudgetAgentLimits  `yaml:"agent-limits"`
+	Prices          map[string]ModelPrice `yaml:"prices"`
+	Keys            []KeyBudgetKey        `yaml:"keys"`
 
-	// Problem says why the block can't be used, without any of its values. Empty
-	// when it can.
-	Problem string `yaml:"-"`
-	// Raw is the block as written, so that saving the config never rewrites it.
-	Raw yaml.Node `yaml:"-"`
+	Problem string    `yaml:"-"`
+	Raw     yaml.Node `yaml:"-"`
 }
 
-// KeyBudgetSpare says when spare capacity opens and closes, in hours of pace.
 type KeyBudgetSpare struct {
 	OpenHours float64 `yaml:"open-hours"`
 	KeepHours float64 `yaml:"keep-hours"`
 }
 
-// KeyBudgetNitro bounds the logins a nitro key may drain.
 type KeyBudgetNitro struct {
 	MinHoursToReset float64 `yaml:"min-hours-to-reset"`
 }
 
-// KeyBudgetAgentLimits bounds what a control key may change by itself.
 type KeyBudgetAgentLimits struct {
 	MaxHours          float64 `yaml:"max-hours"`
 	ExtraUSDPerDay    float64 `yaml:"extra-usd-per-day"`
 	RedemptionsPerDay int     `yaml:"redemptions-per-day"`
 }
 
-// ModelPrice overrides a model's API list price, in dollars per million tokens. A
-// rate given here counts at every prompt size, one left out stays the list's.
 type ModelPrice struct {
 	Input        *float64 `yaml:"input"`
 	Output       *float64 `yaml:"output"`
 	CacheRead    *float64 `yaml:"cache-read"`
 	CacheWrite5m *float64 `yaml:"cache-write-5m"`
 	CacheWrite1h *float64 `yaml:"cache-write-1h"`
-	// WebSearch is dollars per search.
-	WebSearch *float64 `yaml:"web-search"`
+	WebSearch    *float64 `yaml:"web-search"`
 }
 
-// KeyBudgetKey is one named client key.
 type KeyBudgetKey struct {
-	Name string `yaml:"name"`
-	// Mode is free, limited, nitro, spare or control.
-	Mode string `yaml:"mode"`
-	// Guarantee is what the key can always use, by provider.
-	Guarantee map[string]KeyBudgetGuarantee `yaml:"guarantee"`
-	// SubagentsAs names the key that calls of sub-agents inside a turn count on.
-	// It must be another listed key, itself without one.
-	SubagentsAs string `yaml:"subagents-as"`
+	Name        string                        `yaml:"name"`
+	Mode        string                        `yaml:"mode"`
+	Guarantee   map[string]KeyBudgetGuarantee `yaml:"guarantee"`
+	SubagentsAs string                        `yaml:"subagents-as"`
 }
 
-// KeyBudgetGuarantee is dollars at API list price.
 type KeyBudgetGuarantee struct {
 	USDPerDay  float64 `yaml:"usd-per-day"`
 	USDPerWeek float64 `yaml:"usd-per-week"`
 }
 
-// DefaultKeyBudgetsConfig returns the settings of a block that names none.
 func DefaultKeyBudgetsConfig() KeyBudgetsConfig {
 	return KeyBudgetsConfig{
 		Enforce:         KeyBudgetEnforceWhenReady,
@@ -132,7 +104,6 @@ func DefaultKeyBudgetsConfig() KeyBudgetsConfig {
 	}
 }
 
-// UnmarshalYAML never returns an error, since one would fail the whole config.
 func (c *KeyBudgetsConfig) UnmarshalYAML(node *yaml.Node) error {
 	node = expandConfigAliases(node)
 	decoded := DefaultKeyBudgetsConfig()
@@ -153,7 +124,6 @@ func (c *KeyBudgetsConfig) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
-// MarshalYAML returns the block as it was written, a wrong one included.
 func (c KeyBudgetsConfig) MarshalYAML() (any, error) {
 	if c.Raw.Kind != 0 {
 		return deepCopyNode(&c.Raw), nil
@@ -162,8 +132,6 @@ func (c KeyBudgetsConfig) MarshalYAML() (any, error) {
 	return plain(c), nil
 }
 
-// SameSettings reports whether both blocks mean the same, however they are
-// written.
 func (c *KeyBudgetsConfig) SameSettings(other *KeyBudgetsConfig) bool {
 	if c == nil || other == nil {
 		return c == other
@@ -173,8 +141,6 @@ func (c *KeyBudgetsConfig) SameSettings(other *KeyBudgetsConfig) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-// Validate returns why the block can't be used. The reason names the setting and
-// never its value: it is logged and shown.
 func (c *KeyBudgetsConfig) Validate() error {
 	if c == nil {
 		return nil
@@ -209,8 +175,7 @@ func (c *KeyBudgetsConfig) Validate() error {
 		{"agent-limits.extra-usd-per-day", c.AgentLimits.ExtraUSDPerDay, 0, math.MaxFloat64},
 		{"agent-limits.redemptions-per-day", float64(c.AgentLimits.RedemptionsPerDay), 0, math.MaxFloat64},
 	} {
-		// Written so that NaN fails too.
-		if !(number.value >= number.min && number.value <= number.max) {
+		if math.IsNaN(number.value) || number.value < number.min || number.value > number.max {
 			return fmt.Errorf("key-budgets.%s is out of range", number.name)
 		}
 	}
@@ -240,7 +205,12 @@ func (c *KeyBudgetsConfig) validateKeys() error {
 		default:
 			return fmt.Errorf("%s.mode must be free, limited, nitro, spare or control", at)
 		}
-		// So that no later edit can throttle the most important key by mistake.
+		if key.Name == KeyBudgetOtherKey && key.Mode == KeyBudgetModeControl {
+			return fmt.Errorf("%s: %s stands for every key without a name and can't be control", at, KeyBudgetOtherKey)
+		}
+		if key.Mode == KeyBudgetModeControl && key.SubagentsAs != "" {
+			return fmt.Errorf("%s is control, so its sub-agents make no calls either and subagents-as can't be set", at)
+		}
 		if i == 0 && key.Mode != KeyBudgetModeFree && key.Mode != KeyBudgetModeNitro {
 			return errors.New("the first key of key-budgets must be free or nitro")
 		}
@@ -255,7 +225,6 @@ func (c *KeyBudgetsConfig) validateKeys() error {
 			continue
 		}
 		target, ok := byName[key.SubagentsAs]
-		// A control key is refused everywhere, and so would be the sub-agents.
 		if !ok || key.SubagentsAs == key.Name || target.SubagentsAs != "" || target.Mode == KeyBudgetModeControl {
 			return fmt.Errorf("key-budgets.keys[%d].subagents-as must name another listed key that makes calls and has none itself", i)
 		}
@@ -267,15 +236,12 @@ func validUSD(value float64) bool {
 	return value >= 0 && value <= math.MaxFloat64
 }
 
-// checkKeyBudgetNode finds the first setting that is unknown, repeated or of the
-// wrong kind. yaml.v3's own errors quote the value, and its strict mode needs the
-// text, so neither can say where a problem is and keep the value out of it.
 func checkKeyBudgetNode(node *yaml.Node, typ reflect.Type, path string) error {
 	if typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
 	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null" {
-		return nil // left blank: the default stays
+		return nil
 	}
 	wrong := func(want string) error {
 		return fmt.Errorf("%s must be %s (line %d)", path, want, node.Line)
@@ -331,9 +297,6 @@ func keyBudgetFieldType(typ reflect.Type, name string) reflect.Type {
 	return nil
 }
 
-// keyBudgetNodes returns the nodes of the document's key-budgets block. A setting
-// that is there twice must not stop the config from loading, as it does elsewhere:
-// checkKeyBudgetNode finds it and turns the budgets off.
 func keyBudgetNodes(root *yaml.Node) map[*yaml.Node]bool {
 	nodes := make(map[*yaml.Node]bool)
 	var add func(*yaml.Node)
@@ -349,7 +312,6 @@ func keyBudgetNodes(root *yaml.Node) map[*yaml.Node]bool {
 	return nodes
 }
 
-// withoutKeyBudgets returns the document with the block blanked.
 func withoutKeyBudgets(root *yaml.Node) *yaml.Node {
 	if keyBudgetsBlock(root) == nil {
 		return root

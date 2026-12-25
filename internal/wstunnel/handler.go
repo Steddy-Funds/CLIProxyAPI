@@ -3,6 +3,7 @@ package wstunnel
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -106,14 +107,27 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.commitPeer(p, reservation)
 }
 
-func (h *Hub) authenticateRequest(r *http.Request, query url.Values) (string, int) {
-	candidates := [5]string{
+func RequestKeys(r *http.Request) []string {
+	var query url.Values
+	if r.URL != nil {
+		query = r.URL.Query()
+	}
+	keys := requestKeys(r, query)
+	return slices.DeleteFunc(keys[:], func(key string) bool { return key == "" })
+}
+
+func requestKeys(r *http.Request, query url.Values) [5]string {
+	return [5]string{
 		extractBearerToken(r.Header.Get("Authorization")),
 		strings.TrimSpace(r.Header.Get("X-Goog-Api-Key")),
 		strings.TrimSpace(r.Header.Get("X-Api-Key")),
 		strings.TrimSpace(query.Get("key")),
 		strings.TrimSpace(query.Get("auth_token")),
 	}
+}
+
+func (h *Hub) authenticateRequest(r *http.Request, query url.Values) (string, int) {
+	candidates := requestKeys(r, query)
 
 	h.mu.RLock()
 	defer h.mu.RUnlock()

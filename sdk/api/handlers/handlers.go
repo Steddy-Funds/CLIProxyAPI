@@ -838,6 +838,11 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 	}
 	newCtx = context.WithValue(newCtx, "gin", c)
 	newCtx = coreusage.CaptureIdentity(newCtx)
+	if requestCtx != nil {
+		if key := coreauth.BudgetKeyFromContext(requestCtx); key != "" {
+			newCtx = coreauth.WithBudgetKey(newCtx, key)
+		}
+	}
 	if cfg := h.CurrentConfig(); cfg != nil {
 		newCtx = coreauth.WithCodexExtraUserAgents(newCtx, cfg.Client.Codex.ExtraUserAgents)
 	}

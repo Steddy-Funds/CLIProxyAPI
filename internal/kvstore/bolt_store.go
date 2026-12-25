@@ -377,6 +377,19 @@ func (s *BoltStore) syncIfDirty() error {
 	return nil
 }
 
+func (s *BoltStore) KVSync(ctx context.Context) error {
+	if errCtx := checkContext(ctx); errCtx != nil {
+		return errCtx
+	}
+	if s == nil || s.db == nil {
+		return errStoreClosed
+	}
+	if !s.noSync {
+		return nil
+	}
+	return s.syncDB()
+}
+
 func (s *BoltStore) view(fn func(tx *bbolt.Tx, now time.Time) error) error {
 	return s.db.View(func(tx *bbolt.Tx) error {
 		return fn(tx, s.now())

@@ -63,7 +63,6 @@ func TestKeyBudgetsDefaults(t *testing.T) {
 	}
 }
 
-// A wrong block must neither stop the config around it nor show what is in it.
 func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 	const secret = "s3cret-value"
 	first := "keys: [{name: product, mode: free}"
@@ -92,11 +91,13 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 		"negative guarantee":     "{keys: [{name: product, mode: free, guarantee: {" + secret + ": {usd-per-day: -1}}}]}",
 		"first key limited":      "{keys: [{name: " + secret + ", mode: limited}]}",
 		"first key control":      "{keys: [{name: " + secret + ", mode: control}]}",
+		"unnamed keys control":   "{" + first + ", {name: other, mode: control}]}",
 		"first key spare":        "{keys: [{name: " + secret + ", mode: spare}]}",
 		"subagents unlisted":     "{keys: [{name: product, mode: free, subagents-as: " + secret + "}]}",
 		"subagents itself":       "{keys: [{name: product, mode: free, subagents-as: product}]}",
 		"subagents chained":      "{" + first + ", {name: a, mode: free, subagents-as: b}, {name: b, mode: free, subagents-as: product}]}",
 		"subagents control":      "{" + first + ", {name: a, mode: free, subagents-as: b}, {name: b, mode: control}]}",
+		"control has subagents":  "{" + first + ", {name: a, mode: control, subagents-as: product}]}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, layout := range []string{"", "config-version: 8\n"} {
@@ -129,8 +130,6 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 	}
 }
 
-// Something else in the config is saved, by the panel say: the block stays as it
-// was written, a wrong one too.
 func TestKeyBudgetsSurviveASave(t *testing.T) {
 	for name, block := range map[string]string{
 		"good":  keyBudgetsGood,
