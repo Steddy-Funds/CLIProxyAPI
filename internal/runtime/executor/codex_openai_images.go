@@ -172,6 +172,7 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 		eventData := bytes.TrimSpace(line[len(dataTag):])
 		reporter.ObserveResponseModel(eventData)
 		if errEvent, _, ok := codexTerminalFailureErrWithCooling(eventData, e.modelLevelCooling()); ok {
+			trackCodexFailedUsage(reporter, eventData, outputItemsByIndex, outputItemsFallback)
 			err = errEvent
 			return resp, err
 		}
@@ -194,6 +195,7 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 			if errOutput != nil {
 				return resp, errOutput
 			}
+			reporter.EnsurePublished(ctx)
 			return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
 		}
 	}
@@ -276,6 +278,7 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
+		defer publishCodexStreamCutoff(ctx, reporter)
 		defer func() {
 			if errClose := httpResp.Body.Close(); errClose != nil {
 				log.Errorf("codex executor: close response body error: %v", errClose)
@@ -313,6 +316,7 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 			reporter.ObserveResponseModel(eventData)
 			if errEvent, _, ok := codexTerminalFailureErrWithCooling(eventData, e.modelLevelCooling()); ok {
 				helps.RecordAPIResponseError(ctx, e.cfg, errEvent)
+				trackCodexFailedUsage(reporter, eventData, outputItemsByIndex, outputItemsFallback)
 				reporter.PublishFailure(ctx, errEvent)
 				sendError(errEvent)
 				return
@@ -328,6 +332,8 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 			case "response.completed":
 				if detail, ok := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); ok {
 					reporter.Publish(ctx, detail)
+				} else {
+					reporter.EnsurePublished(ctx)
 				}
 				publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, eventData, outputItemsByIndex, outputItemsFallback)
 				results, _, usageRaw, _, errExtract := codexExtractImageResults(eventData, outputItemsByIndex, outputItemsFallback)
@@ -500,14 +506,16 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 		defer close(out)
 		var streamUsage helps.StreamUsageBuffer
 		streamUsage.SetRequestPayload(body, contentType)
+		reporter.TrackStreamUsage(&streamUsage)
 		usageObserver := helps.NewOpenAIStreamUsageObserver(&streamUsage, streamScannerBuffer)
+		upstreamFinished := false
 		defer func() {
 			if errClose := httpResp.Body.Close(); errClose != nil {
 				log.Errorf("codex executor: close response body error: %v", errClose)
 			}
 			usageObserver.Finish()
-			streamUsage.Publish(ctx, reporter)
-			reporter.EnsurePublished(ctx)
+			_, completedImageReportedUsage := streamUsage.Detail()
+			reporter.PublishStreamEnd(ctx, upstreamFinished || completedImageReportedUsage)
 		}()
 
 		buffer := make([]byte, 32*1024)
@@ -524,7 +532,8 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 				}
 			}
 			if errRead != nil {
-				if errRead != io.EOF {
+				upstreamFinished = errRead == io.EOF
+				if !upstreamFinished {
 					helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 					usageObserver.Finish()
 					if !streamUsage.PublishFailure(ctx, reporter, errRead) {

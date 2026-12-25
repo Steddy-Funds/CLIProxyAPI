@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"sort"
 	"strconv"
@@ -25,6 +26,20 @@ func newCodexIncompleteStreamError() codexIncompleteStreamError {
 		code: http.StatusRequestTimeout,
 		msg:  codexIncompleteStreamMessage,
 	}}
+}
+
+func trackCodexFailedUsage(reporter *helps.UsageReporter, eventData []byte, itemsByIndex map[int64][]byte, fallback [][]byte) {
+	var failedUsage helps.StreamUsageBuffer
+	failedUsage.Observe(helps.ParseCodexUsageWithOutputItems(eventData, itemsByIndex, fallback))
+	reporter.TrackStreamUsage(&failedUsage)
+}
+
+func publishCodexStreamCutoff(ctx context.Context, reporter *helps.UsageReporter) {
+	if errCtx := ctx.Err(); errCtx != nil {
+		reporter.PublishFailure(ctx, errCtx)
+		return
+	}
+	reporter.PublishFailure(ctx, newCodexIncompleteStreamError())
 }
 
 func (codexIncompleteStreamError) IsRequestScoped() bool {
