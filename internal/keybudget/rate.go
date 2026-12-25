@@ -17,6 +17,7 @@ type Rates interface {
 	PerPercent(index, window string) (usd float64, known bool)
 	Check(provider string) CheckState
 	OutsideUse(index string) int
+	ChangeAhead(provider string, now time.Time) (at time.Time, usdPerPercentAfter float64, ahead bool)
 }
 
 type CheckState struct {
@@ -38,6 +39,9 @@ func (NoRates) Observe([]LoginLevels, Ledger, time.Time)  {}
 func (NoRates) PerPercent(string, string) (float64, bool) { return 0, false }
 func (NoRates) Check(string) CheckState                   { return CheckState{} }
 func (NoRates) OutsideUse(string) int                     { return 0 }
+func (NoRates) ChangeAhead(string, time.Time) (time.Time, float64, bool) {
+	return time.Time{}, 0, false
+}
 
 const (
 	blockPoints            = 10
@@ -455,6 +459,10 @@ func (b *RateBook) PerPercent(index, window string) (usd float64, known bool) {
 }
 
 func (b *RateBook) OutsideUse(index string) int { return b.view.Load().outside[index] }
+
+func (b *RateBook) ChangeAhead(string, time.Time) (at time.Time, usdPerPercentAfter float64, ahead bool) {
+	return time.Time{}, 0, false
+}
 
 func (b *RateBook) Check(provider string) CheckState {
 	p, margin := b.view.Load().checks[provider], b.marginNow()

@@ -36,6 +36,8 @@ type fakeProviders struct {
 	claudeSays, codexSays atomic.Int32
 	accountOnHold         atomic.Bool
 	resets                fakeResets
+	instead               http.HandlerFunc
+	mainAsked             atomic.Value
 	opensAt               time.Time
 }
 
@@ -59,7 +61,13 @@ func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
 		t.Fatal(err)
 	}
 
-	providers := httptest.NewUnstartedServer(http.HandlerFunc(fake.answer))
+	providers := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fake.instead != nil {
+			fake.instead(w, r)
+			return
+		}
+		fake.answer(w, r)
+	}))
 	providers.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{certificate}, PrivateKey: key}}}
 	providers.EnableHTTP2 = true
 	providers.StartTLS()
