@@ -361,9 +361,9 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
 	ctx = coreexecutor.WithDownstreamWebsocket(ctx)
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, c.Request.Header, nil, map[string]any{
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, c.Request.Header, nil, liveSelectionMetadata(c, map[string]any{
 		coreexecutor.ExecutionSessionMetadataKey: session.callID,
-	})
+	}))
 	if session.sessionID != "" {
 		meta := logging.GetClientRequestMetadata(ctx)
 		meta.SessionID = session.sessionID
@@ -384,10 +384,10 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 	} else {
 		selectionOpts := coreexecutor.Options{
 			Headers: liveSelectionHeaders(c),
-			Metadata: map[string]any{
+			Metadata: liveSelectionMetadata(c, map[string]any{
 				coreexecutor.PinnedAuthMetadataKey:       session.authID,
 				coreexecutor.ExecutionSessionMetadataKey: callID,
-			},
+			}),
 		}
 		selection, selected, errSelect = h.selectOAuth(auth.WithBudgetModel(ctx, session.askedModel), session.model, selectionOpts)
 	}
@@ -466,7 +466,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
 			if len(diagnosticBody) == 0 {
 				diagnosticBody = []byte(errDial.Error())
 			}
-			h.authManager.ReportHomeUnauthorized(ctx, selected, "codex", session.model, diagnosticBody)
+			h.authManager.ReportHomeUnauthorized(liveResponseContext(ctx, handshakeResponse, upstreamURL), selected, "codex", session.model, diagnosticBody)
 			log.WithField("status", handshakeStatus).Warnf("codex live sideband upstream handshake failed: %s", logging.SafeDiagnosticForLog(string(diagnosticBody)))
 		} else {
 			reporter.PublishFailure(ctx, &auth.Error{HTTPStatus: handshakeStatus, Message: errDial.Error()})

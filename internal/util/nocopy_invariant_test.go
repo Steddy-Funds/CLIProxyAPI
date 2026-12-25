@@ -124,7 +124,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"internal/pluginstore/auth.go":                                  {1, "zeroes a locally built credential buffer after base64 encoding copied it out"},
 	"sdk/cliproxy/auth/conductor_home.go":                           {1, "shifts creditsCandidateEntry structs inside a local slice to prioritize the session-bound auth; no byte of any JSON payload is rewritten"},
 	"sdk/cliproxy/auth/selector_weighted.go":                        {2, "shifts weightedPoolMember bookkeeping structs when inserting or removing members; no byte of any JSON payload is rewritten"},
-	"sdk/cliproxy/session/identity.go":                              {1, "copies string pieces into rootHasher's private scratch array, which is only passed to SHA-256's Write and never parsed or returned; the payload is only read"},
+	"sdk/cliproxy/session/identity.go":                              {1, "copies string chunks into a private rootHasher scratch buffer for SHA-256; no JSON result aliases it"},
 }
 
 // TestInPlaceByteWritesAreReviewed keeps the set of in-place byte writes small

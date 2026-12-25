@@ -8,7 +8,7 @@
 | PR | Change | Configuration |
 | --- | --- | --- |
 | [#1](https://github.com/Steddy-Funds/CLIProxyAPI/pull/1) | Provider selection and quota-based model fallbacks | [Routing guide](docs/model-routing.md) and [disabled example](examples/model-routing/config.yaml) |
-| [#2](https://github.com/Steddy-Funds/CLIProxyAPI/pull/2) | Claude Opus and Sonnet 5.6 | Default catalogs and request handling. Existing routes stay unchanged. |
+| [#2](https://github.com/Steddy-Funds/CLIProxyAPI/pull/2) | Claude Opus and Sonnet 5.6 | Default catalogs, for the Antigravity variants upstream does not list. Request handling is upstream's since v8.1.38. Existing routes stay unchanged. |
 | [#3](https://github.com/Steddy-Funds/CLIProxyAPI/pull/3) | Usage history: polls every login's usage limits and keeps levels, resets and limit hits | [Usage history](docs/usage-history.md). Off by default. |
 | [#4](https://github.com/Steddy-Funds/CLIProxyAPI/pull/4) | Routing keeps 3% of a window in reserve instead of 10%, and nothing once the window is near its reset | `low-quota-percent`, `recover-quota-percent` and `reset-soon-hours` in the [routing guide](docs/model-routing.md#quota-and-recovery) |
 | [#5](https://github.com/Steddy-Funds/CLIProxyAPI/pull/5) | Routing keeps 10% of a window in reserve for a login without a free reset, and nothing for one that has a free reset left. Replaces the 3% of #4 and lowers `reset-soon-hours` to 5 | [Free resets](docs/model-routing.md#free-resets). Needs usage history on. |
