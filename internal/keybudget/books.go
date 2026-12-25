@@ -159,6 +159,7 @@ func (g *Gate) loadPot(policy *policy, name string, p *provider, now time.Time) 
 func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name string, now time.Time) *book {
 	b := &book{at: now, callUSD: map[string]float64{}}
 	allRead := true
+	var fresh []LoginLevels
 	for _, login := range levels {
 		if login.Provider != name {
 			continue
@@ -170,9 +171,10 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name s
 		case now.Sub(login.ReadAt) > levelLife:
 			allRead = false
 		default:
-			b.logins = append(b.logins, readLogin(login, rates, now))
+			fresh = append(fresh, login)
 		}
 	}
+	b.logins = readLogins(fresh, rates, now)
 	b.known = slices.ContainsFunc(b.logins, func(l loginBook) bool { return l.week.known })
 	b.spent = allRead && len(b.logins) > 0 &&
 		!slices.ContainsFunc(b.logins, func(l loginBook) bool { return !l.spent() })
@@ -180,7 +182,38 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name s
 		return b
 	}
 
-	today := dayOf(now, policy.zone)
+	b.guarantees = g.owedAt(policy, name, now, now)
+	b.short = placeHolds(b.logins, b.guarantees, policy.HoldMargin, policy.CushionPercent, now, policy.zone)
+	b.pace = evenPaceOf(b.logins, policy.BurstHours, now)
+	b.servable = slices.ContainsFunc(b.logins, loginBook.servesAKeyWithoutAGuarantee)
+	if !b.servable {
+		b.servableAt = g.firstResetThatOpensALogin(policy, fresh, rates, name, b.logins, now)
+	}
+	return b
+}
+
+func (g *Gate) firstResetThatOpensALogin(policy *policy, levels []LoginLevels, rates Rates, name string, logins []loginBook, now time.Time) time.Time {
+	var resets []time.Time
+	for _, login := range logins {
+		for _, w := range [...]window{login.week, login.short} {
+			if w.read && w.left < 100 {
+				resets = append(resets, w.resetsAt)
+			}
+		}
+	}
+	slices.SortFunc(resets, time.Time.Compare)
+	for _, at := range resets {
+		then := readLogins(levels, rates, at)
+		placeHolds(then, g.owedAt(policy, name, at, now), policy.HoldMargin, policy.CushionPercent, at, policy.zone)
+		if slices.ContainsFunc(then, loginBook.servesAKeyWithoutAGuarantee) {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
+func (g *Gate) owedAt(policy *policy, name string, at, now time.Time) (guarantees []owed) {
+	today := dayOf(at, policy.zone)
 	for _, key := range policy.Keys {
 		who := policy.standing(key.Name)
 		guarantee, ok := who.guarantee(name)
@@ -190,14 +223,12 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name s
 		used := func(since time.Time) float64 {
 			return g.ledger.Sum(Filter{Key: who.name, Provider: name, Since: since}, now).USD
 		}
-		b.guarantees = append(b.guarantees, owed{
+		guarantees = append(guarantees, owed{
 			key: who.name, day: guarantee.USDPerDay, week: guarantee.USDPerWeek,
-			today: used(today), lastWeek: used(now.Add(-week)), usedSince: used,
+			today: used(today), lastWeek: used(at.Add(-week)), usedSince: used,
 		})
 	}
-	b.short = placeHolds(b.logins, b.guarantees, policy.HoldMargin, policy.CushionPercent, now, policy.zone)
-	b.pace = evenPaceOf(b.logins, policy.BurstHours, now)
-	return b
+	return guarantees
 }
 
 func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time.Time) []potUse {

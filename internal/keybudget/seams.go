@@ -20,10 +20,12 @@ type Pots interface {
 
 type PotState struct {
 	Known              bool
+	Servable           bool
 	USD, CapUSD        float64
 	PaceUSDPerHour     float64
 	LimitedUSDLastHour float64
 	OpensAt, LowSince  time.Time
+	ServableAt         time.Time
 }
 
 type Controls interface {

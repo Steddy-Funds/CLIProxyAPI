@@ -86,6 +86,8 @@ type book struct {
 	enforcing  bool
 	known      bool
 	spent      bool
+	servable   bool
+	servableAt time.Time
 	logins     []loginBook
 	guarantees []owed
 	short      []float64
@@ -569,9 +571,9 @@ func (p *provider) state(b *book, now time.Time) PotState {
 		return PotState{}
 	}
 	return PotState{
-		Known: true, USD: max(0, p.left()), CapUSD: b.pace.capUSD,
+		Known: true, Servable: b.servable, USD: max(0, p.left()), CapUSD: b.pace.capUSD,
 		PaceUSDPerHour: b.pace.usdPerHour, LimitedUSDLastHour: b.lastHour,
-		OpensAt: p.pot.opensAt(p.left(), b.pace, now), LowSince: p.pot.LowSince,
+		OpensAt: p.pot.opensAt(p.left(), b.pace, now), LowSince: p.pot.LowSince, ServableAt: b.servableAt,
 	}
 }
 
