@@ -55,6 +55,10 @@ budgets, with the email masked (`a…@example.com`). Budgets and routing get wha
 also while the log can't be written, and nothing once polling is off. Both have to take it
 without waiting, because a reload waits for them.
 
+The budgets learn from these levels what a percent of a login is worth in dollars. That
+needs readings less than an hour apart: with an `interval` of an hour or more they learn
+nothing, and no provider passes the error check.
+
 **Antigravity credits**: with `oauth.providers.antigravity.antigravity-credits` on, any
 authenticated Antigravity request refreshes the login's credits hint when that is due. A
 usage read is such a request, so it can cause one more upstream call, as an inference

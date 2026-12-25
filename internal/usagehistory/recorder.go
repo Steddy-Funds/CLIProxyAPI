@@ -317,7 +317,7 @@ func (p *poller) levels() []keybudget.LoginLevels {
 				state.meters.fill(&login)
 			}
 			if free := state.readWithFreeResets; free != nil && free.Login == base.Login {
-				login.FreeResets, login.FreeUntil = *free.FreeResets, free.FreeResetsUntil
+				login.FreeResetsKnown, login.FreeResets, login.FreeUntil = true, *free.FreeResets, free.FreeResetsUntil
 			}
 		}
 		out = append(out, login)

@@ -1,6 +1,7 @@
 package keybudget
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"sync"
@@ -66,9 +67,11 @@ type RateBook struct {
 	store   Store
 	enabled func(authID string) bool
 	margin  func() float64
+	prices  func() string
 
 	mu        sync.Mutex
 	providers map[string]*providerRates
+	off       map[string]bool
 
 	view atomic.Pointer[rateView]
 }
@@ -109,6 +112,7 @@ type windowRate struct {
 	Outside []time.Time `json:"outside,omitempty"`
 	Open    *block      `json:"open"`
 	SeenAt  time.Time   `json:"seen_at"`
+	After   time.Time   `json:"after,omitzero"`
 }
 
 type lesson struct {
@@ -118,35 +122,42 @@ type lesson struct {
 }
 
 type block struct {
-	Since     time.Time `json:"since"`
-	FromUsed  float64   `json:"from_used"`
-	FromUSD   float64   `json:"from_usd"`
-	ReadAt    time.Time `json:"read_at"`
-	Used      float64   `json:"used"`
-	USD       float64   `json:"usd"`
-	ResetsAt  time.Time `json:"resets_at,omitzero"`
-	GapPoints float64   `json:"gap_points"`
-	GapUSD    float64   `json:"gap_usd"`
+	Since    time.Time `json:"since"`
+	FromUsed float64   `json:"from_used"`
+	FromUSD  float64   `json:"from_usd"`
+	ReadAt   time.Time `json:"read_at"`
+	Used     float64   `json:"used"`
+	USD      float64   `json:"usd"`
+	ResetsAt time.Time `json:"resets_at,omitzero"`
+	Prices   string    `json:"prices,omitempty"`
+	Outside  bool      `json:"outside,omitzero"`
 }
 
-func NewRateBook(deps Deps, neighbours Neighbours, margin func() float64) *RateBook {
-	b := &RateBook{store: neighbours.OrNone().Store, enabled: deps.Enabled, margin: margin, providers: map[string]*providerRates{}}
+func NewRateBook(deps Deps, neighbours Neighbours, margin func() float64, prices func() string) *RateBook {
+	b := &RateBook{
+		store: neighbours.OrNone().Store, enabled: deps.Enabled, margin: margin, prices: prices,
+		providers: map[string]*providerRates{}, off: map[string]bool{},
+	}
 	for _, provider := range []string{"claude", "codex"} {
-		b.provider(provider)
+		_, _ = b.provider(provider)
 	}
 	b.publish()
 	return b
 }
 
-func (b *RateBook) provider(name string) *providerRates {
+func (b *RateBook) provider(name string) (*providerRates, error) {
 	if known := b.providers[name]; known != nil {
-		return known
+		return known, nil
 	}
 	kept := &providerRates{}
-	if found, errLoad := b.store.Load(ratesPrefix+name, kept); errLoad != nil {
+	found, errLoad := b.store.Load(ratesPrefix+name, kept)
+	switch {
+	case errors.Is(errLoad, errUnreadableValue):
 		log.Warnf("key budgets: the learned rates of %s can't be read, starting over: %v", name, errLoad)
 		kept = &providerRates{}
-	} else if !found || kept.V != ratesVersion {
+	case errLoad != nil:
+		return nil, errLoad
+	case !found || kept.V != ratesVersion:
 		kept = &providerRates{}
 	}
 	kept.V = ratesVersion
@@ -154,25 +165,34 @@ func (b *RateBook) provider(name string) *providerRates {
 		kept.Windows = map[string]map[string]*windowRate{}
 	}
 	b.providers[name] = kept
-	return kept
+	return kept, nil
 }
 
 func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	exactly := now
 	now = now.UTC().Truncate(time.Second)
+	prices := b.prices()
 	changed := map[string]bool{}
 	for _, login := range levels {
 		if len(login.Levels) == 0 {
 			continue
 		}
-		p := b.provider(login.Provider)
+		p, errLoad := b.provider(login.Provider)
+		if errLoad != nil {
+			log.Warnf("key budgets: %s teaches nothing until its learned rates can be read: %v", login.Provider, errLoad)
+			continue
+		}
 		windows := p.Windows[login.Index]
 		if windows == nil {
 			windows = map[string]*windowRate{}
 			p.Windows[login.Index] = windows
 		}
 		off := b.enabled != nil && !b.enabled(login.AuthID)
+		if off {
+			b.off[login.Index] = true
+		}
 		for _, level := range login.Levels {
 			w := windows[level.Window]
 			if w == nil {
@@ -180,15 +200,15 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 				windows[level.Window] = w
 			}
 			if off {
-				changed[login.Provider] = changed[login.Provider] || w.Open != nil
-				w.Open = nil
+				w.interrupt(exactly)
+				changed[login.Provider] = true
 				continue
 			}
 			start := 0.0
 			if level.Window == Window7d {
 				start = startUSDPerWeekPercent[login.Provider]
 			}
-			result, read := w.read(login, level, start, ledger, now)
+			result, read := w.read(login, level, start, prices, ledger, now)
 			if !read {
 				continue
 			}
@@ -200,75 +220,99 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 		}
 	}
 	for name, p := range b.providers {
-		if p.settle(b.marginNow(), now) || p.expire(name, now) || changed[name] {
+		settled, expired := p.settle(b.marginNow(), now), p.expire(name, now)
+		if settled || expired || changed[name] {
 			b.save(name, p)
 		}
 	}
 	b.publish()
 }
 
-func (b *RateBook) Disabled(index string) {
+func (b *RateBook) Switched(index string, on bool, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if on && !b.off[index] {
+		return
+	}
+	if on {
+		delete(b.off, index)
+	} else {
+		b.off[index] = true
+	}
 	for name, p := range b.providers {
-		dropped := false
-		for _, w := range p.Windows[index] {
-			dropped = dropped || w.Open != nil
-			w.Open = nil
-		}
-		if dropped {
+		if windows := p.Windows[index]; len(windows) > 0 {
+			for _, w := range windows {
+				w.interrupt(now)
+			}
 			b.save(name, p)
 		}
 	}
 }
 
-func (w *windowRate) read(login LoginLevels, level Level, start float64, ledger Ledger, now time.Time) (result *judged, read bool) {
-	if now.Sub(login.ReadAt) > maxReadingAge || (w.Open != nil && !login.ReadAt.After(w.Open.ReadAt)) {
+func (b *RateBook) Interrupt(now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for name, p := range b.providers {
+		if len(p.Windows) == 0 {
+			continue
+		}
+		for _, windows := range p.Windows {
+			for _, w := range windows {
+				w.interrupt(now)
+			}
+		}
+		b.save(name, p)
+	}
+}
+
+func (w *windowRate) interrupt(now time.Time) { w.Open, w.After = nil, now.UTC() }
+
+func (w *windowRate) read(login LoginLevels, level Level, start float64, prices string, ledger Ledger, now time.Time) (result *judged, read bool) {
+	if now.Sub(login.ReadAt) > maxReadingAge || !login.ReadAt.After(w.After) || (w.Open != nil && !login.ReadAt.After(w.Open.ReadAt)) {
 		return nil, false
 	}
 	open := w.Open
 	usd := 0.0
-	if open != nil && !open.cutBy(login, level) {
+	if open != nil && open.Prices == prices && !open.cutBy(login, level) {
 		usd = booked(ledger, login.Index, open.Since, now)
 	} else {
 		open = nil
 	}
 	if open == nil || usd < open.USD-ledgerLossUSD {
-		w.open(login, level, ledger, now)
+		w.open(login, level, prices, ledger, now)
 		return nil, true
 	}
 
 	rate, known := w.rate(start)
-	points, dollars := level.Used-open.Used, usd-open.USD
-	if known && points >= gapPoints && dollars < points*rate*gapShareOfExpected {
-		open.GapPoints += points
-		open.GapUSD += dollars
+	usedOutside := func(points, usd float64) bool { return known && usd < points*rate*gapShareOfExpected }
+	if points := level.Used - open.Used; points >= gapPoints && usedOutside(points, usd-open.USD) {
+		open.Outside = true
 	}
 	open.ReadAt, open.Used, open.USD, open.ResetsAt, w.SeenAt = login.ReadAt, level.Used, usd, level.ResetsAt, now
 	moved, spent := open.Used-open.FromUsed, open.USD-open.FromUSD
 	if moved < blockPoints {
 		return nil, true
 	}
+	outside := open.Outside || usedOutside(moved, spent)
 	if known {
-		result = &judged{Moved: moved, Predicted: spent / rate, Outside: open.GapPoints > 0}
+		result = &judged{Moved: moved, Predicted: spent / rate, Outside: outside}
 	}
-	if open.GapPoints > 0 {
+	if outside {
 		w.Outside = append(w.Outside, now)
+	} else if spent > 0 {
+		w.Learned = append(w.Learned, lesson{At: now, Points: moved, USD: spent})
 	}
-	if points, dollars = moved-open.GapPoints, spent-open.GapUSD; points > 0 && dollars > 0 {
-		w.Learned = append(w.Learned, lesson{At: now, Points: points, USD: dollars})
-	}
-	w.open(login, level, ledger, now)
+	w.open(login, level, prices, ledger, now)
 	return result, true
 }
 
-func (w *windowRate) open(login LoginLevels, level Level, ledger Ledger, now time.Time) {
+func (w *windowRate) open(login LoginLevels, level Level, prices string, ledger Ledger, now time.Time) {
 	since := now.Add(-callsAreBookedWithin).Truncate(time.Hour)
 	usd := booked(ledger, login.Index, since, now)
 	w.SeenAt = now
 	w.Open = &block{
 		Since: since, FromUsed: level.Used, FromUSD: usd,
-		ReadAt: login.ReadAt, Used: level.Used, USD: usd, ResetsAt: level.ResetsAt,
+		ReadAt: login.ReadAt, Used: level.Used, USD: usd, ResetsAt: level.ResetsAt, Prices: prices,
 	}
 }
 
@@ -280,7 +324,7 @@ func (o *block) cutBy(login LoginLevels, level Level) bool {
 }
 
 func booked(ledger Ledger, login string, since, now time.Time) float64 {
-	return ledger.Sum(Filter{Login: login, Since: since}, now).USD
+	return ledger.Sum(Filter{Login: login, Since: since}, now).MeterUSD
 }
 
 func (w *windowRate) rate(start float64) (usd float64, known bool) {

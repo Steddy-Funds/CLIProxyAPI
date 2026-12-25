@@ -40,6 +40,13 @@ func text(login keybudget.LoginLevels) string {
 	return strings.Join(out, " ")
 }
 
+func freeResetsOf(login keybudget.LoginLevels) string {
+	if !login.FreeResetsKnown {
+		return "unknown"
+	}
+	return fmt.Sprint(login.FreeResets)
+}
+
 func TestLevelsListEverySubscriptionLogin(t *testing.T) {
 	off, keyed := login("claude", "b-off"), login("claude", "keyed")
 	off.Disabled = true
@@ -56,14 +63,14 @@ func TestLevelsListEverySubscriptionLogin(t *testing.T) {
 
 	var got []string
 	for _, login := range p.levels() {
-		got = append(got, strings.TrimSpace(fmt.Sprintf("%s %s %s read=%v free=%d %s", login.Provider, login.Index, login.Masked, !login.ReadAt.IsZero(), login.FreeResets, text(login))))
+		got = append(got, strings.TrimSpace(fmt.Sprintf("%s %s %s read=%v free=%s %s", login.Provider, login.Index, login.Masked, !login.ReadAt.IsZero(), freeResetsOf(login), text(login))))
 	}
 	want := []string{
-		"antigravity e e…@example.com read=true free=0",
+		"antigravity e e…@example.com read=true free=unknown",
 		"claude a a…@example.com read=true free=1 5h=7@0515 7d=22@0812",
-		"claude b-off b…@example.com read=false free=0",
-		"claude c c…@example.com read=false free=0",
-		"codex d d…@example.com read=true free=0 7d=40@0819",
+		"claude b-off b…@example.com read=false free=unknown",
+		"claude c c…@example.com read=false free=unknown",
+		"codex d d…@example.com read=true free=unknown 7d=40@0819",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

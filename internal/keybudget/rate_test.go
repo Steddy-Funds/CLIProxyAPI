@@ -2,6 +2,7 @@ package keybudget
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -15,14 +16,23 @@ var monday = time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
 
 const poll = 5 * time.Minute
 
-type fakeStore struct{ values map[string]string }
+type fakeStore struct {
+	values map[string]string
+	err    error
+}
 
 func (s *fakeStore) Load(key string, into any) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
 	value, found := s.values[key]
 	if !found {
 		return false, nil
 	}
-	return true, json.Unmarshal([]byte(value), into)
+	if err := json.Unmarshal([]byte(value), into); err != nil {
+		return true, fmt.Errorf("%w: %w", errUnreadableValue, err)
+	}
+	return true, nil
 }
 
 func (s *fakeStore) Save(key string, value any, _ time.Duration) {
@@ -53,7 +63,8 @@ func (l *fakeLedger) book(login string, usd float64, at time.Time) {
 func (l *fakeLedger) Sum(filter Filter, _ time.Time) (spend Spend) {
 	for hour, usd := range l.hours[filter.Login] {
 		if hour >= filter.Since.Unix() {
-			spend.USD += usd
+			spend.MeterUSD += usd
+			spend.USD += 100 * usd
 		}
 	}
 	return spend
@@ -77,11 +88,12 @@ type rig struct {
 	ledger *fakeLedger
 	book   *RateBook
 	margin float64
+	prices string
 	meters []*meter
 }
 
 func newRig(meters ...*meter) *rig {
-	r := &rig{now: monday, store: &fakeStore{map[string]string{}}, ledger: &fakeLedger{hours: map[string]map[int64]float64{}}, margin: 1.5, meters: meters}
+	r := &rig{now: monday, store: &fakeStore{values: map[string]string{}}, ledger: &fakeLedger{hours: map[string]map[int64]float64{}}, margin: 1.5, meters: meters}
 	r.restart()
 	return r
 }
@@ -102,7 +114,7 @@ func (r *rig) restart() {
 			}
 		}
 		return false
-	}}, Neighbours{Store: r.store}, func() float64 { return r.margin })
+	}}, Neighbours{Store: r.store}, func() float64 { return r.margin }, func() string { return r.prices })
 }
 
 func (r *rig) use(m *meter, usd, points float64) {
@@ -342,7 +354,7 @@ func TestUseOutsideTheGatewayTeachesNothingButCountsInTheCheck(t *testing.T) {
 	r := newRig(m)
 	r.poll()
 	for range 10 {
-		r.use(m, 7.5, 0.5)
+		r.use(m, 9, 0.5)
 		r.poll()
 	}
 	r.use(m, 1, 5)
@@ -383,6 +395,134 @@ func TestAProviderUsedOutsideNeverPasses(t *testing.T) {
 	}
 }
 
+func TestSlowUseOutsideTheGatewayIsSeenWhenTheBlockCloses(t *testing.T) {
+	for _, usdPerPoint := range []float64{0, 4.5} {
+		m := claude("a")
+		r := newRig(m)
+		r.poll()
+		for range 200 {
+			if m.used > 98 {
+				m.used, m.resetsAt = 0, m.resetsAt.Add(7*24*time.Hour)
+				r.poll()
+			}
+			r.use(m, usdPerPoint, 1)
+			r.poll()
+		}
+		check := r.book.Check("claude")
+		if check.Ready || check.Good != 0 || check.Blocks != 10 || check.OutsideUse != 10 || r.rate(t, m) != 15 {
+			t.Errorf("at $%v a point: rate %v, check %+v", usdPerPoint, r.rate(t, m), check)
+		}
+	}
+}
+
+func TestWhatIsUseOutsideTheGateway(t *testing.T) {
+	for name, tc := range map[string]struct {
+		usd, points float64
+		outside     int
+	}{
+		"three points on no dollars":                       {0, 3, 1},
+		"three points on under a third of the dollars":     {14, 3, 1},
+		"three points on more than a third of the dollars": {16, 3, 0},
+		"two points on no dollars":                         {0, 2, 0},
+	} {
+		m := claude("a")
+		r := newRig(m)
+		r.poll()
+		r.use(m, tc.usd, tc.points)
+		r.poll()
+		for m.used < 10 {
+			r.use(m, 15, 1)
+			r.poll()
+		}
+		if check := r.book.Check("claude"); check.Blocks != 1 || check.OutsideUse != tc.outside {
+			t.Errorf("%s: %+v", name, check)
+		}
+	}
+}
+
+func TestAReadingFromBeforeADisabledSpellOpensNoBlock(t *testing.T) {
+	for name, spell := range map[string]func(r *rig, m *meter){
+		"seen by a poll": func(r *rig, m *meter) { m.disabled = true; r.poll(); m.disabled = false },
+		"between two polls": func(r *rig, m *meter) {
+			r.book.Switched(m.index, false, r.now.Add(time.Minute))
+			r.book.Switched(m.index, true, r.now.Add(2*time.Minute))
+		},
+		"between two polls, then a restart": func(r *rig, m *meter) {
+			r.book.Switched(m.index, false, r.now.Add(time.Minute))
+			r.restart()
+		},
+	} {
+		m := claude("a")
+		r := newRig(m)
+		r.poll()
+		spell(r, m)
+		usedDuringTheSpell := 2.0
+		m.used += usedDuringTheSpell
+		m.unread = true
+		r.poll()
+		m.unread = false
+		r.poll()
+		for range 9 {
+			r.use(m, 15, 1)
+			r.poll()
+		}
+		if check := r.book.Check("claude"); check.Blocks != 0 {
+			t.Errorf("%s: the spell's points are in a block: %+v", name, check)
+		}
+	}
+}
+
+func TestSwitchingOnALoginThatIsOnCutsNothing(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for range 10 {
+		r.use(m, 15, 1)
+		r.book.Switched(m.index, true, r.now)
+		r.poll()
+	}
+	if check := r.book.Check("claude"); check.Blocks != 1 {
+		t.Fatalf("check = %+v", check)
+	}
+}
+
+func TestAStoreThatDoesNotAnswerKeepsWhatItHolds(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for range 10 {
+		r.elevenPoints(m, 15)
+	}
+	r.store.err = errors.New("the store is busy")
+	r.restart()
+	r.poll()
+	if check := r.book.Check("claude"); check.Ready || check.Blocks != 0 {
+		t.Fatalf("while it doesn't answer: %+v", check)
+	}
+	r.store.err = nil
+	r.poll()
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 10 {
+		t.Fatalf("once it answers: %+v", check)
+	}
+}
+
+func TestOldLessonsEndInThePollThatAlsoTurnsTheCheck(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for range 10 {
+		r.elevenPoints(m, 30)
+	}
+	if !r.book.Check("claude").Ready {
+		t.Fatal("not ready")
+	}
+	r.margin, r.now = 1, r.now.Add(learnFor+time.Hour)
+	r.poll()
+	if check := r.book.Check("claude"); check.FailingSince.IsZero() || r.rate(t, m) != 15 {
+		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+	}
+}
+
 func TestACutBlockNeitherTeachesNorCounts(t *testing.T) {
 	for name, cut := range map[string]func(r *rig, m *meter){
 		"scheduled reset":                 func(r *rig, m *meter) { m.used, m.resetsAt = 0, m.resetsAt.Add(7*24*time.Hour) },
@@ -390,7 +530,12 @@ func TestACutBlockNeitherTeachesNorCounts(t *testing.T) {
 		"early refill":                    func(r *rig, m *meter) { m.used = 0 },
 		"early refill the level hides":    func(r *rig, m *meter) { m.refilledAt = r.now.Add(poll) },
 		"disabled until a poll":           func(r *rig, m *meter) { m.disabled = true; r.poll(); m.disabled = false },
-		"disabled between two polls":      func(r *rig, m *meter) { r.book.Disabled(m.index) },
+		"disabled between two polls": func(r *rig, m *meter) {
+			r.book.Switched(m.index, false, r.now)
+			r.book.Switched(m.index, true, r.now)
+		},
+		"nothing counts for a while": func(r *rig, m *meter) { r.book.Interrupt(r.now) },
+		"other prices":               func(r *rig, m *meter) { r.prices = "other" },
 		"unread for over an hour": func(r *rig, m *meter) {
 			m.unread = true
 			for range 13 {
