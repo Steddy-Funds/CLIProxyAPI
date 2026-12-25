@@ -100,6 +100,7 @@ func (s *Server) setupRoutes() {
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
 		v1.GET("/budgets", budgets.NewHandler(s.keyBudgets).Status)
+		s.keyBudgetChanges.Routes(v1)
 	}
 
 	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
@@ -439,6 +440,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		return
 	}
 	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body}
+	ctx = auth.WithBudgetModel(ctx, routing.Model)
 	var selection *auth.HomeDispatchSelection
 	var selected *auth.Auth
 	if s.handlers.AuthManager.HomeEnabled() {
@@ -450,6 +452,9 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 		selected, err = s.handlers.AuthManager.SelectAuthWithCredentialPolicy(ctx, "codex", selectionModel, auth.CredentialPolicyCodexAlphaSearchV1, selectionOpts)
 	}
 	if err != nil {
+		if _, refused := auth.WriteGatewayRefusal(c.Writer, c.Request, err); refused {
+			return
+		}
 		status := clienterror.HTTPStatusFromErrorOr(err, http.StatusServiceUnavailable)
 		for _, value := range auth.SafeResponseHeaders(err).Values("Retry-After") {
 			c.Writer.Header().Add("Retry-After", value)

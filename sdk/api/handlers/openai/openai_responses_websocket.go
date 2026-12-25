@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1238,14 +1239,15 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			cliCtx = cliproxyexecutor.WithLocalWebsocketTurnTracker(cliCtx)
 			cliCtx = cliproxyexecutor.WithDuplexWebsocketTerminalErrorTracker(cliCtx)
 			cliCtx = cliproxyexecutor.WithWebsocketInputEpoch(cliCtx, &inputEpoch, msgEpoch)
+			cliCtx, budgetTurn := coreauth.WithBudgetTurn(cliCtx)
 			if duplexInput != nil {
 				cliCtx = cliproxyexecutor.WithWebsocketInput(cliCtx, duplexInput)
 				cliCtx = cliproxyexecutor.WithWebsocketAuthCheck(cliCtx, func(authID string) bool {
 					current, ok := sessionAuthByID(authID)
 					return ok && current != nil && !current.Disabled && current.Status != coreauth.StatusDisabled
 				})
-				boundPrincipal := usage.APIKeyFromContext(cliCtx)
-				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte) ([]byte, error) {
+				boundPrincipal, firstTurnCtx := usage.APIKeyFromContext(cliCtx), cliCtx
+				cliCtx = cliproxyexecutor.WithWebsocketTurnAuthorizer(cliCtx, func(turnPayload []byte, modelInTheFrame string) ([]byte, error) {
 					principal, errAuth := h.authenticateResponsesWebsocketTurn(c, upgradeRequest, turnPayload, modelName, false)
 					if errAuth == nil && principal != "" && principal != boundPrincipal {
 						errAuth = &interfaces.ErrorMessage{
@@ -1254,7 +1256,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						}
 					}
 					if errAuth == nil {
-						return nil, nil
+						return h.admitNextResponsesWebsocketTurn(coreauth.WithBudgetModel(firstTurnCtx, strings.Clone(cmp.Or(modelInTheFrame, modelName))), budgetTurn, principal, upgradeRequest, turnPayload)
 					}
 					return buildResponsesWebsocketErrorPayload(errAuth)
 				})
@@ -1294,6 +1296,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return
 				}
 				lastAttemptedAuthID = authID
+				budgetTurn.RunsOn(authID)
 				selectedID := authID
 				turnDisconnectState.lastAttemptedAuthID.Store(&selectedID)
 				selectedAuthObserved = true
@@ -1428,6 +1431,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					toolCacheTurn:      toolCacheTurn,
 					suppressError:      replayPinnedAuthFailure,
 					onDownstreamCommit: func() { downstreamCommitted.Store(true) },
+					onTurnEnd:          budgetTurn.End,
 					localInterrupt:     localInterrupt,
 					websocketOwned: func() bool {
 						return attemptedUpstreamMode == responsesWebsocketUpstreamModeWS && !cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx)

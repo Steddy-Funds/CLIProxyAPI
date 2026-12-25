@@ -24,7 +24,6 @@ type modelRoutingExemptKey struct{}
 type modelRouteResolverKey struct{}
 type modelRouteExecutionKey struct{}
 
-// WithModelRoutingExempt preserves a caller's explicit provider or executor decision.
 func WithModelRoutingExempt(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -32,8 +31,6 @@ func WithModelRoutingExempt(ctx context.Context) context.Context {
 	return context.WithValue(ctx, modelRoutingExemptKey{}, true)
 }
 
-// WithModelRouteProviderResolver supplies the providers that can serve a fallback
-// model (including its thinking suffix) for this request's entry protocol.
 func WithModelRouteProviderResolver(ctx context.Context, resolve func(string) []string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -56,10 +53,8 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 		return modelRoutePlan{}, false
 	}
 	parsed := thinking.ParseSuffix(strings.TrimSpace(req.Model))
-	i := slices.IndexFunc(cfg.ModelRouting.Routes, func(route internalconfig.ModelRoute) bool {
-		return strings.EqualFold(route.Model, parsed.ModelName)
-	})
-	if i < 0 {
+	route, ok := m.modelRoute(parsed.ModelName)
+	if !ok {
 		return modelRoutePlan{}, false
 	}
 	if ctx == nil {
@@ -69,11 +64,10 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 		return modelRoutePlan{}, false
 	}
 
-	route := cfg.ModelRouting.Routes[i]
 	var plan modelRoutePlan
 	plan.reserve.low, plan.reserve.recoverAbove = cfg.ModelRouting.QuotaThresholds()
 	plan.reserve.resetSoon = cfg.ModelRouting.ResetSoon()
-	plan.addModel(req.Model, providers, route.Providers)
+	m.addModelToPlan(&plan, req.Model, providers, route.Providers)
 	resolve, _ := ctx.Value(modelRouteResolverKey{}).(func(string) []string)
 	for _, target := range route.Fallbacks {
 		model := target.Model
@@ -88,9 +82,37 @@ func (m *Manager) modelRoutePlan(ctx context.Context, providers []string, req cl
 				return canonicalSchedulingProvider(provider) == "gemini-interactions"
 			})
 		}
-		plan.addModel(model, registered, target.Providers)
+		m.addModelToPlan(&plan, model, registered, target.Providers)
+	}
+	switchedOn := slices.DeleteFunc(slices.Clone(plan.steps), func(step modelRouteStep) bool {
+		return m.everyLoginOff(ctx, []modelRouteStep{step}, opts) != nil
+	})
+	if len(switchedOn) > 0 {
+		plan.steps = switchedOn
 	}
 	return plan, len(plan.steps) != 0
+}
+
+func (m *Manager) modelRoute(model string) (internalconfig.ModelRoute, bool) {
+	cfg := m.runtimeConfigSnapshot()
+	if cfg == nil || !cfg.ModelRouting.Enabled {
+		return internalconfig.ModelRoute{}, false
+	}
+	i := slices.IndexFunc(cfg.ModelRouting.Routes, func(route internalconfig.ModelRoute) bool {
+		return strings.EqualFold(route.Model, model)
+	})
+	if i < 0 {
+		return internalconfig.ModelRoute{}, false
+	}
+	return cfg.ModelRouting.Routes[i], true
+}
+
+func (m *Manager) addModelToPlan(plan *modelRoutePlan, model string, registered, allowlist []string) {
+	before := len(plan.steps)
+	plan.addModel(model, registered, allowlist)
+	if len(plan.steps) == before {
+		plan.addModel(model, m.switchedOffProviders(model, allowlist), allowlist)
+	}
 }
 
 func (m *Manager) modelRoutingExempt(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
@@ -117,8 +139,6 @@ func (m *Manager) modelRoutingExempt(ctx context.Context, providers []string, re
 		cliproxysession.ExtractAntigravityContinuationTokenFromRequest(opts.OriginalRequest) != "" {
 		return true
 	}
-	// Check all original providers before splitting them into individual steps.
-	// A later provider may own this continuation even when the first one does not.
 	req, opts = cliproxysession.Enrich(req, opts)
 	providers = m.normalizeProviders(providers)
 	if hasAntigravityProvider(providers) {
@@ -172,8 +192,6 @@ func nativeModelProviders(model string) []string {
 	}
 }
 
-// Each step uses the existing scheduler for one provider. Only the local
-// preflight and refusal set know about low (as opposed to exhausted) logins.
 type modelRouteCredentials struct {
 	usable    int
 	lowIDs    []string
@@ -185,6 +203,7 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 	eligible := authSelectionEligibilityForRequest(ctx, opts)
 	excludeZero := selectorExcludesZeroWeight(m.Selector())
 	reg := registry.GetGlobalRegistry()
+	keyHoldsReplaceReserve := m.budgetHoldsInForce(step.provider, now)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, auth := range m.auths {
@@ -209,12 +228,11 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 		view.usable++
 		scope := ""
 		if step.provider == "antigravity" {
-			// Mirror the executor's catalog selection using only the model suffix.
-			level := thinking.RequestedAntigravityThinkingLevel(nil, opts.SourceFormat.String(), model)
-			selected := SelectAntigravityModel(ctx, auth, thinking.ParseSuffix(model).ModelName, string(level), m.runtimeConfigSnapshot())
+			levelOfSuffix := thinking.RequestedAntigravityThinkingLevel(nil, opts.SourceFormat.String(), model)
+			selected := SelectAntigravityModel(ctx, auth, thinking.ParseSuffix(model).ModelName, string(levelOfSuffix), m.runtimeConfigSnapshot())
 			scope = strings.ToLower(strings.TrimSpace(selected.ID))
 		}
-		if m.modelRouteQuota.isLow(auth, scope, now, plan.reserve) {
+		if m.modelRouteQuota.isLow(auth, scope, now, plan.reserve) && !keyHoldsReplaceReserve {
 			view.lowIDs = append(view.lowIDs, auth.ID)
 		}
 	}
@@ -223,8 +241,7 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 
 type modelRouteExecution struct {
 	hasLater bool
-	// A replay guard can stop on a prior error that carries no stop marker.
-	stopped bool
+	stopped  bool
 }
 
 func activeModelRoute(ctx context.Context) *modelRouteExecution {
@@ -250,11 +267,13 @@ const (
 	routeExhausted     = "exhausted"
 	routeNoCredentials = "no_credentials"
 	routeQuotaError    = "quota_error"
+	routeWithheld      = "key_budget"
 )
 
-// A nonempty reason permits the next step. Local selection errors can carry
-// a server status, so distinguish them from upstream failures by type.
 func modelRouteFallbackReason(err error) string {
+	if _, ok := errors.AsType[*BudgetDenied](err); ok {
+		return routeWithheld
+	}
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		IsContinuityTerminatedError(err) || isTerminalRequestStopError(err) || isCredentialTerminatedError(err) ||
 		IsTerminalAuthError(err) || IsExplicitSchedulerRejection(err) || isRequestInvalidError(err) {
@@ -291,6 +310,7 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 		ctx = context.Background()
 	}
 	var lastErr, quotaErr error
+	var budgetDenied *BudgetDenied
 	var lowSteps []modelRouteStep
 	var reason string
 	steps := plan.steps
@@ -309,11 +329,13 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 				if view.exhausted {
 					reason = routeExhausted
 				}
+				if denied := m.denialOfEveryLogin(ctx, []string{step.provider}, step.model, opts); denied != nil {
+					reason = routeWithheld
+					budgetDenied = earliestBudgetDenial(budgetDenied, denied)
+				}
 				continue
 			}
 			if !relaxed && len(view.lowIDs) > 0 {
-				// Even a partially low step can have usable logins left after
-				// its non-low logins fail. Revisit it in the original order.
 				lowSteps = append(lowSteps, step)
 				if len(view.lowIDs) == view.usable {
 					reason = routeLowQuota
@@ -329,13 +351,9 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			stepReq.Model = step.model
 			stepOpts := ensureRequestedModelMetadata(opts, req.Model)
 			if !sameCanonicalModelKey(step.model, req.Model) {
-				// Match payload rules and attribute usage to the fallback ID.
-				// A same-model provider switch keeps the client's alias.
 				stepOpts.Metadata[cliproxyexecutor.RequestedModelMetadataKey] = step.model
 				delete(stepOpts.Metadata, cliproxyexecutor.AuthSelectionModelMetadataKey)
 			}
-			// Retain ownership acquired inside the direct path, including after
-			// an interceptor introduces signed or bound request material.
 			if step.provider == "antigravity" {
 				stepCtx = withAntigravityRequestCredentialTracking(stepCtx, stepReq, stepOpts)
 			}
@@ -361,6 +379,10 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			if reason == "" {
 				return zero, err
 			}
+			if denied, ok := errors.AsType[*BudgetDenied](err); ok {
+				budgetDenied = earliestBudgetDenial(budgetDenied, denied)
+				continue
+			}
 			if reason == routeQuotaError {
 				quotaErr = err
 			}
@@ -369,6 +391,9 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 	}
 	if quotaErr != nil {
 		return zero, quotaErr
+	}
+	if budgetDenied != nil && (lastErr == nil || modelRouteFallbackReason(lastErr) == routeNoCredentials) {
+		return zero, budgetDenied
 	}
 	if lastErr == nil {
 		lastErr = &Error{Code: "auth_unavailable", Message: "no auth available"}
@@ -398,8 +423,6 @@ func (m *Manager) executeRoutedStream(ctx context.Context, plan modelRoutePlan, 
 	return nil, err
 }
 
-// Delay creation of the synthetic error stream until the last routing decision.
-// No returned stream is probed or read by the router.
 func streamBootstrapFailure(ctx context.Context, bootstrap *streamBootstrapError, err error) (*cliproxyexecutor.StreamResult, error) {
 	if activeModelRoute(ctx) != nil {
 		return nil, err

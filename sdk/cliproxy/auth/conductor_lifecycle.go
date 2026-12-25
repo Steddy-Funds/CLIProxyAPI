@@ -361,6 +361,7 @@ const (
 	updateModeReplace updateAuthMode = iota
 	updateModeRefresh
 	updateModePrepare
+	updateModeReplaceUnlessOlder
 )
 
 // UpdatePreparedAuth atomically merges request preparation results into the latest runtime auth
@@ -503,6 +504,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, false, false, false, fmt.Errorf("update auth: %w", errWeight)
 	}
+	unlessOlder := mode == updateModeReplaceUnlessOlder
+	if unlessOlder {
+		mode = updateModeReplace
+	}
 	isFileSnapshot := mode == updateModeReplace && auth.HasFileSnapshot()
 	if isFileSnapshot {
 		m.mu.RLock()
@@ -525,6 +530,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if !ok || existing == nil {
 		m.mu.Unlock()
 		return nil, false, false, false, nil
+	}
+	if unlessOlder && auth.OlderThan(existing) {
+		current := existing.Clone()
+		m.mu.Unlock()
+		return current, false, false, false, nil
 	}
 	if m.authEpochs == nil {
 		m.authEpochs = make(map[string]uint64)
@@ -997,6 +1007,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		auth.Generation = existing.Generation + 1
 	}
 	auth.ClearFileSnapshot()
+	auth.forgetQuotaReadings(m.refilledAt[auth.ID])
 	authClone := auth.Clone()
 	if validAntigravityModelEnumAuth(existingBeforeSave) && !SameAntigravityModelCatalogScope(existingBeforeSave, authClone) {
 		m.modelRouteQuota.forget(auth.ID)

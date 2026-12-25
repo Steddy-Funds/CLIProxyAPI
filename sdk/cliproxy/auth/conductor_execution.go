@@ -470,11 +470,23 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 }
 
 // Execute performs a non-streaming execution, optionally following a configured model route.
-func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	if plan, ok := m.modelRoutePlan(ctx, providers, req, opts); ok {
-		return m.executeRouted(ctx, plan, req, opts)
+func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
+	steps := plan.steps
+	if !routed {
+		steps = stepsOf(providers, req.Model)
 	}
-	return m.executeDirect(ctx, providers, req, opts)
+	ctx, budget, err := m.admitRequestToBudget(ctx, steps, req, opts)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	defer func() { budget.finish(err) }()
+	if routed {
+		resp, err = m.executeRouted(ctx, plan, req, opts)
+		return resp, m.whyNoLogin(ctx, err, steps, opts)
+	}
+	resp, err = m.executeDirect(ctx, providers, req, opts)
+	return resp, m.whyNoLogin(ctx, err, steps, opts)
 }
 
 func (m *Manager) executeDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -688,7 +700,8 @@ func (m *Manager) executeDirect(ctx context.Context, providers []string, req cli
 }
 
 // It supports multiple providers for the same model and round-robins the starting provider per model.
-func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ cliproxyexecutor.Response, err error) {
+	defer func() { err = m.whyNoLogin(ctx, err, stepsOf(providers, req.Model), opts) }()
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
@@ -781,10 +794,22 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 
 // ExecuteStream can follow a configured model route until a stream is committed.
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
-	if plan, ok := m.modelRoutePlan(ctx, providers, req, opts); ok {
-		return m.executeRoutedStream(ctx, plan, req, opts)
+	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
+	steps := plan.steps
+	if !routed {
+		steps = stepsOf(providers, req.Model)
 	}
-	return m.executeStreamDirect(ctx, providers, req, opts)
+	ctx, budget, err := m.admitRequestToBudget(ctx, steps, req, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { result = budget.finishWithStream(ctx, result, err) }()
+	if routed {
+		result, err = m.executeRoutedStream(ctx, plan, req, opts)
+		return result, m.whyNoLogin(ctx, err, steps, opts)
+	}
+	result, err = m.executeStreamDirect(ctx, providers, req, opts)
+	return result, m.whyNoLogin(ctx, err, steps, opts)
 }
 
 func (m *Manager) executeStreamDirect(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
@@ -1928,7 +1953,8 @@ func unwrapBootstrapSyncError(err error) error {
 	return nil
 }
 
-func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (_ *Auth, _ ProviderExecutor, _ string, errPicked error) {
+	defer func() { errPicked = m.budgetDenialOr(ctx, errPicked, providers, routeModel, pickOpts) }()
 	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
 		if pinned := pinnedAuthIDFromMetadata(pickOpts.Metadata); pinned != "" && pinned != committedID {
 			return nil, nil, "", antigravityCredentialReplayError()

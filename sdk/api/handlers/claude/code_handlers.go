@@ -653,6 +653,10 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		}
 		errCause = msg.Error
 	}
+	if body, refused := coreauth.WriteGatewayRefusal(c.Writer, c.Request, errCause); refused {
+		appendClaudeAPIResponse(c, body)
+		return
+	}
 	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
 	if msg != nil && msg.DirectResponse && !statusOverridden {
 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {

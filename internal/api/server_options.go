@@ -33,6 +33,8 @@ type serverOptionConfig struct {
 	exampleAPIKeySafeMode bool
 	usageHistory          *usagehistory.Recorder
 	keyBudgets            *keybudget.Budgets
+	keyBudgetControl      *keybudget.Control
+	keyBudgetFeed         *keybudget.EventFeed
 }
 
 // ServerOption customises HTTP server construction.
@@ -156,6 +158,12 @@ func WithUsageHistory(recorder *usagehistory.Recorder) ServerOption {
 func WithKeyBudgets(budgets *keybudget.Budgets) ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.keyBudgets = budgets
+	}
+}
+
+func WithKeyBudgetChanges(control *keybudget.Control, feed *keybudget.EventFeed) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.keyBudgetControl, cfg.keyBudgetFeed = control, feed
 	}
 }
 

@@ -30,6 +30,7 @@ type responsesWebsocketForwardOptions struct {
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
 	suppressError            func(*interfaces.ErrorMessage) bool
 	onDownstreamCommit       func()
+	onTurnEnd                func()
 	localInterrupt           *responsesLocalInterrupt
 	// websocketOwned reports whether this turn runs on an upstream
 	// websocket. While true, no interrupt may claim the local HTTP path.
@@ -392,6 +393,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 						turnEnded = true
 					}
 				}
+				if turnEnded && opts.onTurnEnd != nil {
+					opts.onTurnEnd()
+				}
 				markAPIResponseTimestamp(c)
 				if payloadErrMsg != nil {
 					if isResponsesWebsocketQuotaOrCooldownError(payloadErrMsg.Error) {
@@ -510,6 +514,9 @@ func responsesWebsocketErrorStatus(errMsg *interfaces.ErrorMessage) int {
 func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
+	}
+	if _, refused := coreauth.GatewayRefusalFrame(errMsg.Error); refused {
+		return true
 	}
 	if coreauth.IsTerminalAuthError(errMsg.Error) ||
 		coreauth.IsExplicitSchedulerRejection(errMsg.Error) ||
@@ -1047,6 +1054,9 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 	status := http.StatusInternalServerError
 	errText := http.StatusText(status)
 	if errMsg != nil {
+		if frame, refused := coreauth.GatewayRefusalFrame(errMsg.Error); refused {
+			return frame, nil
+		}
 		if code := responsesWebsocketErrorStatus(errMsg); code > 0 {
 			status = code
 			errText = http.StatusText(status)

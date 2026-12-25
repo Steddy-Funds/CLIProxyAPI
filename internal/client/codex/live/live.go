@@ -224,6 +224,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	if errPayload == nil {
 		upstreamBody, upstreamContentType, model, errPayload = applyClientSecretCallSession(upstreamBody, upstreamContentType, model, clientSecretSession(c))
 	}
+	askedModel := model
 	if errPayload == nil {
 		upstreamBody, model, errPayload = rewriteCallRequestModel(upstreamBody, upstreamContentType, model)
 	}
@@ -245,6 +246,8 @@ func (h *Handler) Handle(c *gin.Context) {
 		OriginalRequest: body,
 	}
 	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, nil)
+	ctx = auth.WithBudgetModel(ctx, askedModel)
+	askedModel, _ = auth.BudgetModelFromContext(ctx)
 	selection, selected, errSelect := h.selectOAuth(ctx, model, selectionOpts)
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)
@@ -456,6 +459,7 @@ func (h *Handler) Handle(c *gin.Context) {
 			session := liveSession{
 				authID:          selected.ID,
 				model:           model,
+				askedModel:      askedModel,
 				media:           mediaSession,
 				usage:           responses,
 				sessionID:       clientMeta.SessionID,
@@ -873,6 +877,9 @@ func writeLiveError(c *gin.Context, status int, message string) {
 }
 
 func writeSelectionError(c *gin.Context, err error) {
+	if _, refused := auth.WriteGatewayRefusal(c.Writer, c.Request, err); refused {
+		return
+	}
 	status := clienterror.HTTPStatusFromErrorOr(err, http.StatusServiceUnavailable)
 	for _, value := range auth.SafeResponseHeaders(err).Values("Retry-After") {
 		c.Writer.Header().Add("Retry-After", value)

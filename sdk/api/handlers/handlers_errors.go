@@ -99,7 +99,7 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 	detail := fmt.Sprintf("%s (%s)", baseMessage, strings.Join(contextParts, "; "))
 
 	// Clarify the most common alias confusion between Anthropic route names and internal provider keys.
-	if strings.Contains(","+providerText+",", ",claude,") {
+	if _, explained := errors.AsType[*coreauth.NoLogin](err); !explained && strings.Contains(","+providerText+",", ",claude,") {
 		detail += "; check Claude auth/key session and cooldown state via /v0/management/auth-files"
 	}
 
@@ -167,6 +167,10 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 			status = msg.StatusCode
 		}
 		errCause = msg.Error
+	}
+	if body, refused := coreauth.WriteGatewayRefusal(c.Writer, c.Request, errCause); refused {
+		appendAPIResponse(c, body)
+		return
 	}
 	status, statusOverridden := h.ResolveCooldownStatusCode(status, errCause)
 	if msg != nil && msg.DirectResponse && !statusOverridden {

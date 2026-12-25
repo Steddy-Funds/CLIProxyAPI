@@ -112,11 +112,11 @@ type Spare struct {
 	Since          *time.Time `json:"since"`
 	LastClosedAt   *time.Time `json:"last_closed_at"`
 	ClosedReason   *string    `json:"closed_reason"`
-	USDNow         float64    `json:"usd_now"`
-	USDExpected    float64    `json:"usd_expected"`
+	USDNow         *float64   `json:"usd_now"`
+	USDExpected    *float64   `json:"usd_expected"`
 	ExpectedUntil  *time.Time `json:"expected_until"`
-	OpensAtUSD     float64    `json:"opens_at_usd"`
-	ClosesAtUSD    float64    `json:"closes_at_usd"`
+	OpensAtUSD     *float64   `json:"opens_at_usd"`
+	ClosesAtUSD    *float64   `json:"closes_at_usd"`
 	EarliestOpenAt *time.Time `json:"earliest_open_at"`
 }
 
@@ -131,6 +131,7 @@ type LoginStatus struct {
 	FreeResets         *int       `json:"free_resets"`
 	FreeResetExpiresAt *time.Time `json:"free_reset_expires_at"`
 	USDPerPercent      *float64   `json:"usd_per_percent"`
+	RedeemBlocked      *string    `json:"redeem_blocked"`
 	OutsideUse         *int       `json:"outside_use"`
 }
 
@@ -146,6 +147,7 @@ type KeyStatus struct {
 	ByProvider  map[string]ProviderUsage   `json:"by_provider"`
 	Guarantee   map[string]GuaranteeStatus `json:"guarantee"`
 	Refused     *Refused                   `json:"refused"`
+	LastRefused []LastRefused              `json:"last_refused"`
 }
 
 type Usage struct {
@@ -180,6 +182,14 @@ type Refused struct {
 	Hold  int64 `json:"hold"`
 	Spare int64 `json:"spare"`
 	Empty int64 `json:"empty"`
+}
+
+type LastRefused struct {
+	Provider string    `json:"provider"`
+	Model    string    `json:"model"`
+	Reason   string    `json:"reason"`
+	At       time.Time `json:"at"`
+	RetryAt  time.Time `json:"retry_at"`
 }
 
 type Change struct {

@@ -29,18 +29,24 @@ type fakeProviders struct {
 	proxyURL, certFile    string
 	claudeUsed, codexUsed atomic.Int64
 	usageReads            atomic.Int64
+	claudeCalls           atomic.Int64
+	noFreeReset           atomic.Bool
+	codexTellsZeroResets  atomic.Bool
+	claudeSays, codexSays atomic.Int32
+	resets                fakeResets
+	opensAt               time.Time
 }
 
 func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
 	t.Helper()
-	fake := &fakeProviders{certFile: filepath.Join(t.TempDir(), "fake-providers.pem")}
+	fake := &fakeProviders{certFile: filepath.Join(t.TempDir(), "fake-providers.pem"), opensAt: time.Now().Add(5 * 24 * time.Hour).Truncate(time.Second)}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		DNSNames: []string{"api.anthropic.com", "chatgpt.com"}, IsCA: true, BasicConstraintsValid: true,
+		DNSNames: []string{"api.anthropic.com", "platform.claude.com", "chatgpt.com", "auth.openai.com"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, IsCA: true, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -86,21 +92,87 @@ func fakeProvidersBehindAProxy(t *testing.T) *fakeProviders {
 }
 
 func (f *fakeProviders) answer(w http.ResponseWriter, r *http.Request) {
-	_, _ = io.Copy(io.Discard, r.Body)
+	body, _ := io.ReadAll(r.Body)
 	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/reset_rate_limits") {
+		f.resets.redeem(w, r, body)
+		return
+	}
 	inFiveDays := time.Now().Add(5 * 24 * time.Hour)
 	switch r.URL.Path {
+	case "/v1/messages":
+		if f.refuses(w, f.claudeSays.Load(), true) {
+			return
+		}
+	case "/backend-api/codex/responses", "/backend-api/codex/responses/compact":
+		if f.refuses(w, f.codexSays.Load(), false) {
+			return
+		}
+	}
+	switch r.URL.Path {
+	case "/v1/oauth/token", "/oauth/token":
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}`)
 	case "/api/oauth/usage":
 		f.usageReads.Add(1)
-		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q},"cedar_ember":{"eligible":true,"grants":[{"resets_left":1,"usable_now":true,"clears":["seven_day"]}]}}`, f.claudeUsed.Load(), inFiveDays.Format(time.RFC3339))
+		freeResets := 1
+		if f.noFreeReset.Load() {
+			freeResets = 0
+		}
+		_, _ = fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q},"cedar_ember":{"eligible":true,"next_grant_id":"grant-1","grants":[{"id":"grant-1","resets_left":%d,"usable_now":true,"clears":["seven_day"]}]}}`, f.claudeUsed.Load(), inFiveDays.Format(time.RFC3339), freeResets)
 	case "/backend-api/wham/usage":
 		f.usageReads.Add(1)
-		_, _ = fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}}}`, f.codexUsed.Load(), inFiveDays.Unix())
+		freeResets := ""
+		if f.codexTellsZeroResets.Load() {
+			freeResets = `,"rate_limit_reset_credits":{"available_count":0}`
+		}
+		_, _ = fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}}%s}`, f.codexUsed.Load(), inFiveDays.Unix(), freeResets)
 	case "/v1/messages":
+		f.claudeCalls.Add(1)
 		_, _ = io.WriteString(w, claudeAnswer)
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+const (
+	aLoginServes = iota
+	aLoginIsUsedUp
+	aLoginIsSignedOut
+	aLoginFails
+	aLoginIsUsedUpWithNoTime
+)
+
+func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) bool {
+	switch says {
+	case aLoginIsUsedUp:
+		f.sayTheLimitIsUsedUp(w, claude)
+	case aLoginIsUsedUpWithNoTime:
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`)
+	case aLoginIsSignedOut:
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"Invalid authentication credentials"}}`)
+	case aLoginFails:
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"Internal server error"}}`)
+	}
+	return says != aLoginServes
+}
+
+func (f *fakeProviders) sayTheLimitIsUsedUp(w http.ResponseWriter, claude bool) {
+	seconds := int(time.Until(f.opensAt).Seconds())
+	if !claude {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprintf(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"pro","resets_at":%d,"resets_in_seconds":%d}}`, f.opensAt.Unix(), seconds)
+		return
+	}
+	for name, value := range map[string]string{"status": "rejected", "reset": fmt.Sprint(f.opensAt.Unix()), "representative-claim": "seven_day", "7d-status": "rejected", "7d-reset": fmt.Sprint(f.opensAt.Unix()), "7d-utilization": "1.0"} {
+		w.Header().Set("Anthropic-Ratelimit-Unified-"+name, value)
+	}
+	w.Header().Set("Retry-After", fmt.Sprint(seconds))
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}`)
 }
 
 func (f gatewayFiles) addLogin(t *testing.T, provider, email, proxyURL string, disabled bool) {
@@ -108,7 +180,7 @@ func (f gatewayFiles) addLogin(t *testing.T, provider, email, proxyURL string, d
 	if err := os.MkdirAll(filepath.Join(f.dir, "auths"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	content := fmt.Sprintf(`{"type":%q,"email":%q,"access_token":"made-up-token","expired":%q,"proxy_url":%q,"priority":9,"disabled":%t}`,
+	content := fmt.Sprintf(`{"type":%q,"email":%q,"access_token":"made-up-token","refresh_token":"made-up-refresh-token","expired":%q,"proxy_url":%q,"priority":9,"disabled":%t}`,
 		provider, email, time.Now().Add(240*time.Hour).Format(time.RFC3339), proxyURL, disabled)
 	if err := os.WriteFile(filepath.Join(f.dir, "auths", provider+"-"+email+".json"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -173,7 +245,7 @@ observability:
 	eventually(t, "the first poll's levels are shown", g.levelIs("claude", anna, "20"), shown)
 	eventually(t, "the rates know the first poll", func() bool { return g.login("claude", anna).Get("usd_per_percent").Type == ojson.Number }, shown)
 	g.expect("a Claude login before its first block", g.login("claude", anna), map[string]string{
-		"enabled": "true", "usd_per_percent": "15", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null",
+		"enabled": "true", "usd_per_percent": "15", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null", "redeem_blocked": `"no_organization_id"`,
 	})
 	g.expect("a disabled login", g.login("claude", bert), map[string]string{
 		"enabled": "false", "used_percent": "null", "free_resets": "null",
@@ -198,6 +270,7 @@ observability:
 	eventually(t, "the calls are charged", func() bool { return g.used("product").Get("today.usd").Float() == calls*usdPerCall }, shown)
 	eventually(t, "the file watcher runs", func() bool { return strings.Contains(g.log.String(), "file watcher started") })
 	fake.claudeUsed.Add(points)
+	fake.codexTellsZeroResets.Store(true)
 	pollAtOnceInto("history-2")
 	learned := map[string]string{"usd_per_percent": fmt.Sprint(learnedPercent), "outside_use": "0", "used_percent": "30"}
 	checked := map[string]string{"error_check.good": "1", "error_check.blocks": "1", "error_check.needed": "9", "error_check.outside_use": "0", "error_check.failing_since": "null"}
@@ -206,6 +279,7 @@ observability:
 	}, shown)
 	g.expect("a Claude login after a block", g.login("claude", anna), learned)
 	g.expect("the check after a block", g.provider("claude"), checked)
+	g.expect("a Codex login told to have no free reset", g.login("codex", carl), map[string]string{"free_resets": "0", "free_reset_expires_at": "null"})
 
 	g.end(syscall.SIGTERM)
 	again := files.start(t)
@@ -214,6 +288,7 @@ observability:
 		return again.login("claude", anna).Get("usd_per_percent").Raw == learned["usd_per_percent"]
 	}, func() string { return again.status("client-manager").Raw })
 	again.expect("the check after a restart", again.provider("claude"), checked)
+	again.expect("a Codex login after a restart", again.login("codex", carl), map[string]string{"free_resets": "0"})
 
 	for _, output := range []string{g.log.String(), again.log.String(), status.Raw, again.status("client-manager").Raw} {
 		if strings.Contains(output, "panic") || strings.Contains(output, "made-up-token") {

@@ -381,6 +381,13 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 	providers = RegisteredModelProviders(resolvedModelName, baseModel)
 
 	if len(providers) == 0 {
+		if h != nil {
+			if off, routeGoesOnFrom := h.AuthManager.LoginsOffForUnroutable(resolvedModelName); len(routeGoesOnFrom) > 0 {
+				return routeGoesOnFrom, resolvedModelName, nil
+			} else if off != nil {
+				return nil, "", &interfaces.ErrorMessage{StatusCode: off.StatusCode(), Error: off}
+			}
+		}
 		// The client asked for a model this proxy cannot route. Report it as a request
 		// error so streaming clients receive an actionable message instead of a
 		// gateway failure they would keep retrying. 400 is used rather than 404 to keep

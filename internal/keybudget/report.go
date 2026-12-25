@@ -22,7 +22,7 @@ func (b *Budgets) Report(caller string) any {
 		role = RoleManager
 	}
 	manager := role == RoleManager
-	readings := b.readings()
+	readings := b.Levels()
 
 	local := now.In(current.zone)
 	midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, current.zone)
@@ -63,10 +63,14 @@ func (b *Budgets) Report(caller string) any {
 			ByProvider: byProvider(today[name], lastWeek[name]),
 		})
 	}
+	b.describe(&status, now)
 	return status
 }
 
-func (b *Budgets) readings() []LoginLevels {
+func (b *Budgets) Levels() []LoginLevels {
+	if b == nil {
+		return nil
+	}
 	if levels := b.levels.Load(); levels != nil {
 		return *levels
 	}

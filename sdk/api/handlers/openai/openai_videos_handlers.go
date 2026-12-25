@@ -483,6 +483,8 @@ func (h *OpenAIAPIHandler) executeVideoRetrieve(ctx context.Context, videoID str
 	})
 	doc := ojson.NewDocString("{}")
 	_ = doc.Set("request_id", videoID)
+	const aLookupNamesNoModel = ""
+	ctx = coreauth.WithBudgetModel(ctx, aLookupNamesNoModel)
 	resp, headers, errMsg := h.ExecuteWithAuthManager(ctx, xaiVideosHandlerType, binding.model, doc.Bytes(), "")
 	if errMsg == nil {
 		h.bindVideoAuthID(ctx, videoID, binding.authID, binding.model)
@@ -855,6 +857,7 @@ func (h *OpenAIAPIHandler) VideosCreate(c *gin.Context) {
 	if videoModel == "" {
 		videoModel = defaultXAIVideosModel
 	}
+	nameBudgetModel(c, videoModel)
 	if rejectUnsupportedVideosModel(c, videoModel) {
 		return
 	}
@@ -896,6 +899,7 @@ func (h *OpenAIAPIHandler) handleXAIVideosNativePost(c *gin.Context) {
 	if videoModel == "" {
 		videoModel = defaultXAIVideosModel
 	}
+	nameBudgetModel(c, videoModel)
 	if rejectUnsupportedNativeVideosModel(c, videoModel) {
 		return
 	}

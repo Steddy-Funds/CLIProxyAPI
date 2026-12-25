@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,21 @@ func runGateway(path string) int {
 	if err != nil {
 		fmt.Println("config:", err)
 		return 1
+	}
+	if stored := os.Getenv(slowStoreEnv); stored != "" {
+		if err = serveFromASlowStore(stored); err != nil {
+			fmt.Println("store:", err)
+			return 1
+		}
+	}
+	if stored := os.Getenv(storeThatStopsEnv); stored != "" {
+		if err = serveFromAStoreThatStops(stored); err != nil {
+			fmt.Println("store:", err)
+			return 1
+		}
+	}
+	if resets := os.Getenv(claudeResetsEnv); resets != "" {
+		claudeResetsBaseURL = resets
 	}
 	service, err := NewBuilder().WithConfig(cfg).WithConfigPath(path).Build()
 	if err != nil {
@@ -151,7 +167,7 @@ func gatewayIn(t *testing.T, upstream, block string) gatewayFiles {
 	dir := t.TempDir()
 	files := gatewayFiles{dir: dir, config: filepath.Join(dir, "config.yaml"), names: filepath.Join(dir, "key-names.json"), port: port}
 	var names []string
-	for key, name := range map[string]string{"client-product": "product", "client-agent": "agent", "client-manager": "manager"} {
+	for key, name := range map[string]string{"client-product": "product", "client-agent": "agent", "client-manager": "manager", "client-long": "long"} {
 		sum := sha256.Sum256([]byte(key))
 		names = append(names, fmt.Sprintf("%q:%q", hex.EncodeToString(sum[:]), name))
 	}
@@ -170,7 +186,7 @@ server:
   port: %d
   kv-store: {path: %s}
 access:
-  api-keys: [client-product, client-agent, client-manager]
+  api-keys: [client-product, client-agent, client-manager, client-long]
 routing:
   strategy: fill-first
 oauth: {auth-dir: %s}
@@ -252,6 +268,11 @@ func eventually(t *testing.T, what string, done func() bool, details ...func() s
 
 func (f gatewayFiles) start(t *testing.T) *gateway {
 	t.Helper()
+	return f.startServing(t, "claude-opus-5-5", "house-model", "gpt-6.2-sol")
+}
+
+func (f gatewayFiles) startServing(t *testing.T, models ...string) *gateway {
+	t.Helper()
 	process := exec.Command(os.Args[0], "-test.run=^$")
 	process.Env = []string{gatewayConfigEnv + "=" + f.config, "HOME=" + f.dir, "PATH=" + os.Getenv("PATH"), "HTTP_PROXY=" + nowhere, "HTTPS_PROXY=" + nowhere, "NO_PROXY=127.0.0.1"}
 	process.Env = append(process.Env, f.env...)
@@ -275,7 +296,7 @@ func (f gatewayFiles) start(t *testing.T) *gateway {
 		}
 		code, body := g.call(http.MethodGet, "/v1/models", "client-product", "", nil)
 		last = fmt.Sprint(code, " ", body)
-		return code == http.StatusOK && strings.Contains(body, "claude-opus-5-5") && strings.Contains(body, "house-model") && strings.Contains(body, "gpt-6.2-sol")
+		return code == http.StatusOK && !slices.ContainsFunc(models, func(model string) bool { return !strings.Contains(body, model) })
 	}, func() string { return last })
 	return g
 }
@@ -495,7 +516,7 @@ func TestBudgetTroubleNeverFailsACall(t *testing.T) {
 				if err := os.Remove(files.names); err != nil {
 					t.Fatal(err)
 				}
-				files.write(t, upstream, files.block())
+				files.write(t, upstream, strings.Replace(files.block(), `"off"`, `"on"`, 1)+"    - {name: other, mode: spare}\n")
 			},
 			problem: "names_file_missing", counted: true,
 		},
@@ -589,8 +610,8 @@ func TestStuckPartLeavesTheLedgerItsTime(t *testing.T) {
 	service.flushBeforeKeyBudgetLedger("stuck", func(context.Context) error { <-release; return nil })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	service.flushKeyBudgetParts(ctx)
-	if keyBudgetPartsFlushTimeout >= keyBudgetsShutdownTimeout {
+	flushKeyBudgetParts(ctx, keyBudgetPartsFlushTimeout, service.keyBudgetParts)
+	if keyBudgetPartsFlushTimeout+keyBudgetFeedFlushTimeout >= keyBudgetsShutdownTimeout {
 		t.Error("the parts may take all of the shutdown's time")
 	}
 }

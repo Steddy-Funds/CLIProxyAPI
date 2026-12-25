@@ -179,6 +179,13 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	if grant != nil {
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
+	ctx = coreauth.WithBudgetModel(ctx, originalRequestedModel)
+	if errBudget := h.AuthManager.AdmitPluginExecutor(ctx, executorPluginID); errBudget != nil {
+		errChan := make(chan *interfaces.ErrorMessage, 1)
+		errChan <- executionErrorMessage(errBudget)
+		close(errChan)
+		return nil, nil, errChan
+	}
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, true))
 	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, true, execOptions)
@@ -616,7 +623,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		execOptions.homeLocalExecutor = grant
 		return h.streamWithPluginExecutor(coreauth.WithModelRoutingExempt(ctx), entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
-	ctx = coreauth.WithRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
+	ctx = coreauth.WithSingleBudgetAdmission(coreauth.WithRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)))
 	notifyExecutionPoolTarget(ctx, ExecutionPoolTarget{
 		Ctx:       stdctx.WithoutCancel(ctx),
 		Providers: append([]string(nil), providers...),

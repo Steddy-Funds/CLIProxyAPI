@@ -858,6 +858,7 @@ func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 	if imageModel == "" {
 		imageModel = defaultImagesToolModel
 	}
+	nameBudgetModel(c, imageModel)
 	if rejectUnsupportedImagesModel(c, imageModel) {
 		return
 	}
@@ -973,6 +974,7 @@ func (h *OpenAIAPIHandler) imagesEditsFromMultipart(c *gin.Context) {
 	if imageModel == "" {
 		imageModel = defaultImagesToolModel
 	}
+	nameBudgetModel(c, imageModel)
 	if rejectUnsupportedImagesModel(c, imageModel) {
 		return
 	}
@@ -1149,6 +1151,7 @@ func (h *OpenAIAPIHandler) imagesEditsFromJSON(c *gin.Context) {
 	if imageModel == "" {
 		imageModel = defaultImagesToolModel
 	}
+	nameBudgetModel(c, imageModel)
 	if rejectUnsupportedImagesModel(c, imageModel) {
 		return
 	}

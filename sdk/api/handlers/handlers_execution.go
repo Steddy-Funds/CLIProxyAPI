@@ -266,6 +266,10 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 	if grant != nil {
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
+	ctx = coreauth.WithBudgetModel(ctx, originalRequestedModel)
+	if errBudget := h.AuthManager.AdmitPluginExecutor(ctx, executorPluginID); errBudget != nil {
+		return nil, nil, executionErrorMessage(errBudget)
+	}
 	execCtx, nestedTracker := withNestedExecutionTracker(coreusage.WithStream(ctx, false))
 	execCtx, measurementCollector := helps.WithPluginUsageMeasurementCollector(execCtx)
 	req, opts, lifecycle, interceptErr := h.preparePluginExecutorRequest(execCtx, entryProtocol, responseProtocol, modelName, originalRequestedModel, rawJSON, alt, false, execOptions)
