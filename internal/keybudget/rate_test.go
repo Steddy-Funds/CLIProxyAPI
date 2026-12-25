@@ -969,6 +969,31 @@ func TestANewLoginBetweenTheTwoBlocksHidesNoJump(t *testing.T) {
 	}
 }
 
+func TestATimeBeforeTheToldJumpLetsTheNextOneBeTold(t *testing.T) {
+	a := claude("a")
+	r := newRig(a)
+	r.poll()
+	r.blocks(10, 57, a)
+	fell := r.now
+	r.blocks(2, 28.5, a)
+	if len(r.told()) != 1 {
+		t.Fatalf("told %+v", r.told())
+	}
+	r.since = fell
+	r.poll()
+	r.blocks(2, 14.25, a)
+	if jump := r.book.Check("claude").Jump; !near(jump.ToUSD, 14.25, 0.01) || len(r.told()) != 2 {
+		t.Fatalf("jump %+v, told %+v", jump, r.told())
+	}
+}
+
+func TestALessonThatBeganAtTheMomentCounts(t *testing.T) {
+	lessons := []lesson{{From: monday.Add(-time.Second), USD: 1}, {From: monday, USD: 2}, {From: monday.Add(time.Second), USD: 3}}
+	if later := taughtFrom(monday, lessons); len(later) != 2 || later[0].USD != 2 {
+		t.Fatalf("later %+v", later)
+	}
+}
+
 func TestAJumpSeenOnlyWithALowerMarginSaysWhenItWas(t *testing.T) {
 	a, b := claude("a"), claude("b")
 	r := newRig(a, b)
