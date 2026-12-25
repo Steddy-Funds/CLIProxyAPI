@@ -24,7 +24,7 @@ type ChildKeyDenied struct {
 }
 
 func NewChildKeySpent(usedUSD, capUSD float64, runningCallsMayUseTheRest bool) *ChildKeyDenied {
-	message := fmt.Sprintf("Thread budget: this thread has used $%.2f of its $%.2f. It goes on when its budget is raised", usedUSD, capUSD)
+	message := fmt.Sprintf("Thread budget: this thread is stopped after $%.2f. It goes on when its budget is raised or its due date is moved.", usedUSD)
 	if runningCallsMayUseTheRest {
 		message = fmt.Sprintf("Thread budget: this thread has used $%.2f of its $%.2f, and its running calls may use the rest. It goes on when they are done, or when its budget is raised", usedUSD, capUSD)
 	}

@@ -12,7 +12,7 @@ import (
 )
 
 func TestAChildKeysRefusalOnEveryPath(t *testing.T) {
-	const spent = "Thread budget: this thread has used $20.13 of its $20.00. It goes on when its budget is raised"
+	const spent = "Thread budget: this thread is stopped after $20.13. It goes on when its budget is raised or its due date is moved."
 	for _, refusal := range []struct {
 		denied                           *ChildKeyDenied
 		status                           int

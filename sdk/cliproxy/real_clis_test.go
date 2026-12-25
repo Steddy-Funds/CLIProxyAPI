@@ -735,7 +735,7 @@ func TestRealClisStopAtASpentChildKey(t *testing.T) {
 				if refused := child().Get("refused").Int() - before.Get("refused").Int(); served || len(asked) != 1 || refused != int64(callsOfOneRun) {
 					t.Errorf("served %t, %d refusals, requests: %s", served, refused, strings.Join(requests, " | "))
 				}
-				if !strings.Contains(said, "Thread budget: this thread has used $") || !strings.Contains(said, fmt.Sprintf(" of its $%d.00", 24*callsOfOneRun)) {
+				if !strings.Contains(said, fmt.Sprintf("Thread budget: this thread is stopped after $%d.00. ", 24*callsOfOneRun)) {
 					t.Error("the client doesn't show why")
 				}
 				if noticed := r.budgets().Get(`keys.#(key=="` + parent + `").last_refused`).Raw; noticed != "[]" {
