@@ -31,6 +31,8 @@ const (
 )
 
 var (
+	ErrCorruptedEntry = errors.New("kvstore: corrupted entry")
+
 	boltKVBucket   = []byte("cpa_kv")
 	errStoreClosed = errors.New("kvstore: bolt store is not open")
 	errNoMutation  = errors.New("kvstore: no mutation")
@@ -48,10 +50,10 @@ func encodeEnvelope(value []byte, expiresAtUnixNano int64) []byte {
 
 func decodeEnvelope(raw []byte, nowUnixNano int64) (payload []byte, expiresAt int64, expired bool, err error) {
 	if len(raw) < envelopeHeaderSize {
-		return nil, 0, false, fmt.Errorf("kvstore: corrupted entry (len=%d)", len(raw))
+		return nil, 0, false, fmt.Errorf("%w (len=%d)", ErrCorruptedEntry, len(raw))
 	}
 	if raw[0] != envelopeVersionV1 {
-		return nil, 0, false, fmt.Errorf("kvstore: unsupported envelope version %d", raw[0])
+		return nil, 0, false, fmt.Errorf("%w: unsupported envelope version %d", ErrCorruptedEntry, raw[0])
 	}
 	exp := int64(binary.BigEndian.Uint64(raw[1:envelopeHeaderSize]))
 	if exp > 0 && nowUnixNano >= exp {

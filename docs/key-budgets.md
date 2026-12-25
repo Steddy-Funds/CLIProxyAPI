@@ -145,7 +145,7 @@ Realtime client secret too. Two different child keys in one request are `child_k
 | `child_key_spent` | 429 | what is used and the calls under way reach the cap |
 | `child_key_ended` | 401 | it was ended, or has expired |
 | `child_key_unknown` | 401 | the gateway doesn't know it, or its parent may no longer have children |
-| `child_key_not_allowed` | 403 | on `/v1/budgets/keys`, for a new Realtime client secret, and on `/v1/tunnel` |
+| `child_key_not_allowed` | 403 | on `/v1/budgets/keys`, for a new Realtime client secret, and on `/v1/tunnel` and `/v1/ws` |
 
 On an open websocket each turn is asked anew. A Realtime connection or call is asked after each
 response, and ends with the refusal once its child may not go on.

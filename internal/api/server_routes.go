@@ -678,7 +678,7 @@ func (s *Server) AttachWebsocketRoute(path string, handler http.Handler) {
 		c.Abort()
 	}
 
-	s.engine.GET(trimmed, conditionalAuth, finalHandler)
+	s.engine.GET(trimmed, conditionalAuth, budgets.RefuseChildKeys, finalHandler)
 }
 
 func refuseChildKeyOnTunnel(c *gin.Context, errAccess *sdkaccess.AuthError) {
