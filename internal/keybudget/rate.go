@@ -33,4 +33,3 @@ var _ Rates = NoRates{}
 func (NoRates) Observe([]LoginLevels, Ledger, time.Time)  {}
 func (NoRates) PerPercent(string, string) (float64, bool) { return 0, false }
 func (NoRates) Check(string) CheckState                   { return CheckState{} }
-

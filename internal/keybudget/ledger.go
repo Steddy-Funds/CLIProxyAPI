@@ -72,4 +72,3 @@ func (NoLedger) Add(EntryKey, Tokens)                     {}
 func (NoLedger) Sum(Filter, time.Time) Spend              { return Spend{} }
 func (NoLedger) Recent(string, string, time.Time) float64 { return 0 }
 func (NoLedger) Flush(context.Context) error              { return nil }
-
