@@ -149,7 +149,7 @@ too. Two different child keys in one request are `child_key_unknown`.
 | `child_key_not_allowed` | 403 | on `/v1/budgets` and what is under it, for a new Realtime client secret, and on `/v1/tunnel` and `/v1/ws` |
 
 `child_key_spent` says what the child has used, not its cap: "Thread budget: this thread is
-stopped after $12.00. It goes on when its budget is raised or its due date is moved." A client
+stopped after $12.00. It goes on when its budget is raised or its due date is moved". A client
 can stop a child at a due date by setting its cap to what is used. When only the calls under way
 take up the rest, it says both amounts, and that it goes on when they are done.
 
