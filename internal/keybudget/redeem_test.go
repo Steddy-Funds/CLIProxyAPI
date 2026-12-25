@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,8 +50,8 @@ func TestANitroKeyThatFindsNothingRedeemsOneReset(t *testing.T) {
 			t.Errorf("published %+v for the other login", login)
 		}
 	}
-	if got := b.redeemer.Redemptions(testNow); got != 1 {
-		t.Errorf("counts %d redemptions today, want 1", got)
+	if got, known := b.redeemer.Redemptions(testNow); got != 1 || !known {
+		t.Errorf("counts %d redemptions today, known %t, want 1", got, known)
 	}
 }
 
@@ -502,8 +503,8 @@ func TestARestartBetweenTheStoredAttemptAndTheCallSendsNothing(t *testing.T) {
 	b.poll()
 	b.refused()
 	b.wantRedeemed("the attempt was stored, and the call never left")
-	if got := b.redeemer.Redemptions(testNow); got != 1 {
-		t.Errorf("counts %d, want the stored attempt", got)
+	if got, known := b.redeemer.Redemptions(testNow); got != 1 || !known {
+		t.Errorf("counts %d, known %t, want the stored attempt", got, known)
 	}
 	b.at(testNow.Add(3 * time.Minute))
 	b.poll()
@@ -617,12 +618,9 @@ func TestAStoreThatFailsMeansNoRedemption(t *testing.T) {
 		b.poll()
 		b.refused()
 		b.wantRedeemed("a failing read")
-		defer func() {
-			if recover() == nil {
-				t.Error("redemptions nobody could read were counted")
-			}
-		}()
-		b.redeemer.Redemptions(testNow)
+		if got, known := b.redeemer.Redemptions(testNow); known {
+			t.Errorf("counts %d redemptions nobody could read", got)
+		}
 	})
 	t.Run("without one", func(t *testing.T) {
 		b := newRedeemBench(t)
@@ -632,6 +630,48 @@ func TestAStoreThatFailsMeansNoRedemption(t *testing.T) {
 		b.refused()
 		b.wantRedeemed("no store")
 	})
+}
+
+func TestAStoreThatCantBeReadIsLoggedOnceAndOnceWhenItsOver(t *testing.T) {
+	b := newRedeemBench(t)
+	var broken atomic.Bool
+	broken.Store(true)
+	b.stop()
+	b.kv.getErr = func(key string) error {
+		if broken.Load() && strings.Contains(key, redeemKey("")) {
+			return errors.New("the store is silent")
+		}
+		return nil
+	}
+	b.restart()
+	logged := func(when string, lost, back int) {
+		t.Helper()
+		text := b.logs.String()
+		if got := strings.Count(text, "earlier redemptions can't be read"); got != lost {
+			t.Errorf("%s: the trouble is logged %d times, want %d\n%s", when, got, lost, text)
+		}
+		if got := strings.Count(text, "earlier redemptions can be read again"); got != back {
+			t.Errorf("%s: its end is logged %d times, want %d\n%s", when, got, back, text)
+		}
+	}
+	for range 5 {
+		if _, known := b.redeemer.Redemptions(testNow); known {
+			t.Fatal("redemptions nobody could read are known")
+		}
+	}
+	logged("after five looks", 1, 0)
+	b.poll()
+	b.refused()
+	b.wantRedeemed("the store is silent")
+	logged("after a refusal", 1, 0)
+
+	broken.Store(false)
+	for range 5 {
+		if got, known := b.redeemer.Redemptions(testNow); got != 0 || !known {
+			t.Fatalf("counts %d, known %t once the store answers", got, known)
+		}
+	}
+	logged("once the store answers", 1, 1)
 }
 
 func TestTheAttemptIsOnDiskBeforeTheCall(t *testing.T) {
