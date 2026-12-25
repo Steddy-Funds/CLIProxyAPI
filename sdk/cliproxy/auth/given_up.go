@@ -62,18 +62,18 @@ func (m *Manager) givenUpSince(authID string) (givenUpReason, time.Time) {
 	return note.reason, note.since
 }
 
-func whyGivenUp(auth *Auth, now time.Time) givenUpReason {
+func whyGivenUp(auth *Auth, known givenUpNote, now time.Time) givenUpReason {
 	if reason := whyGivenUpNow(auth, now); reason != "" {
 		return reason
 	}
-	if !isAuthDisabled(auth) && isSignInStillNeeded(auth) {
+	if !isAuthDisabled(auth) && known.isSignInStillNeeded(auth) {
 		return signInNeeded
 	}
 	return ""
 }
 
-func isSignInStillNeeded(auth *Auth) bool {
-	return isLogin(auth) && grantInUse(auth) != "" && savedNote(auth).isAbout(signInNeeded, grantInUse(auth))
+func (n givenUpNote) isSignInStillNeeded(auth *Auth) bool {
+	return isLogin(auth) && grantInUse(auth) != "" && n.isAbout(signInNeeded, grantInUse(auth))
 }
 
 func isLogin(auth *Auth) bool {
@@ -122,26 +122,33 @@ func (m *Manager) noteResult(ctx context.Context, auth *Auth, served bool, now t
 
 func (m *Manager) noteGivingUpLocked(authID string, now time.Time) (note givenUpNote, isSaved bool) {
 	auth := m.auths[authID]
-	reason := whyGivenUp(auth, now)
-	if reason == "" && isSignInStillNeeded(auth) {
+	if auth == nil {
 		return givenUpNote{}, true
 	}
-	if reason == "" {
-		delete(m.givenUp, authID)
-		return givenUpNote{}, !hasSavedNote(auth)
-	}
-	note = givenUpNote{reason, now.UTC().Truncate(time.Second), grantInUse(auth)}
 	saved := savedNote(auth)
-	for _, known := range []givenUpNote{saved, m.givenUp[authID]} {
-		if known.isAbout(reason, note.grant) {
-			note.since = known.since
-		}
+	known, isKnown := m.givenUp[authID]
+	if !isKnown {
+		known = saved
+	}
+	reason := whyGivenUp(auth, known, now)
+	if reason == "" && known.isSignInStillNeeded(auth) {
+		return givenUpNote{}, true
+	}
+	if reason != "" {
+		note = givenUpNote{reason, now.UTC().Truncate(time.Second), grantInUse(auth)}
+	}
+	if known.isAbout(reason, note.grant) {
+		note.since = known.since
+	}
+	if note == (givenUpNote{}) && !hasSavedNote(auth) {
+		delete(m.givenUp, authID)
+		return givenUpNote{}, true
 	}
 	if m.givenUp == nil {
 		m.givenUp = map[string]givenUpNote{}
 	}
 	m.givenUp[authID] = note
-	return note, saved == note
+	return note, reason != "" && saved == note
 }
 
 func (m *Manager) rememberGivingUp(ctx context.Context, authID string, now time.Time) givenUpNote {
@@ -173,15 +180,15 @@ func (m *Manager) saveGivenUp(ctx context.Context, authID string) {
 		m.saveGivenUpOnce(saving, stop, authID, asked)
 		hadToMakeWay := saving.Err() != nil
 		stop()
-		if !hadToMakeWay {
+		if !hadToMakeWay || madeWay == savesAgainAfterMakingWay {
+			madeWay = 0
 			continue
 		}
+		madeWay++
 		time.Sleep(pauseAfterMakingWay)
-		if madeWay++; madeWay <= savesAgainAfterMakingWay {
-			m.mu.Lock()
-			m.askToSaveGivenUpLocked(authID, asked)
-			m.mu.Unlock()
-		}
+		m.mu.Lock()
+		m.askToSaveGivenUpLocked(authID, asked)
+		m.mu.Unlock()
 	}
 }
 
@@ -189,9 +196,7 @@ func (m *Manager) askToSaveGivenUpLocked(authID string, now time.Time) {
 	if m.askedToSaveGivenUp == nil {
 		m.askedToSaveGivenUp = map[string]time.Time{}
 	}
-	if now.After(m.askedToSaveGivenUp[authID]) {
-		m.askedToSaveGivenUp[authID] = now
-	}
+	m.askedToSaveGivenUp[authID] = now
 }
 
 func (m *Manager) takeAskedSave(authID string) (asked time.Time) {
@@ -282,9 +287,6 @@ func putNote(auth *Auth, note givenUpNote) {
 }
 
 func hasSavedNote(auth *Auth) bool {
-	if auth == nil {
-		return false
-	}
 	_, saved := auth.Metadata[givenUpKey]
 	return saved
 }
