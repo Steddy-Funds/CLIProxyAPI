@@ -76,11 +76,12 @@ type gatewayRefusal interface {
 }
 
 func WriteGatewayRefusal(w http.ResponseWriter, r *http.Request, err error) (body []byte, written bool) {
-	refusal, ok := errors.AsType[gatewayRefusal](err)
+	path := refusalPathOf(r)
+	refusal, ok := refusalOn(path, err)
 	if !ok {
 		return nil, false
 	}
-	answer := refusal.answer(refusalPathOf(r), time.Now())
+	answer := refusal.answer(path, time.Now())
 	header := w.Header()
 	header.Set("Content-Type", "application/json")
 	header.Set("X-Should-Retry", "false")
@@ -92,8 +93,18 @@ func WriteGatewayRefusal(w http.ResponseWriter, r *http.Request, err error) (bod
 	return answer.body, true
 }
 
-func GatewayRefusalFrame(err error) (frame []byte, refused bool) {
+func refusalOn(path refusalPath, err error) (gatewayRefusal, bool) {
 	if refusal, ok := errors.AsType[gatewayRefusal](err); ok {
+		return refusal, true
+	}
+	if noLogin, ok := errors.AsType[*NoLogin](err); ok && noLogin.usedUp && noLogin.toldWhen && path == codexPath {
+		return &usedUpOnCodex{noLogin}, true
+	}
+	return nil, false
+}
+
+func GatewayRefusalFrame(err error) (frame []byte, refused bool) {
+	if refusal, ok := refusalOn(codexPath, err); ok {
 		return refusal.websocketFrame(time.Now()), true
 	}
 	return nil, false
@@ -117,7 +128,11 @@ func (d *BudgetDenied) websocketFrame(now time.Time) []byte {
 }
 
 func (d *BudgetDenied) retryAfter(now time.Time) map[string]string {
-	return map[string]string{"Retry-After": strconv.FormatInt(d.retrySeconds(now), 10)}
+	return retryAfterHeader(d.retrySeconds(now))
+}
+
+func retryAfterHeader(seconds int64) map[string]string {
+	return map[string]string{"Retry-After": strconv.FormatInt(seconds, 10)}
 }
 
 func mustMarshal(value any) []byte {
@@ -129,7 +144,11 @@ func mustMarshal(value any) []byte {
 }
 
 func (d *BudgetDenied) retrySeconds(now time.Time) int64 {
-	wait := d.RetryAt.Sub(now)
+	return retrySecondsUntil(d.RetryAt, now)
+}
+
+func retrySecondsUntil(opens, now time.Time) int64 {
+	wait := opens.Sub(now)
 	return max(leastBudgetRetrySecond, int64((wait+time.Second-1)/time.Second))
 }
 

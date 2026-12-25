@@ -135,12 +135,16 @@ const (
 	aLoginIsUsedUp
 	aLoginIsSignedOut
 	aLoginFails
+	aLoginIsUsedUpWithNoTime
 )
 
 func (f *fakeProviders) refuses(w http.ResponseWriter, says int32, claude bool) bool {
 	switch says {
 	case aLoginIsUsedUp:
 		f.sayTheLimitIsUsedUp(w, claude)
+	case aLoginIsUsedUpWithNoTime:
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`)
 	case aLoginIsSignedOut:
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"Invalid authentication credentials"}}`)
