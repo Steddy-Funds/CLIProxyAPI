@@ -278,13 +278,13 @@ key and every login, with the login's email masked. Without the block the answer
 - `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
   dollars predicted within `hold-margin`. 9 of them have to pass. `failing_since` is set once
   that can't happen any more, so with the second bad one. `rate_jump` is set when a check that
-  had passed fails, and the last two blocks that are off from what their own login had learned
-  are off in the same direction by about the same factor: a percent's worth went from
-  `from_usd` to `to_usd`, both the average of the two. The change lies before `since`, when the
-  second of them closed. What a login learned before the last change that was told doesn't count
-  here, so a block of a login that has learned nothing since is no such sign, and neither is one
-  that shows use elsewhere. A login that meets a told change late can therefore make the check
-  fail while `rate_jump` is `null`. It stays until the check no longer fails.
+  had passed fails, and its last two bad blocks are off in the same direction by about the same
+  factor: a percent's worth went from `from_usd` to `to_usd`, both the average of the two. The
+  change lies before `since`, when the second of them closed. Each block is held against what
+  its own login has learned since the last change that was told, and counts here only when it is
+  off from that too. So a login that meets a told change late can make the check fail while
+  `rate_jump` is `null`. A block that shows use elsewhere is no such sign. It stays until the
+  check no longer fails.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
   login was used elsewhere. They teach no rate, and count in the check. A login's first block
   is measured against its own average, so steady use elsewhere shows only in the check.

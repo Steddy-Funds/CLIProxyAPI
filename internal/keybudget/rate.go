@@ -278,7 +278,7 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 			if result != nil && known && level.Window == Window7d {
 				block := result.judgedBy(rate, knownSinceTold)
 				if !block.Outside {
-					w.Learned[len(w.Learned)-1].IsNews = !block.within(margin) && block.isNews(margin)
+					w.Learned[len(w.Learned)-1].IsNews = block.isNews(margin)
 				}
 				p.Blocks = append(p.Blocks, block)
 				p.Blocks = slices.Clone(p.Blocks[max(0, len(p.Blocks)-checkBlocks):])
@@ -538,7 +538,7 @@ func (p *providerRates) seeJump(margin float64) (isNew bool) {
 }
 
 func (j judged) isNews(margin float64) bool {
-	return j.Known > 0 && !withinFactor(j.USD/j.Moved, j.Known, margin)
+	return j.Known > 0 && !j.within(margin) && !withinFactor(j.USD/j.Moved, j.Known, margin)
 }
 
 func jumpOf(blocks []judged, told time.Time, margin float64) (jump RateJump, seen bool) {
@@ -551,6 +551,7 @@ func jumpOf(blocks []judged, told time.Time, margin float64) (jump RateJump, see
 	if len(news) < 2 {
 		return RateJump{}, false
 	}
+	slices.SortStableFunc(news, func(a, b judged) int { return a.At.Compare(b.At) })
 	first, last := news[len(news)-2], news[len(news)-1]
 	if first.Outside || last.Outside {
 		return RateJump{}, false
@@ -559,14 +560,10 @@ func jumpOf(blocks []judged, told time.Time, margin float64) (jump RateJump, see
 		return RateJump{}, false
 	}
 	moved := first.Moved + last.Moved
-	jump = RateJump{FromUSD: (first.Known*first.Moved + last.Known*last.Moved) / moved, ToUSD: (first.USD + last.USD) / moved, Since: last.At}
-	if first.At.After(last.At) {
-		jump.Since = first.At
-	}
-	return jump, true
+	return RateJump{FromUSD: (first.Known*first.Moved + last.Known*last.Moved) / moved, ToUSD: (first.USD + last.USD) / moved, Since: last.At}, true
 }
 
-func withinFactor(a, b, margin float64) bool { return max(a/b, b/a) <= margin+1e-9 }
+func withinFactor(a, b, margin float64) bool { return a > 0 && b > 0 && max(a/b, b/a) <= margin+1e-9 }
 
 func jumpSeen(provider string, jump RateJump) Event {
 	return Event{
