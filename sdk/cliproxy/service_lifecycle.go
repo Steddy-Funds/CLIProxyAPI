@@ -142,7 +142,8 @@ func (s *Service) Run(ctx context.Context) error {
 	s.usageHistory = s.newUsageHistory()
 	s.keyBudgets = s.newKeyBudgets()
 	s.applyKeyBudgetsConfig(cfg)
-	serverOptions := append([]api.ServerOption{api.WithUsageHistory(s.usageHistory), api.WithKeyBudgets(s.keyBudgets)}, s.serverOptions...)
+	s.startKeyBudgetRates()
+	serverOptions := append([]api.ServerOption{api.WithUsageHistory(s.usageHistory), api.WithKeyBudgets(s.keyBudgets), api.WithKeyBudgetChanges(s.keyBudgetControl, s.keyBudgetFeed)}, s.serverOptions...)
 	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, serverOptions...)
 	s.syncPluginRuntimeConfig(ctx)
 	if homeEnabled {

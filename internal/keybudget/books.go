@@ -9,7 +9,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const potSavedEvery = time.Minute
+const (
+	potSavedEvery  = time.Minute
+	loadAgainAfter = time.Minute
+)
 
 func (g *Gate) provider(name string) *provider {
 	p := g.providers[name]
@@ -73,34 +76,38 @@ func meterPerListed(spend Spend) float64 {
 
 func (g *Gate) writeLocked(name string, now time.Time) *book {
 	g.mu.Lock()
-	policy, levels, version := g.policy, g.levels, g.version
+	policy, levels, rates, version := g.policy, g.levels, g.rates, g.version
 	p := g.provider(name)
-	loaded := p.loaded
+	loadNow := !p.loaded && !now.Before(p.loadAt)
 	g.mu.Unlock()
 	if !policy.enforces() {
 		return &book{at: now, version: version}
 	}
-	if !loaded {
-		g.loadPot(name, p)
+	if loadNow {
+		g.loadPot(policy, name, p, now)
 	}
 
 	g.mu.Lock()
 	ready := p.ready
-	base := time.Time{}
-	if p.pot != nil {
+	base, holdsAPot := time.Time{}, p.pot != nil
+	if holdsAPot {
 		base = p.pot.Base
 	}
 	g.mu.Unlock()
-	ready = ready || g.rates.Check(name).Ready
+	ready = ready || rates.Check(name).Ready
 
-	b := g.compute(policy, levels, name, now)
+	b := g.compute(policy, levels, rates, name, now)
 	b.version = version
 	b.enforcing = policy.Enforce == config.KeyBudgetEnforceOn || ready
-	next, earlierUseRead := now.Truncate(time.Hour).Add(-seenFor), g.earlierUseRead.Load()
+	next, merges := now.Truncate(time.Hour).Add(-seenFor), g.mergesOfEarlierUse()
 	if base.IsZero() || base.After(now) {
 		base = next
 	}
-	uses := g.usesOf(policy, b, name, base, next, now)
+	var uses []potUse
+	if countsForAPot := b.enforcing && (b.known || holdsAPot); countsForAPot {
+		uses = g.usesOf(policy, b, name, base, next, now)
+	}
+	mergedMeanwhile := g.mergesOfEarlierUse() != merges
 
 	g.mu.Lock()
 	if g.policy != policy {
@@ -108,13 +115,17 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 		return b
 	}
 	p.ready = ready
+	if b.enforcing && b.known && p.pot == nil {
+		p.pot = newPot(b.pace, uses, next, now)
+	}
+	if b.enforcing && p.pot != nil && (p.baselineAt != merges || mergedMeanwhile) {
+		p.pot.countFrom(uses, next)
+		p.baselineAt = merges
+	}
 	if b.enforcing && b.known {
-		if p.pot == nil {
-			p.pot = newPot(b.pace, uses, next, now)
-		}
-		if !earlierUseRead || p.countedTooEarly {
-			p.pot.countFrom(uses, next)
-			p.countedTooEarly = !earlierUseRead
+		if p.readLate != nil {
+			p.pot.goOnFrom(p.readLate, b.pace, now)
+			p.readLate = nil
 		}
 		g.settlePot(p, b, uses, name, next, now)
 	}
@@ -128,23 +139,37 @@ func (g *Gate) writeLocked(name string, now time.Time) *book {
 	return b
 }
 
-func (g *Gate) loadPot(name string, p *provider) {
+func (g *Gate) loadPot(policy *policy, name string, p *provider, now time.Time) {
 	var saved savedPot
 	found, err := g.store.Load(potKey(name), &saved)
-	if err != nil {
-		log.WithError(err).Warn("key budgets: the pot can't be read, so it starts full")
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.policy != policy {
+		return
+	}
+	if err != nil && p.loadAt.IsZero() {
+		log.WithError(err).Warn("key budgets: the pot can't be read, so it starts full")
+	}
+	if storeFailed := err != nil && !found; storeFailed {
+		p.loadAt = now.Add(loadAgainAfter)
+		return
+	}
 	p.loaded = true
-	if found && err == nil && saved.V == potVersion {
-		p.ready, p.pot, p.saved = saved.Ready, saved.Pot, saved
+	if !found || err != nil || saved.V != potVersion {
+		return
+	}
+	p.ready, p.saved = p.ready || saved.Ready, saved.copy()
+	if p.pot != nil {
+		p.readLate = saved.Pot
+	} else if p.pot = saved.Pot; p.pot != nil {
+		p.pot.countFromTheStart()
 	}
 }
 
-func (g *Gate) compute(policy *policy, levels []LoginLevels, name string, now time.Time) *book {
+func (g *Gate) compute(policy *policy, levels []LoginLevels, rates Rates, name string, now time.Time) *book {
 	b := &book{at: now, callUSD: map[string]float64{}}
 	allRead := true
+	var fresh []LoginLevels
 	for _, login := range levels {
 		if login.Provider != name {
 			continue
@@ -156,9 +181,10 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, name string, now ti
 		case now.Sub(login.ReadAt) > levelLife:
 			allRead = false
 		default:
-			b.logins = append(b.logins, readLogin(login, g.rates, now))
+			fresh = append(fresh, login)
 		}
 	}
+	b.logins = readLogins(fresh, rates, now)
 	b.known = slices.ContainsFunc(b.logins, func(l loginBook) bool { return l.week.known })
 	b.spent = allRead && len(b.logins) > 0 &&
 		!slices.ContainsFunc(b.logins, func(l loginBook) bool { return !l.spent() })
@@ -166,7 +192,38 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, name string, now ti
 		return b
 	}
 
-	today := dayOf(now, policy.zone)
+	b.guarantees = g.owedAt(policy, name, now, now)
+	b.short = placeHolds(b.logins, b.guarantees, policy.HoldMargin, policy.CushionPercent, now, policy.zone)
+	b.pace = evenPaceOf(b.logins, policy.BurstHours, now)
+	b.servable = slices.ContainsFunc(b.logins, loginBook.servesAKeyWithoutAGuarantee)
+	if !b.servable {
+		b.servableAt = g.firstResetThatOpensALogin(policy, fresh, rates, name, b.logins, now)
+	}
+	return b
+}
+
+func (g *Gate) firstResetThatOpensALogin(policy *policy, levels []LoginLevels, rates Rates, name string, logins []loginBook, now time.Time) time.Time {
+	var resets []time.Time
+	for _, login := range logins {
+		for _, w := range [...]window{login.week, login.short} {
+			if w.read && w.left < 100 {
+				resets = append(resets, w.resetsAt)
+			}
+		}
+	}
+	slices.SortFunc(resets, time.Time.Compare)
+	for _, at := range resets {
+		then := readLogins(levels, rates, at)
+		placeHolds(then, g.owedAt(policy, name, at, now), policy.HoldMargin, policy.CushionPercent, at, policy.zone)
+		if slices.ContainsFunc(then, loginBook.servesAKeyWithoutAGuarantee) {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
+func (g *Gate) owedAt(policy *policy, name string, at, now time.Time) (guarantees []owed) {
+	today := dayOf(at, policy.zone)
 	for _, key := range policy.Keys {
 		who := policy.standing(key.Name)
 		guarantee, ok := who.guarantee(name)
@@ -176,20 +233,15 @@ func (g *Gate) compute(policy *policy, levels []LoginLevels, name string, now ti
 		used := func(since time.Time) float64 {
 			return g.ledger.Sum(Filter{Key: who.name, Provider: name, Since: since}, now).USD
 		}
-		b.guarantees = append(b.guarantees, owed{
+		guarantees = append(guarantees, owed{
 			key: who.name, day: guarantee.USDPerDay, week: guarantee.USDPerWeek,
-			today: used(today), lastWeek: used(now.Add(-week)), usedSince: used,
+			today: used(today), lastWeek: used(at.Add(-week)), usedSince: used,
 		})
 	}
-	b.short = placeHolds(b.logins, b.guarantees, policy.HoldMargin, policy.CushionPercent, now, policy.zone)
-	b.pace = evenPaceOf(b.logins, policy.BurstHours, now)
-	return b
+	return guarantees
 }
 
 func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time.Time) []potUse {
-	if !b.enforcing || !b.known {
-		return nil
-	}
 	thisHour := now.Truncate(time.Hour)
 	var uses []potUse
 	for _, key := range policy.Keys {
@@ -226,18 +278,15 @@ func (g *Gate) usesOf(policy *policy, b *book, name string, base, next, now time
 	return uses
 }
 
-type ledgerThatLoads interface {
-	Loaded() (loaded bool, lost int)
+type ledgerThatReadsEarlierUse interface {
+	MergesOfEarlierUse() int64
 }
 
-func (g *Gate) noteEarlierUse() {
-	if g.earlierUseRead.Load() {
-		return
+func (g *Gate) mergesOfEarlierUse() int64 {
+	if book, reads := g.ledger.(ledgerThatReadsEarlierUse); reads {
+		return book.MergesOfEarlierUse()
 	}
-	if book, reads := g.ledger.(ledgerThatLoads); reads {
-		loaded, _ := book.Loaded()
-		g.earlierUseRead.Store(loaded)
-	}
+	return 0
 }
 
 func newPot(pace evenPace, uses []potUse, base, now time.Time) *pot {
@@ -251,6 +300,12 @@ func (p *pot) countFrom(uses []potUse, base time.Time) {
 	for i := range uses {
 		uses[i].sinceBase = uses[i].sinceNext
 		p.Seen[uses[i].who.name] = uses[i].sinceNext
+	}
+}
+
+func (p *pot) countFromTheStart() {
+	for key := range p.Seen {
+		p.Seen[key] = 0
 	}
 }
 
@@ -275,12 +330,12 @@ func (g *Gate) settlePot(p *provider, b *book, uses []potUse, name string, next,
 		p.pot.Base = next
 	}
 	p.pot.Seen = seen
-	p.pot.settle(p.left(), b.pace, now)
+	p.pot.settle(b.pace, now)
 }
 
 func (p *provider) toSave(now time.Time) (savedPot, bool) {
 	last := p.saved.Pot
-	if p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
+	if !p.loaded || p.readLate != nil || p.ready == p.saved.Ready && (p.pot == nil) == (last == nil) && (p.pot == nil ||
 		p.pot.Closed == last.Closed && p.pot.LowSince.Equal(last.LowSince) &&
 			p.pot.Base.Equal(last.Base) && maps.Equal(p.pot.Seen, last.Seen) &&
 			now.Sub(last.At) < potSavedEvery) {
@@ -291,13 +346,16 @@ func (p *provider) toSave(now time.Time) (savedPot, bool) {
 }
 
 func (p *provider) asSaved() savedPot {
-	saved := savedPot{V: potVersion, Ready: p.ready}
-	if p.pot != nil {
-		pot := *p.pot
+	return savedPot{V: potVersion, Ready: p.ready, Pot: p.pot}.copy()
+}
+
+func (s savedPot) copy() savedPot {
+	if s.Pot != nil {
+		pot := *s.Pot
 		pot.Seen = maps.Clone(pot.Seen)
-		saved.Pot = &pot
+		s.Pot = &pot
 	}
-	return saved
+	return s
 }
 
 func (g *Gate) bookBeyond(now time.Time) {
@@ -317,11 +375,9 @@ func (g *Gate) bookBeyond(now time.Time) {
 }
 
 func (g *Gate) notePool(b *book, name string, now time.Time) {
-	pool, need := 0.0, 0.0
+	pool, need, sized := 0.0, 0.0, b.known
 	for _, login := range b.logins {
-		if !login.week.known {
-			return
-		}
+		sized = sized && login.week.known
 		pool += 100 * login.week.rate
 	}
 	for _, guarantee := range b.guarantees {
@@ -331,7 +387,7 @@ func (g *Gate) notePool(b *book, name string, now time.Time) {
 			need += 7 * guarantee.day
 		}
 	}
-	if !b.known || need <= pool {
+	if !sized || need <= pool {
 		delete(g.overPool, name)
 	} else if g.overPool[name].IsZero() {
 		g.overPool[name] = now
@@ -357,15 +413,18 @@ func (g *Gate) refusedToday(now time.Time) {
 func (g *Gate) saveRefused(now time.Time) {
 	g.mu.Lock()
 	g.refusedToday(now)
-	day, loaded := g.refused.day, g.refused.loaded
+	day, loadNow := g.refused.day, !g.refused.loaded && !now.Before(g.refused.loadAt)
 	g.mu.Unlock()
-	if !loaded {
+	if loadNow {
 		var saved savedRefusals
-		if _, err := g.store.Load("refused:"+day, &saved); err != nil {
+		found, err := g.store.Load("refused:"+day, &saved)
+		g.mu.Lock()
+		if err != nil && g.refused.loadAt.IsZero() {
 			log.WithError(err).Warn("key budgets: today's refusals can't be read")
 		}
-		g.mu.Lock()
-		if g.refused.day == day && !g.refused.loaded {
+		if storeFailed := err != nil && !found; storeFailed {
+			g.refused.loadAt = now.Add(loadAgainAfter)
+		} else if g.refused.day == day && !g.refused.loaded {
 			for key, was := range saved.Keys {
 				counts := g.refused.byKey[key]
 				counts.Pace += was.Pace
@@ -379,6 +438,10 @@ func (g *Gate) saveRefused(now time.Time) {
 		g.mu.Unlock()
 	}
 	g.mu.Lock()
+	if !g.refused.loaded {
+		g.mu.Unlock()
+		return
+	}
 	dirty := g.refused.dirty
 	saved := savedRefusals{V: 1, Keys: maps.Clone(g.refused.byKey)}
 	day, g.refused.dirty = g.refused.day, false

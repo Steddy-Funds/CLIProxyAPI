@@ -25,9 +25,36 @@ type gateLedger struct {
 	panics bool
 
 	cacheReadsCountHalf bool
+
+	merges        int64
+	beforeNextSum func()
 }
 
-func (l *gateLedger) Sum(f Filter, _ time.Time) Spend {
+func (l *gateLedger) MergesOfEarlierUse() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.merges
+}
+
+func (l *gateLedger) mergeEarlierUse(key, provider string, usd float64, at time.Time) {
+	l.spend(key, provider, usd, at)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.merges++
+}
+
+func (l *gateLedger) Sum(f Filter, now time.Time) Spend {
+	l.mu.Lock()
+	first := l.beforeNextSum
+	l.beforeNextSum = nil
+	l.mu.Unlock()
+	if first != nil {
+		first()
+	}
+	return l.sum(f, now)
+}
+
+func (l *gateLedger) sum(f Filter, _ time.Time) Spend {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.panics {
@@ -202,6 +229,7 @@ type gateBench struct {
 
 	mu       sync.Mutex
 	disabled map[string]bool
+	brokenBy any
 	gate     *Gate
 }
 
@@ -223,7 +251,13 @@ func (b *gateBench) restart() *gateBench {
 	enabled := func(authID string) bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		if b.brokenBy != nil {
+			panic(b.brokenBy)
+		}
 		return !b.disabled[authID]
+	}
+	if earlierUseIsReadAtOnce := len(b.ledger.uses) > 0; earlierUseIsReadAtOnce {
+		b.ledger.merges++
 	}
 	b.gate = NewGate(&b.block, Deps{Enabled: enabled}, Neighbours{Ledger: b.ledger, Rates: b.rates, Store: b.store, Feed: b.feed})
 	b.gate.SetControls(b.controls)

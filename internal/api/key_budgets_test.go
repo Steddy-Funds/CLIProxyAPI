@@ -30,6 +30,11 @@ const (
 
 func budgetServer(t *testing.T, withBlock bool) *Server {
 	t.Helper()
+	return budgetServerWith(t, withBlock, &proxyconfig.Config{})
+}
+
+func budgetServerWith(t *testing.T, withBlock bool, cfg *proxyconfig.Config, opts ...ServerOption) *Server {
+	t.Helper()
 	names := filepath.Join(t.TempDir(), "key-names.json")
 	hash := func(key string) string {
 		sum := sha256.Sum256([]byte(key))
@@ -51,8 +56,8 @@ func budgetServer(t *testing.T, withBlock bool) *Server {
 		counting.Apply(&block)
 	}
 	t.Cleanup(func() { counting.Shutdown(context.Background()) })
-	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{productKey, managerKey}}, WebsocketAuth: true}
-	server := newTestServerWithConfig(t, cfg, WithKeyBudgets(counting))
+	cfg.SDKConfig, cfg.WebsocketAuth = sdkconfig.SDKConfig{APIKeys: []string{productKey, managerKey}}, true
+	server := newTestServerWithConfig(t, cfg, append(opts, WithKeyBudgets(counting))...)
 	server.AttachWebsocketRoute("/v1/ws", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	return server
 }
@@ -66,7 +71,7 @@ func answerTo(server *Server, method, path, key string) *httptest.ResponseRecord
 	return recorder
 }
 
-func TestControlKeyMayCallNothingButItsEndpoint(t *testing.T) {
+func TestControlKeyMayCallNothingButItsEndpoints(t *testing.T) {
 	server := budgetServer(t, true)
 	parameter := regexp.MustCompile(`[:*][a-z_A-Z]+`)
 	var open []string
@@ -85,7 +90,11 @@ func TestControlKeyMayCallNothingButItsEndpoint(t *testing.T) {
 		"GET /", "GET /anthropic/callback", "GET /antigravity/callback", "GET /callback", "GET /codex/callback",
 		"GET /devin/callback", "GET /google-ultra/callback", "GET /healthz", "GET /management.html", "HEAD /healthz",
 	}
-	if want := append(pagesThatTakeNoClientKey, "GET "+budgets.Path); refused == 0 || !slices.Equal(open, sorted(want)) {
+	itsEndpoints := []string{
+		"GET " + budgets.Path, "GET " + budgets.Path + "/events", "GET " + budgets.Path + "/forecast",
+		"POST " + budgets.Path + "/changes",
+	}
+	if want := append(pagesThatTakeNoClientKey, itsEndpoints...); refused == 0 || !slices.Equal(open, sorted(want)) {
 		t.Errorf("%d refused, not refused:\n%s", refused, strings.Join(open, "\n"))
 	}
 }

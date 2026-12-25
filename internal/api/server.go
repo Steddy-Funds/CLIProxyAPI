@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/budgets"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/managementv8"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
@@ -62,7 +63,8 @@ type Server struct {
 	museCodeHandler  *musecode.Handler
 	tunnelHub        *wstunnel.Hub
 
-	keyBudgets *keybudget.Budgets
+	keyBudgets       *keybudget.Budgets
+	keyBudgetChanges *budgets.Changes
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex
@@ -177,6 +179,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		handlers:                     handlers.NewBaseAPIHandlers(effectiveSDKConfig(cfg), authManager),
 		tunnelHub:                    wstunnel.NewHub(wstunnel.Options{}),
 		keyBudgets:                   optionState.keyBudgets,
+		keyBudgetChanges:             budgets.NewChanges(optionState.keyBudgetControl, optionState.keyBudgetFeed),
 		cfg:                          cfg,
 		accessManager:                accessManager,
 		configFilePath:               configFilePath,

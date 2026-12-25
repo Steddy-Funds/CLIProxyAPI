@@ -17,7 +17,10 @@ const (
 	valueVersion = 1
 )
 
-var errNoKVStore = errors.New("the kv store is off")
+var (
+	errNoKVStore       = errors.New("the kv store is off")
+	errUnreadableValue = errors.New("decode value")
+)
 
 type storedValue struct {
 	Version int             `json:"v"`
@@ -173,13 +176,13 @@ func encodeValue(value any) ([]byte, error) {
 func decodeValue(encoded []byte, into any) error {
 	var stored storedValue
 	if err := json.Unmarshal(encoded, &stored); err != nil {
-		return fmt.Errorf("decode value: %w", err)
+		return fmt.Errorf("%w: %w", errUnreadableValue, err)
 	}
 	if stored.Version != valueVersion {
-		return fmt.Errorf("value has version %d", stored.Version)
+		return fmt.Errorf("%w: it has version %d", errUnreadableValue, stored.Version)
 	}
 	if err := json.Unmarshal(stored.Value, into); err != nil {
-		return fmt.Errorf("decode value: %w", err)
+		return fmt.Errorf("%w: %w", errUnreadableValue, err)
 	}
 	return nil
 }

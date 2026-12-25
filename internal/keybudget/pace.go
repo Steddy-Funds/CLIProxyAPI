@@ -41,6 +41,8 @@ type pot struct {
 	LowSince time.Time          `json:"low_since"`
 	Base     time.Time          `json:"base"`
 	Seen     map[string]float64 `json:"seen"`
+
+	paid float64
 }
 
 const potVersion = 1
@@ -56,21 +58,32 @@ func (p *pot) fill(pace evenPace, now time.Time) {
 func (p *pot) pay(usd float64) (beyond float64) {
 	paid := min(usd, p.USD)
 	p.USD -= paid
+	p.paid += paid
 	return usd - paid
 }
 
-func (p *pot) settle(left float64, pace evenPace, now time.Time) {
-	if left <= 0 {
+func (p *pot) goOnFrom(saved *pot, pace evenPace, now time.Time) {
+	p.fill(pace, now)
+	filled := pace.usdPerHour * hours(max(0, now.Sub(saved.At)))
+	p.USD = min(p.USD, max(0, saved.USD+filled-p.paid))
+	p.Closed = p.Closed || saved.Closed
+	if !saved.LowSince.IsZero() {
+		p.LowSince = saved.LowSince
+	}
+}
+
+func (p *pot) settle(pace evenPace, now time.Time) {
+	if p.USD <= 0 {
 		p.Closed = true
-	} else if left >= pace.opensUSD {
+	} else if p.USD >= pace.opensUSD {
 		p.Closed = false
 	}
 	switch {
-	case left < pace.usdPerHour*potLowHours && left < pace.capUSD:
+	case p.USD < pace.usdPerHour*potLowHours && p.USD < pace.capUSD:
 		if p.LowSince.IsZero() {
 			p.LowSince = now
 		}
-	case left > pace.usdPerHour*potFineHours || left >= pace.capUSD:
+	case p.USD > pace.usdPerHour*potFineHours || p.USD >= pace.capUSD:
 		p.LowSince = time.Time{}
 	}
 }

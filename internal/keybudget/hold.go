@@ -11,6 +11,7 @@ const (
 	levelLife    = time.Hour
 	cushionFades = 24 * time.Hour
 	crumbUSD     = 1e-6
+	noGuarantee  = -1
 )
 
 type owed struct {
@@ -130,6 +131,13 @@ func readLogin(login LoginLevels, rates Rates, now time.Time) loginBook {
 	return book
 }
 
+func readLogins(levels []LoginLevels, rates Rates, now time.Time) (logins []loginBook) {
+	for _, login := range levels {
+		logins = append(logins, readLogin(login, rates, now))
+	}
+	return logins
+}
+
 func placeHolds(logins []loginBook, guarantees []owed, margin, cushion float64, now time.Time, zone *time.Location) []float64 {
 	order := make([]*loginBook, 0, len(logins))
 	for i := range logins {
@@ -196,6 +204,11 @@ func (w window) freesUpAt(now time.Time, zone *time.Location) time.Time {
 		return nextDay
 	}
 	return w.resetsAt
+}
+
+func (l loginBook) servesAKeyWithoutAGuarantee() bool {
+	_, held := l.withholds(noGuarantee)
+	return l.week.read && !l.spent() && !held
 }
 
 func (l loginBook) withholds(place int) (window, bool) {

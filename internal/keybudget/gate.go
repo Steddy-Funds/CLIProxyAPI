@@ -32,7 +32,6 @@ const (
 type Gate struct {
 	enabled  func(authID string) bool
 	ledger   Ledger
-	rates    Rates
 	store    Store
 	controls Controls
 	feed     Feed
@@ -40,11 +39,11 @@ type Gate struct {
 	writing       sync.Mutex
 	spareOneByOne sync.Mutex
 
-	earlierUseRead atomic.Bool
-	refills        atomic.Pointer[Redeemer]
+	refills atomic.Pointer[Redeemer]
 
 	mu        sync.Mutex
 	policy    *policy
+	rates     Rates
 	levels    []LoginLevels
 	version   uint64
 	providers map[string]*provider
@@ -68,9 +67,11 @@ type provider struct {
 	pot    *pot
 	ready  bool
 	loaded bool
+	loadAt time.Time
 	saved  savedPot
 
-	countedTooEarly bool
+	readLate   *pot
+	baselineAt int64
 
 	reserved int64
 	inside   map[string]int64
@@ -86,6 +87,8 @@ type book struct {
 	enforcing  bool
 	known      bool
 	spent      bool
+	servable   bool
+	servableAt time.Time
 	logins     []loginBook
 	guarantees []owed
 	short      []float64
@@ -108,6 +111,7 @@ type savedPot struct {
 type refusals struct {
 	day    string
 	loaded bool
+	loadAt time.Time
 	dirty  bool
 	byKey  map[string]Refused
 }
@@ -122,8 +126,6 @@ func NewGate(block *config.KeyBudgetsConfig, deps Deps, parts Neighbours) *Gate 
 	if g.enabled == nil {
 		g.enabled = func(string) bool { return true }
 	}
-	_, reads := g.ledger.(ledgerThatLoads)
-	g.earlierUseRead.Store(!reads)
 	g.SetConfig(block)
 	return g
 }
@@ -133,6 +135,13 @@ func (g *Gate) SetControls(controls Controls) {
 }
 
 func (g *Gate) RefillWith(redeemer *Redeemer) { g.refills.Store(redeemer) }
+
+func (g *Gate) SetRates(rates Rates) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.rates = Neighbours{Rates: rates}.OrNone().Rates
+	g.version++
+}
 
 func (g *Gate) SetConfig(block *config.KeyBudgetsConfig) {
 	var next *policy
@@ -151,8 +160,10 @@ func (g *Gate) SetConfig(block *config.KeyBudgetsConfig) {
 		dropped = map[string]savedPot{}
 		for name, p := range g.providers {
 			if p.pot != nil {
-				p.pot, p.saved = nil, savedPot{V: potVersion, Ready: p.ready}
-				dropped[name] = p.saved
+				p.pot, p.readLate, p.saved = nil, nil, savedPot{V: potVersion, Ready: p.ready}
+				if p.loaded {
+					dropped[name] = p.saved
+				}
 			}
 		}
 	}
@@ -189,7 +200,7 @@ func (g *Gate) Run(ctx context.Context) {
 func (g *Gate) Refresh(now time.Time) {
 	defer func() {
 		if err := recover(); err != nil {
-			log.WithField("panic", err).Error("key budgets: refresh failed")
+			log.WithField("panic", panicWithoutItsValue(err)).Error("key budgets: refresh failed")
 		}
 	}()
 	g.mu.Lock()
@@ -203,7 +214,6 @@ func (g *Gate) Refresh(now time.Time) {
 	}
 	g.mu.Unlock()
 	if enforces {
-		g.noteEarlierUse()
 		for name := range names {
 			g.write(name, now)
 		}
@@ -219,7 +229,7 @@ func (g *Gate) SaveBeforeShutdown(now time.Time) {
 	unsaved := map[string]savedPot{}
 	g.mu.Lock()
 	for name, p := range g.providers {
-		if p.pot != nil {
+		if p.pot != nil && p.loaded && p.readLate == nil {
 			p.saved = p.asSaved()
 			unsaved[name] = p.saved
 		}
@@ -230,8 +240,10 @@ func (g *Gate) SaveBeforeShutdown(now time.Time) {
 	}
 }
 
-func (p *policy) enforces() bool {
-	return p != nil && p.Enforce != config.KeyBudgetEnforceOff
+func (p *policy) enforces() bool { return p != nil && enforces(&p.KeyBudgetsConfig) }
+
+func enforces(block *config.KeyBudgetsConfig) bool {
+	return block != nil && block.Enforce != config.KeyBudgetEnforceOff
 }
 
 func providerName(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
@@ -302,7 +314,7 @@ func (s standing) modeNow(controls Controls, now time.Time) string {
 
 func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.View, denied *auth.BudgetDenied) {
 	if key == "" {
-		key = OtherKey
+		return auth.View{}, nil
 	}
 	g.mu.Lock()
 	policy := g.policy
@@ -327,7 +339,7 @@ func (g *Gate) Admit(key string, providers []string, now time.Time) (view auth.V
 
 	defer func() {
 		if err := recover(); err != nil {
-			log.WithField("panic", err).Error("key budgets: admission failed")
+			log.WithField("panic", panicWithoutItsValue(err)).Error("key budgets: admission failed")
 			view, denied = auth.View{}, nil
 			if who.mode == config.KeyBudgetModeSpare {
 				denied = refusalOf(who, names[0], auth.BudgetReasonSpare, now.Add(time.Hour), now)
@@ -532,7 +544,7 @@ func (g *Gate) Enforcing(name string, now time.Time) bool {
 func (g *Gate) bookSays(name string, now time.Time, says func(*book) bool) (yes bool) {
 	defer func() {
 		if err := recover(); err != nil {
-			log.WithField("panic", err).Error("key budgets: the provider's book can't be read")
+			log.WithField("panic", panicWithoutItsValue(err)).Error("key budgets: the provider's book can't be read")
 			yes = false
 		}
 	}()
@@ -561,16 +573,16 @@ func (p *provider) state(b *book, now time.Time) PotState {
 		return PotState{}
 	}
 	return PotState{
-		Known: true, USD: max(0, p.left()), CapUSD: b.pace.capUSD,
+		Known: true, Servable: b.servable, USD: max(0, p.left()), CapUSD: b.pace.capUSD,
 		PaceUSDPerHour: b.pace.usdPerHour, LimitedUSDLastHour: b.lastHour,
-		OpensAt: p.pot.opensAt(p.left(), b.pace, now), LowSince: p.pot.LowSince,
+		OpensAt: p.pot.opensAt(p.left(), b.pace, now), LowSince: p.pot.LowSince, ServableAt: b.servableAt,
 	}
 }
 
 func (g *Gate) report(who standing, names []string, err error, now time.Time) {
 	defer func() {
 		if panicked := recover(); panicked != nil {
-			log.WithField("panic", panicked).Error("key budgets: report failed")
+			log.WithField("panic", panicWithoutItsValue(panicked)).Error("key budgets: report failed")
 		}
 	}()
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

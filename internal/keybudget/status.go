@@ -97,6 +97,7 @@ type ErrorCheck struct {
 	Margin           float64    `json:"margin"`
 	MarginThatPasses *float64   `json:"margin_that_passes"`
 	FailingSince     *time.Time `json:"failing_since"`
+	OutsideUse       int        `json:"outside_use"`
 }
 
 type Pot struct {
@@ -111,11 +112,11 @@ type Spare struct {
 	Since          *time.Time `json:"since"`
 	LastClosedAt   *time.Time `json:"last_closed_at"`
 	ClosedReason   *string    `json:"closed_reason"`
-	USDNow         float64    `json:"usd_now"`
-	USDExpected    float64    `json:"usd_expected"`
+	USDNow         *float64   `json:"usd_now"`
+	USDExpected    *float64   `json:"usd_expected"`
 	ExpectedUntil  *time.Time `json:"expected_until"`
-	OpensAtUSD     float64    `json:"opens_at_usd"`
-	ClosesAtUSD    float64    `json:"closes_at_usd"`
+	OpensAtUSD     *float64   `json:"opens_at_usd"`
+	ClosesAtUSD    *float64   `json:"closes_at_usd"`
 	EarliestOpenAt *time.Time `json:"earliest_open_at"`
 }
 
@@ -131,6 +132,7 @@ type LoginStatus struct {
 	FreeResetExpiresAt *time.Time `json:"free_reset_expires_at"`
 	USDPerPercent      *float64   `json:"usd_per_percent"`
 	RedeemBlocked      *string    `json:"redeem_blocked"`
+	OutsideUse         *int       `json:"outside_use"`
 }
 
 type KeyStatus struct {

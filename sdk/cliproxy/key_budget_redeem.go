@@ -37,6 +37,7 @@ func (s *Service) keyBudgetRedeemDeps(budgets *keybudget.Budgets) keybudget.Rede
 		},
 		Publish: func(levels []keybudget.LoginLevels) {
 			budgets.SetLevels(levels)
+			s.keyBudgetRates.Learn(levels)
 			s.keyBudgetGate.SetLevels(levels)
 		},
 	}

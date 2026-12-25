@@ -1,6 +1,7 @@
 package keybudget
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -176,6 +177,16 @@ func (r *plainRule) mayNotUse(login plainLogin, key int) bool {
 	return stop > 0 && login.left <= stop || login.left <= 0 && slices.Contains(login.owedBy[:rank], true)
 }
 
+func (r *plainRule) someLoginIsOpenToAll() (open, tooCloseToTell bool) {
+	const nobody = -1
+	for _, login := range r.logins {
+		stop := r.stopsAt(login, nobody)
+		tooCloseToTell = tooCloseToTell || stop > 0 && math.Abs(login.left-stop) < 1e-6
+		open = open || login.left > 0 && !r.mayNotUse(login, nobody)
+	}
+	return open, tooCloseToTell
+}
+
 func (r *plainRule) refusedOutright(key int) string {
 	daily, weekly := r.promised(key)
 	insideItsGuarantee := slices.Contains(r.guaranteed, key) && r.usedToday(key) < daily &&
@@ -277,6 +288,12 @@ func TestEveryDecisionMatchesThePlainRule(t *testing.T) {
 	for seed := range ruleCases(t) {
 		rng := rand.New(rand.NewPCG(uint64(seed), 7))
 		rule, bench := randomRule(t, rng, zone)
+		if want, tooClose := rule.someLoginIsOpenToAll(); !tooClose {
+			if got := bench.gate.Pot("claude", rule.now).Servable; got != want {
+				t.Fatalf("case %d: servable %v, the rule says %v\n%+v", seed, got, want, rule)
+			}
+			outcomes[fmt.Sprintf("servable %v", want)]++
+		}
 		for i, key := range append(slices.Clone(rule.keys), config.KeyBudgetKey{Name: "stranger", Mode: "free"}) {
 			if i == len(rule.keys) {
 				rule.keys = append(rule.keys, key)
@@ -308,7 +325,7 @@ func TestEveryDecisionMatchesThePlainRule(t *testing.T) {
 			}
 		}
 	}
-	for _, outcome := range []string{"refused ", "refused pace", "refused spare", "refused hold", "held"} {
+	for _, outcome := range []string{"refused ", "refused pace", "refused spare", "refused hold", "held", "servable true", "servable false"} {
 		if outcomes[outcome] < ruleCases(t)/50 {
 			t.Errorf("the cases barely reach %q: %v", outcome, outcomes)
 		}

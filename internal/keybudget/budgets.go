@@ -238,7 +238,11 @@ func (b *Budgets) Settle(principal string, header http.Header, frame []byte) (se
 			settled = Settled{}
 		}
 	}()
-	name := b.names.Load().Of(principal)
+	names := b.names.Load()
+	if names == nil {
+		return Settled{}
+	}
+	name := names.Of(principal)
 	key, listed := current.keys[name]
 	if !listed {
 		return Settled{Key: name}
