@@ -224,6 +224,7 @@ func (h *Handler) Handle(c *gin.Context) {
 	if errPayload == nil {
 		upstreamBody, upstreamContentType, model, errPayload = applyClientSecretCallSession(upstreamBody, upstreamContentType, model, clientSecretSession(c))
 	}
+	askedModel := model
 	if errPayload == nil {
 		upstreamBody, model, errPayload = rewriteCallRequestModel(upstreamBody, upstreamContentType, model)
 	}
@@ -245,6 +246,8 @@ func (h *Handler) Handle(c *gin.Context) {
 		OriginalRequest: body,
 	}
 	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionOpts.Headers, body, nil)
+	ctx = auth.WithBudgetModel(ctx, askedModel)
+	askedModel, _ = auth.BudgetModelFromContext(ctx)
 	selection, selected, errSelect := h.selectOAuth(ctx, model, selectionOpts)
 	if errSelect != nil {
 		writeSelectionError(c, errSelect)
@@ -456,6 +459,7 @@ func (h *Handler) Handle(c *gin.Context) {
 			session := liveSession{
 				authID:          selected.ID,
 				model:           model,
+				askedModel:      askedModel,
 				media:           mediaSession,
 				usage:           responses,
 				sessionID:       clientMeta.SessionID,

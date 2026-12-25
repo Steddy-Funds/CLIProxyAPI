@@ -179,6 +179,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	if grant != nil {
 		ctx = grant.usageContext(ctx, originalRequestedModel)
 	}
+	ctx = coreauth.WithBudgetModel(ctx, originalRequestedModel)
 	if errBudget := h.AuthManager.AdmitPluginExecutor(ctx, executorPluginID); errBudget != nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- executionErrorMessage(errBudget)

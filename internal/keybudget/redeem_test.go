@@ -727,7 +727,7 @@ func TestFiftyCallersOfTwoNitroKeysRedeemOnce(t *testing.T) {
 		callers.Go(func() {
 			key := []string{"sprint", "second"}[caller%2]
 			<-start
-			gate.report(standing{name: key, mode: config.KeyBudgetModeNitro}, []string{"claude"}, noLoginLeft, testNow)
+			gate.report(standing{name: key, mode: config.KeyBudgetModeNitro}, "made-up", []string{"claude"}, noLoginLeft, testNow)
 		})
 	}
 	close(start)

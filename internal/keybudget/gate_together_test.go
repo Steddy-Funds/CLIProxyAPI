@@ -36,7 +36,7 @@ func servedTogether(bench *gateBench, key string, provider func(caller int) stri
 	for caller := range fiftyCallers {
 		all.Go(func() {
 			<-start
-			if view, denied := bench.gate.Admit(key, []string{provider(caller)}, gateNoon); denied == nil {
+			if view, denied := bench.gate.Admit(key, "made-up", []string{provider(caller)}, gateNoon); denied == nil {
 				mu.Lock()
 				served = append(served, view)
 				mu.Unlock()
@@ -229,10 +229,10 @@ func TestAnEmptyLoginThatIsStillOwedRefusesWithAHoldUntilItsReset(t *testing.T) 
 	empty := halfUsed("a", "claude")
 	empty.used = 100
 	bench.read(gateNoon, empty)
-	if _, denied := bench.gate.Admit("swarm", []string{"claude"}, gateNoon); denied == nil || denied.Reason != auth.BudgetReasonHold || !denied.RetryAt.Equal(empty.resets) {
+	if _, denied := bench.gate.Admit("swarm", "made-up", []string{"claude"}, gateNoon); denied == nil || denied.Reason != auth.BudgetReasonHold || !denied.RetryAt.Equal(empty.resets) {
 		t.Errorf("a limited key: %+v", denied)
 	}
-	view, _ := bench.gate.Admit("visitor", []string{"claude"}, gateNoon)
+	view, _ := bench.gate.Admit("visitor", "made-up", []string{"claude"}, gateNoon)
 	if held := view.Withheld["a"]; held == nil || held.Reason != auth.BudgetReasonHold || !held.RetryAt.Equal(empty.resets) {
 		t.Errorf("a key without a guarantee: %+v", held)
 	}
@@ -257,7 +257,7 @@ func TestALoginsEmailNeverLeavesTheGate(t *testing.T) {
 
 	var shown bytes.Buffer
 	for _, key := range []string{"me", "swarm", "visitor", "long"} {
-		view, denied := bench.gate.Admit(key, []string{"claude"}, gateNoon)
+		view, denied := bench.gate.Admit(key, "made-up", []string{"claude"}, gateNoon)
 		for _, held := range view.Withheld {
 			denied = held
 		}
@@ -625,7 +625,7 @@ func TestAStoreThatFailsNeitherRefusesALimitedKeyNorLiftsThePace(t *testing.T) {
 		t.Errorf("%d calls were served, and then %q; %d fit the pot", served, reason, fit)
 	}
 
-	_, denied := bench.gate.Admit("swarm", []string{"claude"}, gateNoon)
+	_, denied := bench.gate.Admit("swarm", "made-up", []string{"claude"}, gateNoon)
 	if denied == nil || denied.RetryAt.IsZero() {
 		t.Fatalf("refused without a time: %+v", denied)
 	}

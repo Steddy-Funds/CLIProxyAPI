@@ -476,7 +476,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if !routed {
 		steps = stepsOf(providers, req.Model)
 	}
-	ctx, budget, err := m.admitStepsToBudget(ctx, steps, opts)
+	ctx, budget, err := m.admitRequestToBudget(ctx, steps, req, opts)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -799,7 +799,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if !routed {
 		steps = stepsOf(providers, req.Model)
 	}
-	ctx, budget, err := m.admitStepsToBudget(ctx, steps, opts)
+	ctx, budget, err := m.admitRequestToBudget(ctx, steps, req, opts)
 	if err != nil {
 		return nil, err
 	}

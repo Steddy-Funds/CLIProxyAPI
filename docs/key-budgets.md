@@ -215,6 +215,11 @@ key and every login, with the login's email masked. Without the block the answer
   held and what the logins fall short of.
 - `keys[].refused`: today's refusals by reason. `empty` counts the calls that
   found every login used up.
+- `keys[].last_refused`: the budget's latest refusal of each provider and model in the last
+  hour, newest first and at most 50. `model` is the name the client asked for, `reason` is
+  `pace`, `hold` or `spare`, and `retry_at` is when it opens again. A call that a route served
+  elsewhere isn't in it. It is empty after a restart. With `enforce: off` it is `null`, except
+  for a `spare` key.
 - `providers[].enforcing`, `pace_usd_per_hour`, and `pot` with its dollars, its most, when it
   opens again (`opens_at`) and since when it has been under two hours of pace (`low_since`).
 - `providers[].logins[]`: `held_percent` and `cushion_percent`. `redeem_blocked` says why a

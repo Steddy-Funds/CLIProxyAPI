@@ -35,6 +35,7 @@ type managerBudget struct {
 	holds     []string
 	panics    bool
 	asked     [][]string
+	models    []string
 
 	open     sync.WaitGroup
 	admitted atomic.Int64
@@ -45,10 +46,11 @@ func budgetDenial(provider string) *BudgetDenied {
 	return &BudgetDenied{Key: "swarm", Provider: provider, Reason: BudgetReasonPace, RetryAt: time.Now().Add(time.Hour)}
 }
 
-func (b *managerBudget) Admit(_ string, providers []string, _ time.Time) (View, *BudgetDenied) {
+func (b *managerBudget) Admit(_, askedModel string, providers []string, _ time.Time) (View, *BudgetDenied) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.asked = append(b.asked, providers)
+	b.models = append(b.models, askedModel)
 	if b.panics {
 		panic("the budget is broken")
 	}
@@ -428,6 +430,54 @@ func TestAntigravityCreditsObeyTheBudget(t *testing.T) {
 	}
 	if got := found("credits-a", "credits-b"); len(got) != 0 {
 		t.Errorf("both withheld: %v", got)
+	}
+}
+
+func TestTheBudgetHearsTheModelTheClientAskedFor(t *testing.T) {
+	const asked, routedTo = "as-the-client-wrote-it", "a-model-of-the-route"
+	r, budget := newBudgetTest(t, asked, budgetModel)
+	const outermost = "what-the-client-asked-first"
+	ctx := context.Background()
+	outer := WithBudgetModel(ctx, outermost)
+	req := cliproxyexecutor.Request{Model: routedTo}
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: asked}}
+	budget.whole = true
+	for _, call := range []struct {
+		name, want string
+		call       func() error
+	}{
+		{"execute", asked, func() error { _, err := r.manager.Execute(ctx, []string{"claude"}, req, opts); return err }},
+		{"stream", asked, func() error { _, err := r.manager.ExecuteStream(ctx, []string{"claude"}, req, opts); return err }},
+		{"execute within another call", outermost, func() error { _, err := r.manager.Execute(outer, []string{"claude"}, req, opts); return err }},
+		{"a selection within another call", outermost, func() error {
+			_, err := r.manager.SelectAuth(WithBudgetModel(outer, asked), "claude", budgetModel, cliproxyexecutor.Options{})
+			return err
+		}},
+		{"execute for a call that names no model", "", func() error {
+			_, err := r.manager.Execute(WithBudgetModel(ctx, ""), []string{"claude"}, req, opts)
+			return err
+		}},
+		{"execute without the client's words", routedTo, func() error {
+			_, err := r.manager.Execute(context.Background(), []string{"claude"}, req, cliproxyexecutor.Options{})
+			return err
+		}},
+		{"a selection", asked, func() error {
+			_, err := r.manager.SelectAuth(WithBudgetModel(context.Background(), asked), "claude", budgetModel, cliproxyexecutor.Options{})
+			return err
+		}},
+		{"a selection whose caller names no model", "", func() error {
+			_, err := r.manager.SelectAuth(context.Background(), "claude", budgetModel, cliproxyexecutor.Options{})
+			return err
+		}},
+		{"a plugin executor", asked, func() error {
+			return r.manager.AdmitPluginExecutor(WithBudgetModel(nil, asked), "some-plugin")
+		}},
+	} {
+		budget.models = nil
+		wantDenial(t, call.call())
+		if !reflect.DeepEqual(budget.models, []string{call.want}) {
+			t.Errorf("%s: %q, want %q", call.name, budget.models, call.want)
+		}
 	}
 }
 
