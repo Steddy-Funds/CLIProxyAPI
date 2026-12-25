@@ -132,6 +132,7 @@ type judged struct {
 	USD       float64   `json:"usd,omitzero"`
 	Outside   bool      `json:"outside,omitzero"`
 	Borrowed  bool      `json:"borrowed,omitzero"`
+	SinceTold float64   `json:"usd_per_percent_since_told,omitzero"`
 }
 
 func (j judged) marginNeeded() float64 {
@@ -268,13 +269,14 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 			}
 			rate, known := p.rate(login.Provider, login.Index, level.Window)
 			_, taughtItself := perPoint(w.Learned)
+			sinceTold, _ := perPoint(taughtFrom(p.Told.Since, w.Learned))
 			result, read := w.read(login, level, prices, ledger, now)
 			if !read {
 				continue
 			}
 			changed[login.Provider] = true
 			if result != nil && known && level.Window == Window7d {
-				p.Blocks = append(p.Blocks, result.judgedBy(rate, !taughtItself))
+				p.Blocks = append(p.Blocks, result.judgedBy(rate, !taughtItself, sinceTold))
 				p.Blocks = slices.Clone(p.Blocks[max(0, len(p.Blocks)-checkBlocks):])
 			}
 		}
@@ -284,9 +286,10 @@ func (b *RateBook) Observe(levels []LoginLevels, ledger Ledger, now time.Time) {
 		if p.startOver(b.inForceSince(name, now)) {
 			changed[name] = true
 		}
+		shown := p.Jump
 		settled, expired := p.settle(margin, now), p.expire(now)
 		isNew := p.seeJump(margin)
-		if settled || expired || changed[name] {
+		if settled || expired || changed[name] || p.Jump != shown {
 			b.save(name, p)
 		}
 		if isNew {
@@ -343,10 +346,10 @@ type closedBlock struct {
 	outside      bool
 }
 
-func (c closedBlock) judgedBy(rate float64, borrowed bool) judged {
+func (c closedBlock) judgedBy(rate float64, borrowed bool, sinceTold float64) judged {
 	return judged{
 		At: c.at.UTC().Truncate(time.Second), Moved: c.moved, Predicted: c.spent / rate, USD: c.spent,
-		Outside: c.outside, Borrowed: borrowed,
+		Outside: c.outside, Borrowed: borrowed, SinceTold: sinceTold,
 	}
 }
 
@@ -443,6 +446,15 @@ func (p *providerRates) learnedByAll(window string) (lessons []lesson) {
 	return lessons
 }
 
+func taughtFrom(since time.Time, lessons []lesson) (later []lesson) {
+	for _, taught := range lessons {
+		if !taught.From.Before(since) {
+			later = append(later, taught)
+		}
+	}
+	return later
+}
+
 func perPoint(lessons []lesson) (usd float64, known bool) {
 	var points float64
 	for _, taught := range lessons {
@@ -510,19 +522,23 @@ func good(blocks []judged, margin float64) (count int) {
 	return count
 }
 
-func (p *providerRates) seeJump(margin float64) (isNew bool) {
-	jump, seen := jumpOf(p.Blocks, margin)
+func (p *providerRates) seeJump(margin float64) bool {
+	jump, isNew, seen := jumpOf(p.Blocks, p.Told.Since, margin)
 	if !seen || p.FailingSince.IsZero() {
 		return false
 	}
-	if isNew = !withinFactor(jump.ToUSD, p.Told.ToUSD, margin); isNew {
+	if isNew {
 		p.Told = jump
 	}
 	p.Jump = p.Told
 	return isNew
 }
 
-func jumpOf(blocks []judged, margin float64) (jump RateJump, seen bool) {
+func (j judged) offFromWorthSince(told time.Time, margin float64) bool {
+	return j.At.After(told) && j.SinceTold > 0 && !withinFactor(j.USD/j.Moved, j.SinceTold, margin)
+}
+
+func jumpOf(blocks []judged, told time.Time, margin float64) (jump RateJump, isNew, seen bool) {
 	var bad []judged
 	for _, block := range blocks {
 		if !block.Borrowed && !block.within(margin) {
@@ -530,21 +546,21 @@ func jumpOf(blocks []judged, margin float64) (jump RateJump, seen bool) {
 		}
 	}
 	if len(bad) < 2 {
-		return RateJump{}, false
+		return RateJump{}, false, false
 	}
 	first, last := bad[len(bad)-2], bad[len(bad)-1]
 	if first.Outside || last.Outside || first.USD <= 0 || last.USD <= 0 {
-		return RateJump{}, false
+		return RateJump{}, false, false
 	}
 	if !withinFactor(first.Moved/first.Predicted, last.Moved/last.Predicted, margin) {
-		return RateJump{}, false
+		return RateJump{}, false, false
 	}
 	usd := first.USD + last.USD
 	jump = RateJump{FromUSD: usd / (first.Predicted + last.Predicted), ToUSD: usd / (first.Moved + last.Moved), Since: last.At}
 	if first.At.After(last.At) {
 		jump.Since = first.At
 	}
-	return jump, true
+	return jump, first.offFromWorthSince(told, margin) && last.offFromWorthSince(told, margin), true
 }
 
 func withinFactor(a, b, margin float64) bool { return max(a/b, b/a) <= margin+1e-9 }

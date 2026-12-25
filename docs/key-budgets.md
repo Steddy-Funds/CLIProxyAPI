@@ -94,7 +94,9 @@ A change nobody named shows by itself with the second bad block after it, as
 `error_check.rate_jump` and as an event of kind `rate_jump`. Nothing else changes: the logins
 learn the new worth block by block. To drop what they learned before, set `rates-since` to its
 `since`. Steady use of the logins outside the gateway looks the same. A worth that falls to
-under a third shows only as `outside_use`.
+under a third shows only as `outside_use`. When the logins are on different plans, read
+`from_usd` and `to_usd` as a ratio: they are a mean of the two. A second change that comes
+before the logins have learned the first isn't told.
 
 ### The names file
 

@@ -90,6 +90,7 @@ type rig struct {
 	ledger *fakeLedger
 	book   *RateBook
 	margin float64
+	next   []float64
 	prices string
 	since  time.Time
 	only   string
@@ -119,7 +120,14 @@ func (r *rig) restart() {
 		}
 		return false
 	}}, Neighbours{Store: r.store, Feed: r.feed}, RateSettings{
-		Margin: func() float64 { return r.margin },
+		Margin: func() float64 {
+			if len(r.next) > 0 {
+				margin := r.next[0]
+				r.next = r.next[1:]
+				return margin
+			}
+			return r.margin
+		},
 		Prices: func() string { return r.prices },
 		Since: func(provider string) time.Time {
 			if r.only != "" && r.only != provider {
@@ -798,6 +806,108 @@ func TestASecondChangeIsToldWhileTheFirstStillShows(t *testing.T) {
 	}
 }
 
+func TestALaterFallToAWorthToldBeforeIsToldAgain(t *testing.T) {
+	busy, slow := claude("busy"), claude("slow")
+	r := newRig(busy, slow)
+	r.poll()
+	r.blocks(5, 57, busy, slow)
+	r.blocks(2, 28.5, busy)
+	r.now = r.now.Add(8 * 24 * time.Hour)
+	r.blocks(12, 28.5, busy)
+	r.now = r.now.Add(8 * 24 * time.Hour)
+	r.blocks(12, 40, busy)
+	if check := r.book.Check("claude"); !check.FailingSince.IsZero() || check.Jump != (RateJump{}) || len(r.told()) != 1 {
+		t.Fatalf("after a rise within the margin: %+v, told %+v", check, r.told())
+	}
+	r.now = r.now.Add(8 * 24 * time.Hour)
+	r.blocks(6, 40, busy)
+	before := r.now
+	r.restart()
+	r.blocks(2, 20, busy)
+	jump := r.book.Check("claude").Jump
+	if !near(jump.ToUSD, 20, 0.01) || jump.FromUSD > 40.01 || !jump.Since.After(before) || len(r.told()) != 2 {
+		t.Fatalf("the later fall: %+v, told %+v", jump, r.told())
+	}
+	r.blocks(2, 20, slow)
+	r.blocks(2, 20, busy)
+	if again := r.book.Check("claude").Jump; again != (RateJump{}) && again != jump || len(r.told()) != 2 {
+		t.Fatalf("the same fall again: %+v, told %+v", again, r.told())
+	}
+}
+
+func TestAChangeAfterAReturnNobodySawIsTold(t *testing.T) {
+	a, b := claude("a"), claude("b")
+	r := newRig(a, b)
+	r.poll()
+	r.blocks(5, 57, a, b)
+	r.blocks(2, 28.5, a, b)
+	r.blocks(12, 57, a, b)
+	if check := r.book.Check("claude"); !check.FailingSince.IsZero() || len(r.told()) != 1 {
+		t.Fatalf("after the return: %+v, told %+v", check, r.told())
+	}
+	before := r.now
+	r.blocks(2, 28.5, a, b)
+	if jump := r.book.Check("claude").Jump; !jump.Since.After(before) || len(r.told()) != 2 {
+		t.Fatalf("the next fall: %+v, told %+v", jump, r.told())
+	}
+}
+
+func TestOneChangeIsToldOnceForLoginsOnDifferentPlans(t *testing.T) {
+	large, small := claude("large"), claude("small")
+	r := newRig(large, small)
+	r.poll()
+	r.blocks(1, 57, large)
+	r.blocks(1, 14.25, small)
+	r.blocks(8, 57, large)
+	r.blocks(8, 14.25, small)
+	for _, m := range []*meter{large, small, large, large, small, small, large, small} {
+		if m == large {
+			r.blocks(1, 28.5, large)
+		} else {
+			r.blocks(1, 7.125, small)
+		}
+	}
+	if told := r.told(); len(told) != 1 || r.book.Check("claude").Jump == (RateJump{}) {
+		t.Fatalf("told %+v", told)
+	}
+}
+
+func TestAPollGoesByOneMargin(t *testing.T) {
+	a := claude("a")
+	r := newRig(a)
+	r.poll()
+	r.blocks(10, 57, a)
+	r.blocks(1, 28.5, a)
+	r.points(a, 9, 28.5)
+	r.use(a, 28.5, 1)
+	r.next = []float64{1.5, 100}
+	r.poll()
+	r.next = nil
+	if check := r.book.Check("claude"); check.FailingSince.IsZero() || check.Jump == (RateJump{}) {
+		t.Fatalf("check %+v", check)
+	}
+}
+
+func TestAJumpSeenOnlyWithAHigherMarginOutlivesACrash(t *testing.T) {
+	a, b := claude("a"), claude("b")
+	r := newRig(a, b)
+	r.poll()
+	r.blocks(5, 57, a, b)
+	r.blocks(1, 57/1.9, a)
+	r.blocks(1, 57/2.9, b)
+	if check := r.book.Check("claude"); check.FailingSince.IsZero() || check.Jump != (RateJump{}) {
+		t.Fatalf("by different factors: %+v", check)
+	}
+	a.unread, b.unread, r.margin = true, true, 1.8
+	r.poll()
+	jump := r.book.Check("claude").Jump
+	r.feed.events = nil
+	r.restart()
+	if again := r.book.Check("claude").Jump; jump == (RateJump{}) || again != jump || len(r.told()) != 1 {
+		t.Fatalf("restarted: %+v, was %+v, told %+v", again, jump, r.told())
+	}
+}
+
 func TestRatesSinceTheJumpDropsAllOfTheOldWorth(t *testing.T) {
 	slow, busy := claude("slow"), claude("busy")
 	r := newRig(slow, busy)
@@ -866,6 +976,11 @@ func TestWhichBadBlocksAreAJump(t *testing.T) {
 	twice := judged{At: at(3), Moved: 10, Predicted: 20, USD: 1140}
 	outside, unknown, borrowed := half, half, half
 	outside.Outside, unknown.USD, borrowed.Borrowed = true, 0, true
+	knew := func(sinceTold float64) judged {
+		block := half
+		block.SinceTold = sinceTold
+		return block
+	}
 	halved := RateJump{FromUSD: 57, ToUSD: 28.5, Since: at(2)}
 	for name, tc := range map[string]struct {
 		blocks []judged
@@ -885,9 +1000,26 @@ func TestWhichBadBlocksAreAJump(t *testing.T) {
 		"both around a borrowed":    {[]judged{half, borrowed, half}, halved},
 		"only one bad":              {[]judged{fine, half}, RateJump{}},
 	} {
-		got, seen := jumpOf(tc.blocks, 1.5)
+		got, _, seen := jumpOf(tc.blocks, time.Time{}, 1.5)
 		if seen != (tc.want != RateJump{}) || !near(got.FromUSD, tc.want.FromUSD, 0.01) || !near(got.ToUSD, tc.want.ToUSD, 0.01) || !got.Since.Equal(tc.want.Since) {
 			t.Errorf("%s: %+v %v", name, got, seen)
+		}
+	}
+	for name, tc := range map[string]struct {
+		blocks []judged
+		told   time.Time
+		want   bool
+	}{
+		"both knew another worth":     {[]judged{knew(57), knew(57)}, at(1), true},
+		"nothing was told":            {[]judged{knew(57), knew(57)}, time.Time{}, true},
+		"the first knew only the old": {[]judged{knew(0), knew(57)}, at(1), false},
+		"the last knew only the old":  {[]judged{knew(57), knew(0)}, at(1), false},
+		"the first knew it":           {[]judged{knew(28.5), knew(57)}, at(1), false},
+		"the last knew it":            {[]judged{knew(57), knew(28.5)}, at(1), false},
+		"told by these two":           {[]judged{knew(57), knew(57)}, at(2), false},
+	} {
+		if _, isNew, seen := jumpOf(tc.blocks, tc.told, 1.5); !seen || isNew != tc.want {
+			t.Errorf("%s: new %v, seen %v", name, isNew, seen)
 		}
 	}
 }
