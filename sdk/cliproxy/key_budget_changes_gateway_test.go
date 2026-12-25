@@ -301,7 +301,7 @@ func TestASlowStoreLiftsNeitherThePaceNorTheDaysDollars(t *testing.T) {
 	paidOnce := pot() - enforcedUSDPerCall/2
 	e.spend("agent", 1)
 	eventually(t, "the pot pays before the restart", func() bool { return pot() < paidOnce }, func() string { return e.provider("claude").Raw })
-	e.mustChange(`"id":"extra-1","op":"extra","usd":30,"minutes":60`)
+	e.mustChange(fmt.Sprintf(`"id":"extra-1","op":"extra","usd":%d,"minutes":60`, enforcedUSDPerCall))
 
 	answersAgain := e.restartOnASlowStore()
 	if used := e.used("agent").Get("today.usd").Float(); used != 0 {

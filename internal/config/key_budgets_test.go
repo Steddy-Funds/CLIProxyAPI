@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -12,6 +13,7 @@ import (
 const keyBudgetsGood = `key-budgets:
   enforce: off # comes last
   cushion-percent: 0
+  rates-since: {claude: 2027-01-04T00:00Z}
   dashboard-url: "https://dash.example.com/#/logins"
   prices:
     example-model: {input: 3, output: 15}
@@ -85,6 +87,10 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 		"infinite":               "{burst-hours: .inf}",
 		"negative price":         "{prices: {" + secret + ": {input: -1}}}",
 		"keep above open":        "{spare: {open-hours: 1}}",
+		"change without a time":  "{rates-since: {claude: " + secret + "}}",
+		"change without a zone":  "{rates-since: {" + secret + ": 2027-01-04T00:00:00}}",
+		"change of nobody":       "{rates-since: {\"\": 2027-01-04T00:00Z}}",
+		"change on a day":        "{rates-since: {" + secret + ": 2027-01-04}}",
 		"mode":                   "{" + first + ", {name: " + secret + ", mode: " + secret + "}]}",
 		"no mode":                "{keys: [{name: " + secret + "}]}",
 		"no name":                "{keys: [{mode: free}]}",
@@ -136,6 +142,27 @@ func TestKeyBudgetsWrongBlockKeepsTheConfig(t *testing.T) {
 	}
 	if err := ValidateV8Config([]byte("config-version: 8\n" + keyBudgetsGood)); err != nil {
 		t.Errorf("saving refuses a good block: %v", err)
+	}
+}
+
+func TestKeyBudgetsRatesSince(t *testing.T) {
+	want := time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC)
+	for _, text := range []string{"2027-01-04T00:00Z", "2027-01-04T00:00:00Z", `"2027-01-04T00:00:00Z"`, "2027-01-03T19:00:00-05:00", `"2027-01-03T19:00-05:00"`} {
+		block := parseKeyBudgets(t, "key-budgets:\n  rates-since: {claude: "+text+"}\n").KeyBudgets
+		if got := block.RatesCountFrom("claude"); block.Problem != "" || got != want {
+			t.Errorf("%s: %v %s", text, got, block.Problem)
+		}
+		if got := block.RatesCountFrom("codex"); !got.IsZero() {
+			t.Errorf("%s: a time for a provider that has none: %v", text, got)
+		}
+	}
+	named := parseKeyBudgets(t, "key-budgets:\n  rates-since: {' Claude': 2027-01-04T00:00Z}\n").KeyBudgets
+	if got := named.RatesCountFrom("claude"); named.Problem != "" || got != want {
+		t.Errorf("a name in another case: %v %s", got, named.Problem)
+	}
+	blank := parseKeyBudgets(t, "key-budgets:\n  rates-since: {claude: }\n").KeyBudgets
+	if got := blank.RatesCountFrom("claude"); blank.Problem != "" || !got.IsZero() {
+		t.Errorf("a blank time: %v %s", got, blank.Problem)
 	}
 }
 

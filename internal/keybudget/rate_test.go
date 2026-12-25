@@ -89,6 +89,8 @@ type rig struct {
 	book   *RateBook
 	margin float64
 	prices string
+	since  time.Time
+	only   string
 	meters []*meter
 }
 
@@ -114,7 +116,17 @@ func (r *rig) restart() {
 			}
 		}
 		return false
-	}}, Neighbours{Store: r.store}, func() float64 { return r.margin }, func() string { return r.prices })
+	}}, Neighbours{Store: r.store}, RateSettings{
+		Margin: func() float64 { return r.margin },
+		Prices: func() string { return r.prices },
+		Since: func(provider string) time.Time {
+			if r.only != "" && r.only != provider {
+				return time.Time{}
+			}
+			return r.since
+		},
+		Now: func() time.Time { return r.now },
+	})
 }
 
 func (r *rig) use(m *meter, usd, points float64) {
@@ -163,28 +175,28 @@ func (r *rig) rate(t *testing.T, m *meter) float64 {
 
 func near(got, want, by float64) bool { return math.Abs(got-want) <= by }
 
-func TestClaudeStartsAtFifteenDollarsWorthTwentyPoints(t *testing.T) {
+func TestClaudeStartsAtTheConstantAndThenGoesByItsOwnBlocks(t *testing.T) {
 	m := claude("a")
 	r := newRig(m)
 	if _, known := r.book.PerPercent("a", Window7d); known {
 		t.Fatal("a login nobody has read has a rate")
 	}
 	r.poll()
-	if got := r.rate(t, m); got != 15 {
+	if got := r.rate(t, m); got != 28 {
 		t.Fatalf("start = %v", got)
 	}
 	for range 20 {
 		r.use(m, 15, 0.5)
 		r.poll()
 	}
-	if got := r.rate(t, m); !near(got, (20*15+10*30)/30.0, 0.01) {
+	if got := r.rate(t, m); !near(got, 30, 0.01) {
 		t.Fatalf("after ten points at $30 = %v", got)
 	}
 	r.now = r.now.Add(learnFor)
 	r.poll()
 	r.poll()
-	if got := r.rate(t, m); got != 15 {
-		t.Fatalf("seven days later = %v: what it learned has not ended", got)
+	if got := r.rate(t, m); !near(got, 30, 0.01) {
+		t.Fatalf("idle for seven days = %v: its own last blocks are gone", got)
 	}
 }
 
@@ -223,19 +235,19 @@ func TestEachLoginLearnsItsOwnRate(t *testing.T) {
 		r.use(b, 10, 0.5)
 		r.poll()
 	}
-	if x, y := r.rate(t, a), r.rate(t, b); !near(x, 12, 0.3) || !near(y, 18, 0.3) {
+	if x, y := r.rate(t, a), r.rate(t, b); !near(x, 10, 0.01) || !near(y, 20, 0.01) {
 		t.Fatalf("rates = %v, %v", x, y)
 	}
 }
 
 func TestCheckAgainstMetersWhoseTruthIsKnown(t *testing.T) {
-	steady := func(factor float64) func(int) float64 { return func(int) float64 { return 15 * factor } }
+	steady := func(factor float64) func(int) float64 { return func(int) float64 { return 28 * factor } }
 	alternating := func(factor float64) func(int) float64 {
 		return func(i int) float64 {
 			if i%2 == 0 {
-				return 15 * factor
+				return 28 * factor
 			}
-			return 15 / factor
+			return 28 / factor
 		}
 	}
 	for name, tc := range map[string]struct {
@@ -244,13 +256,13 @@ func TestCheckAgainstMetersWhoseTruthIsKnown(t *testing.T) {
 	}{
 		"honest":                          {steady(1), true},
 		"1.4 times off":                   {steady(1.4), true},
-		"swings by 1.4":                   {alternating(1.4), true},
+		"swings by 1.2":                   {alternating(1.2), true},
 		"1.6 times off until learned":     {steady(1.6), true},
 		"swings by 1.6":                   {alternating(1.6), false},
 		"swings by 1.7":                   {alternating(1.7), false},
 		"the ledger misses a third":       {steady(1 / 1.45), true},
 		"the ledger misses it all":        {steady(0), false},
-		"drifts away faster than learned": {func(i int) float64 { return 15 * math.Pow(1.5, float64(i)) }, false},
+		"drifts away faster than learned": {func(i int) float64 { return 28 * math.Pow(1.5, float64(i)) }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := claude("a")
@@ -278,9 +290,9 @@ func TestCheckNeedsNineOfTheLastTenBlocks(t *testing.T) {
 	r := newRig(m)
 	r.poll()
 	for i := range 10 {
-		usd, twoBadOnesAmongTen := 15.0, i == 2 || i == 5
+		usd, twoBadOnesAmongTen := 28.0, i == 2 || i == 5
 		if twoBadOnesAmongTen {
-			usd = 60
+			usd = 112
 		}
 		r.elevenPoints(m, usd)
 	}
@@ -300,7 +312,7 @@ func TestOnceReadyItStaysOnAndSaysSinceWhenItFails(t *testing.T) {
 	r := newRig(m)
 	r.poll()
 	for range 10 {
-		r.elevenPoints(m, 15)
+		r.elevenPoints(m, 28)
 	}
 	if check := r.book.Check("claude"); !check.Ready || !check.FailingSince.IsZero() {
 		t.Fatalf("check = %+v", check)
@@ -359,7 +371,7 @@ func TestUseOutsideTheGatewayTeachesNothingButCountsInTheCheck(t *testing.T) {
 	}
 	r.use(m, 1, 5)
 	r.poll()
-	if got := r.rate(t, m); got != 15 {
+	if got := r.rate(t, m); got != 28 {
 		t.Fatalf("rate = %v", got)
 	}
 	check := r.book.Check("claude")
@@ -396,10 +408,14 @@ func TestAProviderUsedOutsideNeverPasses(t *testing.T) {
 }
 
 func TestSlowUseOutsideTheGatewayIsSeenWhenTheBlockCloses(t *testing.T) {
-	for _, usdPerPoint := range []float64{0, 4.5} {
+	for _, usdPerPoint := range []float64{0, 9} {
 		m := claude("a")
 		r := newRig(m)
 		r.poll()
+		for range 10 {
+			r.use(m, 28, 1)
+			r.poll()
+		}
 		for range 200 {
 			if m.used > 98 {
 				m.used, m.resetsAt = 0, m.resetsAt.Add(7*24*time.Hour)
@@ -409,7 +425,7 @@ func TestSlowUseOutsideTheGatewayIsSeenWhenTheBlockCloses(t *testing.T) {
 			r.poll()
 		}
 		check := r.book.Check("claude")
-		if check.Ready || check.Good != 0 || check.Blocks != 10 || check.OutsideUse != 10 || r.rate(t, m) != 15 {
+		if check.Ready || check.Good != 0 || check.Blocks != 10 || check.OutsideUse != 10 || !near(r.rate(t, m), 28, 0.01) {
 			t.Errorf("at $%v a point: rate %v, check %+v", usdPerPoint, r.rate(t, m), check)
 		}
 	}
@@ -421,22 +437,449 @@ func TestWhatIsUseOutsideTheGateway(t *testing.T) {
 		outside     int
 	}{
 		"three points on no dollars":                       {0, 3, 1},
-		"three points on under a third of the dollars":     {14, 3, 1},
+		"three points on under a third of the dollars":     {11, 3, 1},
 		"three points on more than a third of the dollars": {16, 3, 0},
 		"two points on no dollars":                         {0, 2, 0},
 	} {
+		for whose, earlierBlocks := range map[string]int{"its own blocks": 1, "this block's average": 0} {
+			m := claude("a")
+			r := newRig(m)
+			r.poll()
+			for range 10 * earlierBlocks {
+				r.use(m, 15, 1)
+				r.poll()
+			}
+			r.use(m, tc.usd, tc.points)
+			r.poll()
+			for m.used < float64(10*earlierBlocks+10) {
+				r.use(m, 15, 1)
+				r.poll()
+			}
+			if check := r.book.Check("claude"); check.Blocks != earlierBlocks+1 || check.OutsideUse != tc.outside {
+				t.Errorf("%s, against %s: %+v", name, whose, check)
+			}
+		}
+	}
+}
+
+func TestOneJumpOnNoDollarsIsEnough(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for _, usd := range []float64{0, 60, 60, 60} {
+		r.use(m, usd, 3)
+		r.poll()
+	}
+	if check := r.book.Check("claude"); check.Blocks != 1 || check.OutsideUse != 1 {
+		t.Fatalf("check = %+v", check)
+	}
+}
+
+func TestAJumpIsStillKnownAfterARestart(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	r.use(m, 0, 4)
+	r.poll()
+	r.restart()
+	for range 6 {
+		r.use(m, 100, 1)
+		r.poll()
+	}
+	if check := r.book.Check("claude"); check.Blocks != 1 || check.OutsideUse != 1 {
+		t.Fatalf("check = %+v", check)
+	}
+}
+
+func TestAWholeBlockOnNoDollarsIsUseOutsideTheGateway(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for range 10 {
+		r.use(m, 0, 1)
+		r.poll()
+	}
+	if check := r.book.Check("claude"); check.Blocks != 1 || check.Good != 0 || check.OutsideUse != 1 || r.rate(t, m) != 28 {
+		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+	}
+}
+
+func TestALoginWithoutABlockGoesByWhatTheOthersLearned(t *testing.T) {
+	a, b, c := claude("a"), claude("b"), claude("c")
+	r := newRig(a, b, c)
+	r.poll()
+	r.elevenPoints(a, 60)
+	if x, y := r.rate(t, b), r.rate(t, c); !near(x, 60, 0.01) || !near(y, 60, 0.01) {
+		t.Fatalf("after the first block of another login = %v, %v", x, y)
+	}
+	r.elevenPoints(b, 50)
+	r.elevenPoints(b, 50)
+	if x, y, z := r.rate(t, a), r.rate(t, b), r.rate(t, c); !near(x, 60, 0.01) || !near(y, 50, 0.01) || !near(z, (60+2*50)/3.0, 0.01) {
+		t.Fatalf("rates = %v, %v and, by dollars over points, %v", x, y, z)
+	}
+	if check := r.book.Check("claude"); check.Blocks != 3 || check.Good != 2 {
+		t.Fatalf("check = %+v", check)
+	}
+}
+
+func TestAStartThatIsOffCostsTheProviderOneBlock(t *testing.T) {
+	for _, usdPerPoint := range []float64{10, 57, 90} {
+		meters := []*meter{claude("a"), claude("b"), claude("c"), claude("d"), claude("e")}
+		r := newRig(meters...)
+		r.poll()
+		for range 30 {
+			for _, m := range meters {
+				r.use(m, usdPerPoint, 1)
+			}
+			r.poll()
+		}
+		check := r.book.Check("claude")
+		if check.Blocks != 10 || check.Good != 10 || !check.Ready {
+			t.Errorf("at $%v a point, the last ten: %+v", usdPerPoint, check)
+		}
+		r = newRig(meters...)
+		r.poll()
+		for _, m := range meters {
+			m.used = 0
+			r.poll()
+			r.elevenPoints(m, usdPerPoint)
+		}
+		if check = r.book.Check("claude"); check.Blocks != 5 || check.Good != 4 {
+			t.Errorf("at $%v a point, the first block of each login: %+v", usdPerPoint, check)
+		}
+	}
+}
+
+func TestABorrowedRateStopsNoFirstBlockFromTeaching(t *testing.T) {
+	large, small := claude("large"), claude("small")
+	r := newRig(large, small)
+	r.poll()
+	r.elevenPoints(large, 57)
+	for range 4 {
+		r.use(small, 3*2.85, 3)
+		r.poll()
+	}
+	if got := r.rate(t, small); !near(got, 2.85, 0.01) || r.book.OutsideUse("small") != 0 {
+		t.Fatalf("a plan of a twentieth: rate %v, used outside %d times", got, r.book.OutsideUse("small"))
+	}
+	r.elevenPoints(small, 2.85)
+	if check := r.book.Check("claude"); check.Blocks != 3 || check.Good != 1 {
+		t.Fatalf("check = %+v", check)
+	}
+}
+
+func TestFromTheTimeAPercentChangesItsWorthNothingEarlierCounts(t *testing.T) {
+	a, b, fiveHour := claude("a"), claude("b"), 0.0
+	a.fiveHour = &fiveHour
+	r := newRig(a, b)
+	r.poll()
+	for range 15 {
+		fiveHour++
+		r.use(a, 57, 1)
+		r.poll()
+	}
+	r.use(b, 0, 10)
+	r.poll()
+	if _, known := r.book.PerPercent("a", Window5h); !known || r.book.OutsideUse("b") != 1 {
+		t.Fatal("no 5-hour rate, or no use outside")
+	}
+	r.since = r.now.Add(time.Hour)
+	r.poll()
+	if at, usd, ahead := r.book.ChangeAhead("claude", r.now); !ahead || !at.Equal(r.since) || usd != 28 {
+		t.Fatalf("announced: %v %v %v", at, usd, ahead)
+	}
+	if check := r.book.Check("claude"); !near(r.rate(t, a), 57, 0.01) || check.Blocks != 2 {
+		t.Fatalf("before its time: rate %v, check %+v", r.rate(t, a), check)
+	}
+
+	r.now = r.since
+	if x, y := r.rate(t, a), r.rate(t, b); x != 28 || y != 28 {
+		t.Fatalf("at its time, before the next reading: %v, %v", x, y)
+	}
+	if usd, known := r.book.PerPercent("a", Window5h); known || r.book.OutsideUse("b") != 0 {
+		t.Fatalf("at its time the 5-hour rate is %v, use outside %d", usd, r.book.OutsideUse("b"))
+	}
+	if _, _, ahead := r.book.ChangeAhead("claude", r.now); ahead {
+		t.Fatal("still ahead at its time")
+	}
+	r.use(a, 5*28, 5)
+	r.poll()
+	if check := r.book.Check("claude"); r.rate(t, a) != 28 || check.Blocks != 0 || r.book.OutsideUse("b") != 0 {
+		t.Fatalf("rate %v, and the block that spans it isn't dropped: %+v", r.rate(t, a), check)
+	}
+	for range 10 {
+		r.use(a, 30, 1)
+		r.poll()
+	}
+	r.restart()
+	r.poll()
+	if check := r.book.Check("claude"); !near(r.rate(t, a), 30, 0.01) || !near(r.rate(t, b), 30, 0.01) || check.Blocks != 1 || check.Good != 1 {
+		t.Fatalf("a block later, and restarted: rate %v, check %+v", r.rate(t, a), check)
+	}
+	r.since = time.Time{}
+	r.poll()
+	if check := r.book.Check("claude"); !near(r.rate(t, a), 30, 0.01) || check.Blocks != 1 {
+		t.Fatalf("with the setting gone: rate %v, check %+v", r.rate(t, a), check)
+	}
+}
+
+func TestTheWorthChangesOverByTheClockThatEndsTheAnnouncement(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	r.elevenPoints(m, 57)
+	r.use(m, 0, 10)
+	r.poll()
+	date := r.now.Add(time.Hour)
+	r.since = date
+	for _, tc := range []struct {
+		at      time.Duration
+		ahead   bool
+		worth   float64
+		blocks  int
+		outside int
+	}{{-time.Second, true, 57, 2, 1}, {0, false, 28, 0, 0}, {time.Second, false, 28, 0, 0}} {
+		r.now = date.Add(tc.at)
+		_, _, ahead := r.book.ChangeAhead("claude", r.now)
+		got, check, outside := r.rate(t, m), r.book.Check("claude"), r.book.OutsideUse("a")
+		if ahead != tc.ahead || !near(got, tc.worth, 0.01) || check.Blocks != tc.blocks || outside != tc.outside {
+			t.Errorf("%s from the date, with no reading since: ahead %v, worth %v, use outside %d, check %+v", tc.at, ahead, got, outside, check)
+		}
+	}
+}
+
+func TestATimeInThePastKeepsWhatBeganAfterIt(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	tens := func(usd float64) {
+		for range 10 {
+			r.use(m, usd, 1)
+			r.poll()
+		}
+	}
+	tens(57)
+	changed := r.now.Add(time.Minute)
+	tens(40)
+	tens(30)
+	r.use(m, 5*30, 5)
+	r.poll()
+	r.since = changed
+	if check := r.book.Check("claude"); r.rate(t, m) != 28 || check.Blocks != 0 {
+		t.Fatalf("before the next poll: rate %v, check %+v", r.rate(t, m), check)
+	}
+	r.poll()
+	if check := r.book.Check("claude"); !near(r.rate(t, m), 30, 0.01) || check.Blocks != 0 {
+		t.Fatalf("rate %v, and a block judged by what no longer counts stays: %+v", r.rate(t, m), check)
+	}
+	r.use(m, 5*30, 5)
+	r.poll()
+	if check := r.book.Check("claude"); check.Blocks != 1 || check.Good != 1 {
+		t.Fatalf("the block that was open since is lost: %+v", check)
+	}
+}
+
+func TestATimeNamedLateEndsTheFailureTheChangeCaused(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for range 10 {
+		r.elevenPoints(m, 57)
+	}
+	changed := r.now
+	for r.book.Check("claude").FailingSince.IsZero() {
+		r.elevenPoints(m, 28.5)
+	}
+	r.since = changed.Add(poll)
+	r.poll()
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() || !near(r.rate(t, m), 28.5, 0.5) {
+		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+	}
+}
+
+func TestATimeForOneProviderLeavesTheOthersAlone(t *testing.T) {
+	x, y := claude("x"), codex("y")
+	r := newRig(x, y)
+	r.only = "claude"
+	r.poll()
+	r.elevenPoints(x, 57)
+	r.elevenPoints(y, 40)
+	r.elevenPoints(y, 40)
+	before := r.book.Check("codex")
+	r.since = r.now.Add(time.Minute)
+	r.poll()
+	if got := r.rate(t, x); got != 28 {
+		t.Errorf("claude goes on at %v", got)
+	}
+	if got := r.rate(t, y); !near(got, 40, 0.01) || r.book.Check("codex") != before || before.Blocks == 0 {
+		t.Errorf("codex: rate %v, check %+v, before %+v", got, r.book.Check("codex"), before)
+	}
+}
+
+func TestRatesOfTheVersionBeforeGoOn(t *testing.T) {
+	for _, tc := range []struct {
+		usd           float64
+		good, outside int
+	}{{570, 1, 0}, {0, 0, 1}} {
+		m := claude("a")
+		r := newRig(m)
+		m.used = 25
+		at := monday.Format(time.RFC3339)
+		r.store.values["ready:claude"] = `{"v":1,"ready":true,"blocks":[{"moved":10,"predicted":30}],"windows":{"a":{"7d":{"learned":[{"at":"` + at + `","points":10,"usd":570}],` +
+			`"open":{"since":"` + at + `","from_used":20,"from_usd":0,"read_at":"` + at + `","used":25,"usd":0,"resets_at":"` + m.resetsAt.Format(time.RFC3339) + `","outside":true},"seen_at":"` + at + `"}}}}`
+		r.restart()
+		r.poll()
+		if check := r.book.Check("claude"); !check.Ready || check.Blocks != 1 || !near(r.rate(t, m), 57, 0.01) {
+			t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
+		}
+		r.use(m, tc.usd, 5)
+		r.poll()
+		if check := r.book.Check("claude"); check.Blocks != 2 || check.Good != tc.good || r.book.OutsideUse("a") != tc.outside {
+			t.Fatalf("the block that was open, on $%v: %+v, use outside %d", tc.usd, check, r.book.OutsideUse("a"))
+		}
+	}
+}
+
+func TestAReadingFromBeforeTheChangeOpensNoBlock(t *testing.T) {
+	known, added := claude("known"), claude("added")
+	r := newRig(known)
+	r.poll()
+	r.since = r.now.Add(time.Minute)
+	r.meters = append(r.meters, added)
+	known.unread, added.unread, added.readAt = true, true, r.now
+	r.poll()
+	known.unread, added.unread, r.since = false, false, time.Time{}
+	for _, m := range r.meters {
+		m.used += 2
+	}
+	r.poll()
+	for range 9 {
+		for _, m := range r.meters {
+			r.use(m, 28, 1)
+		}
+		r.poll()
+	}
+	if check := r.book.Check("claude"); check.Blocks != 0 {
+		t.Fatalf("points from before the change are in a block: %+v", check)
+	}
+}
+
+func TestWhatATimeDropsStaysGoneWithTheSetting(t *testing.T) {
+	for name, meters := range map[string]int{"an old reading": 1, "no reading at all": 0} {
 		m := claude("a")
 		r := newRig(m)
 		r.poll()
-		r.use(m, tc.usd, tc.points)
+		r.elevenPoints(m, 57)
+		m.unread, r.meters, r.since = true, r.meters[:meters], r.now.Add(time.Hour)
+		r.now = r.since
 		r.poll()
-		for m.used < 10 {
-			r.use(m, 15, 1)
-			r.poll()
+		r.since = time.Time{}
+		r.restart()
+		if got := r.rate(t, m); got != 28 {
+			t.Errorf("%s: rate %v, the drop wasn't kept", name, got)
 		}
-		if check := r.book.Check("claude"); check.Blocks != 1 || check.OutsideUse != tc.outside {
-			t.Errorf("%s: %+v", name, check)
-		}
+	}
+}
+
+func TestACheckThatFailsAgainAtOnceFailsSinceThen(t *testing.T) {
+	a, b := claude("a"), claude("b")
+	r := newRig(a, b)
+	r.poll()
+	for range 10 {
+		r.elevenPoints(a, 57)
+	}
+	for r.book.Check("claude").FailingSince.IsZero() {
+		r.elevenPoints(a, 15)
+	}
+	a.used, a.resetsAt = 0, a.resetsAt.Add(7*24*time.Hour)
+	r.now = r.now.Add(2 * time.Hour)
+	r.poll()
+	began := r.now
+	b.used, b.resetsAt = 0, a.resetsAt
+	r.poll()
+	r.use(a, 900, 10)
+	r.use(b, 200, 10)
+	r.since = began
+	r.poll()
+	if check := r.book.Check("claude"); check.Blocks != 2 || check.Good != 0 || !check.FailingSince.Equal(r.now) {
+		t.Fatalf("at %s: %+v", r.now, check)
+	}
+}
+
+func TestAProviderThatIsReadyStaysReadyWhenItsCheckStartsAgain(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	for range 10 {
+		r.elevenPoints(m, 57)
+	}
+	for r.book.Check("claude").FailingSince.IsZero() {
+		r.elevenPoints(m, 15)
+	}
+	r.since = r.now
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() {
+		t.Fatalf("before the next poll: %+v", check)
+	}
+	r.poll()
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() {
+		t.Fatalf("started again: %+v", check)
+	}
+	r.elevenPoints(m, 90)
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 1 || check.Good != 0 || !check.FailingSince.IsZero() {
+		t.Fatalf("one bad block: %+v", check)
+	}
+	r.elevenPoints(m, 28)
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 2 || check.Good != 0 || check.FailingSince.IsZero() {
+		t.Fatalf("two bad blocks, so nine of ten can't pass any more: %+v", check)
+	}
+	r.margin = 5
+	r.poll()
+	if check := r.book.Check("claude"); !check.FailingSince.IsZero() || check.Blocks != 2 {
+		t.Fatalf("none of them is bad any more: %+v", check)
+	}
+}
+
+func TestAProviderWithoutAStartValueSaysNothingAhead(t *testing.T) {
+	m := codex("c")
+	r := newRig(m)
+	r.poll()
+	r.elevenPoints(m, 8)
+	r.since = r.now.Add(time.Hour)
+	if at, usd, ahead := r.book.ChangeAhead("codex", r.now); ahead || usd != 0 || !at.IsZero() {
+		t.Fatalf("ahead: %v %v", at, usd)
+	}
+	r.now = r.since
+	if usd, known := r.book.PerPercent("c", Window7d); known {
+		t.Fatalf("a rate from before the change: %v", usd)
+	}
+	r.poll()
+	if usd, known := r.book.PerPercent("c", Window7d); known {
+		t.Fatalf("a rate from before the change, a reading later: %v", usd)
+	}
+}
+
+func TestCodexLoginsBorrowTooAndTheFiveHourWindowDoesNot(t *testing.T) {
+	a, b, used, still := codex("a"), codex("b"), 0.0, 0.0
+	a.fiveHour, b.fiveHour = &used, &still
+	r := newRig(a, b)
+	r.poll()
+	for range 10 {
+		used++
+		r.use(a, 8, 1)
+		r.poll()
+	}
+	if got := r.rate(t, b); !near(got, 8, 0.01) {
+		t.Fatalf("rate = %v", got)
+	}
+	if _, known := r.book.PerPercent("a", Window5h); !known {
+		t.Fatal("no 5-hour rate after a block")
+	}
+	if got, known := r.book.PerPercent("b", Window5h); known {
+		t.Fatalf("a borrowed 5-hour rate: %v", got)
+	}
+	r.elevenPoints(b, 8)
+	if check := r.book.Check("codex"); check.Blocks != 1 || check.Good != 1 {
+		t.Fatalf("check = %+v", check)
 	}
 }
 
@@ -529,7 +972,7 @@ func TestAStoreThatDoesNotAnswerKeepsWhatItHolds(t *testing.T) {
 	r := newRig(m)
 	r.poll()
 	for range 10 {
-		r.elevenPoints(m, 15)
+		r.elevenPoints(m, 28)
 	}
 	r.store.err = errors.New("the store is busy")
 	r.restart()
@@ -548,15 +991,15 @@ func TestOldLessonsEndInThePollThatAlsoTurnsTheCheck(t *testing.T) {
 	m := claude("a")
 	r := newRig(m)
 	r.poll()
-	for range 10 {
-		r.elevenPoints(m, 30)
+	for i := range 10 {
+		r.elevenPoints(m, 30+float64(i))
 	}
 	if !r.book.Check("claude").Ready {
 		t.Fatal("not ready")
 	}
 	r.margin, r.now = 1, r.now.Add(learnFor+time.Hour)
 	r.poll()
-	if check := r.book.Check("claude"); check.FailingSince.IsZero() || r.rate(t, m) != 15 {
+	if check := r.book.Check("claude"); check.FailingSince.IsZero() || !near(r.rate(t, m), 38.5, 0.5) {
 		t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
 	}
 }
@@ -597,14 +1040,14 @@ func TestACutBlockNeitherTeachesNorCounts(t *testing.T) {
 				r.use(m, 30, 0.5)
 				r.poll()
 			}
-			if check := r.book.Check("claude"); check.Blocks != 0 || r.rate(t, m) != 15 {
+			if check := r.book.Check("claude"); check.Blocks != 0 || r.rate(t, m) != 28 {
 				t.Fatalf("rate %v, check %+v", r.rate(t, m), check)
 			}
 			for range 2 {
 				r.use(m, 30, 0.5)
 				r.poll()
 			}
-			if check := r.book.Check("claude"); check.Blocks != 1 || r.rate(t, m) <= 15 {
+			if check := r.book.Check("claude"); check.Blocks != 1 || !near(r.rate(t, m), 60, 0.01) {
 				t.Fatalf("the next block: rate %v, check %+v", r.rate(t, m), check)
 			}
 		})
@@ -690,7 +1133,7 @@ func TestUnreadableOrOtherVersionsRatesStartOver(t *testing.T) {
 		r.store.values["ready:claude"] = kept
 		r.restart()
 		r.poll()
-		if check := r.book.Check("claude"); check.Ready || check.Blocks != 0 || r.rate(t, r.meters[0]) != 15 {
+		if check := r.book.Check("claude"); check.Ready || check.Blocks != 0 || r.rate(t, r.meters[0]) != 28 {
 			t.Errorf("from %s: %+v", kept, check)
 		}
 	}
@@ -703,7 +1146,7 @@ func TestRandomHonestWeeksPassAndRatesStayNearTheTruth(t *testing.T) {
 			meters, truth := []*meter{}, []float64{}
 			for i := range 4 {
 				meters = append(meters, claude(fmt.Sprint("login-", i)))
-				truth = append(truth, 12+6*random.Float64())
+				truth = append(truth, 24+12*random.Float64())
 			}
 			r := newRig(meters...)
 			r.poll()

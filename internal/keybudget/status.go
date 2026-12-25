@@ -85,6 +85,7 @@ type ProviderStatus struct {
 	Provider       string        `json:"provider"`
 	Enforcing      *bool         `json:"enforcing"`
 	ErrorCheck     *ErrorCheck   `json:"error_check"`
+	RatesSince     *time.Time    `json:"rates_since"`
 	PaceUSDPerHour *float64      `json:"pace_usd_per_hour"`
 	Pot            *Pot          `json:"pot"`
 	Spare          *Spare        `json:"spare"`

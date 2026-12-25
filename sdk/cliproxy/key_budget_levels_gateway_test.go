@@ -261,11 +261,11 @@ func TestGatewayReadsLevelsAndLearnsWhatAPercentIsWorth(t *testing.T) {
 	}
 	t.Parallel()
 	const (
-		usdPerCall     = 24
+		usdPerCall     = 60
 		usdPerMillion  = usdPerCall * 1000
 		calls          = 5
 		points         = 10
-		learnedPercent = (15*20 + calls*usdPerCall) / (20 + points)
+		learnedPercent = calls * usdPerCall / points
 	)
 	fake := fakeProvidersBehindAProxy(t)
 	fake.claudeUsed.Store(20)
@@ -292,7 +292,7 @@ observability:
 	eventually(t, "the first poll's levels are shown", g.levelIs("claude", anna, "20"), shown)
 	eventually(t, "the rates know the first poll", func() bool { return g.login("claude", anna).Get("usd_per_percent").Type == ojson.Number }, shown)
 	g.expect("a Claude login before its first block", g.login("claude", anna), map[string]string{
-		"enabled": "true", "usd_per_percent": "15", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null", "redeem_blocked": `"no_organization_id"`,
+		"enabled": "true", "usd_per_percent": "28", "outside_use": "0", "free_resets": "1", "free_reset_expires_at": "null", "redeem_blocked": `"no_organization_id"`,
 	})
 	g.expect("a disabled login", g.login("claude", bert), map[string]string{
 		"enabled": "false", "used_percent": "null", "free_resets": "null",

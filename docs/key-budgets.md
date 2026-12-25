@@ -36,6 +36,7 @@ key-budgets:
 | `spare` | `open-hours` and `keep-hours`: how many hours of pace the pot must hold for spare capacity to open, and below which it closes (Spare capacity) | `3` and `2` |
 | `agent-limits` | what the `control` key may change at most (Changes): `max-hours` for one change, `extra-usd-per-day`, `redemptions-per-day` | `12`, `300`, `1` |
 | `prices` | your own prices for a model, in dollars per million tokens, and `web-search` in dollars per search | the shipped list |
+| `rates-since` | per provider, when a percent of a login's week changes its worth (A percent that changes its worth) | none |
 | `nitro.min-hours-to-reset` | a free reset is redeemed only when the login's own reset is further away than this | `48` |
 | `agent-limits.redemptions-per-day` | how many free resets may be redeemed in a day, by all `nitro` keys together. `0` redeems none | `1` |
 | `keys` | the keys by name, the most important first | none |
@@ -69,6 +70,25 @@ A `prices` entry replaces the rates it names and leaves the others:
 
 Changes apply on a config reload. A block with a mistake never keeps the proxy from
 starting or reloading: the last good block stays, or none at boot, and `problems` says why.
+
+### A percent that changes its worth
+
+When a provider changes what a login's week holds, for example because a promotion ends, what
+the logins have taught is wrong from that moment on. Name the moment, with its zone:
+
+```yaml
+  rates-since: {claude: 2027-01-04T00:00Z}
+```
+
+Until then nothing changes. From then on nothing learned earlier counts, neither for
+`usd_per_percent` nor in the error check, a block that was open is dropped, and each login
+starts as it would without a history. The check counts from zero, and a provider that
+enforces goes on enforcing meanwhile. For Codex, which has no start value, that means no
+holds and no pace until one login has used 10 percent. A moment in the past works too: what
+the logins taught after it stays. What it drops doesn't come back when the setting goes,
+or is moved to an earlier moment: only a later one counts again.
+`providers[].rates_since` shows it. A gateway from before this setting refuses the whole
+block, so take it out before you go back to one.
 
 ### The names file
 
@@ -238,12 +258,16 @@ key and every login, with the login's email masked. Without the block the answer
   for the whole login. `levels_stale` is true when it is over an hour old.
 - `providers[].logins[]`, for a `control` key: the week's `used_percent`, the free resets, and
   `usd_per_percent`, what one percent of the login's week is worth. It is learned over seven
-  days from the ledger's dollars and the login's own meter. Claude starts at $15, Codex at
-  `null` until its first 10 percent.
+  days, or from the last two blocks when those are older, from the ledger's dollars and the
+  login's own meter, in blocks of 10 percent. Until a login has a block of its own, it goes by
+  the provider's other logins, so on a smaller plan it holds too little until then. When none
+  has one, Claude goes by $28 and Codex is `null`.
 - `providers[].error_check`: of the last 10 blocks of 10 percent, how many the ledger's
-  dollars predicted within `hold-margin`. 9 of them have to pass.
+  dollars predicted within `hold-margin`. 9 of them have to pass. `failing_since` is set once
+  that can't happen any more, so with the second bad one.
 - `outside_use`: blocks in which the meter moved far more than the ledger explains, so the
-  login was used elsewhere. They teach no rate, and count in the check.
+  login was used elsewhere. They teach no rate, and count in the check. A login's first block
+  is measured against its own average, so steady use elsewhere shows only in the check.
 - `providers[].spare`: whether it is `open`, `since` when, when and why it last closed, what is
   left of it (`usd_now`), and what is expected by `expected_until` (`usd_expected`).
 - `limits`, `changes` and each key's `mode`, `mode_in_file` and `mode_until`: what is changed
