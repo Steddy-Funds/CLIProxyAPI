@@ -154,24 +154,37 @@ type gatewayFiles struct {
 	env                []string
 }
 
+const (
+	firstGatewayPort       = 20000
+	gatewayPorts           = 10000
+	portsOfOneTestsProcess = 500
+)
+
+var gatewayPortsTaken atomic.Int64
+
+func portNoOtherServerIsGiven(t *testing.T) int {
+	t.Helper()
+	for range portsOfOneTestsProcess {
+		port := firstGatewayPort + (os.Getpid()*portsOfOneTestsProcess+int(gatewayPortsTaken.Add(1)))%gatewayPorts
+		if listener, err := net.Listen("tcp", fmt.Sprint("127.0.0.1:", port)); err == nil {
+			_ = listener.Close()
+			return port
+		}
+	}
+	t.Fatal("no port is free for a gateway")
+	return 0
+}
+
 func gatewayIn(t *testing.T, upstream, block string) gatewayFiles {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	if err = listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
+	port, dir := portNoOtherServerIsGiven(t), t.TempDir()
 	files := gatewayFiles{dir: dir, config: filepath.Join(dir, "config.yaml"), names: filepath.Join(dir, "key-names.json"), port: port}
 	var names []string
 	for key, name := range map[string]string{"client-product": "product", "client-agent": "agent", "client-manager": "manager", "client-long": "long"} {
 		sum := sha256.Sum256([]byte(key))
 		names = append(names, fmt.Sprintf("%q:%q", hex.EncodeToString(sum[:]), name))
 	}
-	if err = os.WriteFile(files.names, []byte(`{"version":1,"names":{`+strings.Join(names, ",")+`}}`), 0o600); err != nil {
+	if err := os.WriteFile(files.names, []byte(`{"version":1,"names":{`+strings.Join(names, ",")+`}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	files.write(t, upstream, block)

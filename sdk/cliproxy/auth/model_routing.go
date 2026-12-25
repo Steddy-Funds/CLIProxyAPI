@@ -418,7 +418,7 @@ func (m *Manager) executeRoutedStream(ctx context.Context, plan modelRoutePlan, 
 		if modelRouteFallbackReason(err) == "" {
 			bootstrap.modelRouteTerminal = true
 		}
-		return streamErrorResult(bootstrap.Headers(), err), nil
+		return streamBootstrapFailure(ctx, bootstrap, err)
 	}
 	return nil, err
 }
@@ -427,5 +427,6 @@ func streamBootstrapFailure(ctx context.Context, bootstrap *streamBootstrapError
 	if activeModelRoute(ctx) != nil {
 		return nil, err
 	}
+	reportStreamFailure(ctx, err)
 	return streamErrorResult(bootstrap.Headers(), err), nil
 }
