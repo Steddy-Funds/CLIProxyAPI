@@ -1,8 +1,13 @@
 #!/bin/bash
-# usage: test/real-clis.sh <key-budgets block> [test name pattern]
-# Drives the installed claude and codex through a gateway built from this tree, on every key of the block.
-# The providers are fakes, and nothing leaves the machine: it all runs in a network of its own.
 set -euo pipefail
+if [ $# -eq 0 ]; then
+  cat <<'USAGE'
+usage: test/real-clis.sh <key-budgets block> [test name pattern]
+Drives the installed claude and codex through a gateway built from this tree, on every key of the block.
+The providers are fakes, and nothing leaves the machine: it all runs in a network of its own.
+USAGE
+  exit 2
+fi
 block=$(realpath "$1"); pattern=${2:-TestReal}
 cd "$(dirname "$0")/.."
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
