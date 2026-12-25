@@ -13,6 +13,7 @@ import (
 const keyBudgetsGood = `key-budgets:
   enforce: off # comes last
   cushion-percent: 0
+  rates-since: {claude: 2027-01-04T00:00Z}
   prices:
     example-model: {input: 3, output: 15}
   keys:

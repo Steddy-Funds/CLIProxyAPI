@@ -596,8 +596,8 @@ func TestFromTheTimeAPercentChangesItsWorthNothingEarlierCounts(t *testing.T) {
 	if x, y := r.rate(t, a), r.rate(t, b); x != 28 || y != 28 {
 		t.Fatalf("at its time, before the next reading: %v, %v", x, y)
 	}
-	if usd, known := r.book.PerPercent("a", Window5h); known {
-		t.Fatalf("the 5-hour rate goes on at its time: %v", usd)
+	if usd, known := r.book.PerPercent("a", Window5h); known || r.book.OutsideUse("b") != 0 {
+		t.Fatalf("at its time the 5-hour rate is %v, use outside %d", usd, r.book.OutsideUse("b"))
 	}
 	if _, _, ahead := r.book.ChangeAhead("claude", r.now); ahead {
 		t.Fatal("still ahead at its time")
@@ -623,6 +623,27 @@ func TestFromTheTimeAPercentChangesItsWorthNothingEarlierCounts(t *testing.T) {
 	}
 }
 
+func TestTheWorthChangesOverByTheClockThatEndsTheAnnouncement(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	r.elevenPoints(m, 57)
+	date := r.now.Add(time.Hour)
+	r.since = date
+	for _, tc := range []struct {
+		at     time.Duration
+		ahead  bool
+		worth  float64
+		blocks int
+	}{{-time.Second, true, 57, 1}, {0, false, 28, 0}, {time.Second, false, 28, 0}} {
+		r.now = date.Add(tc.at)
+		_, _, ahead := r.book.ChangeAhead("claude", r.now)
+		if got, check := r.rate(t, m), r.book.Check("claude"); ahead != tc.ahead || !near(got, tc.worth, 0.01) || check.Blocks != tc.blocks {
+			t.Errorf("%s from the date, with no reading since: ahead %v, worth %v, check %+v", tc.at, ahead, got, check)
+		}
+	}
+}
+
 func TestATimeInThePastKeepsWhatBeganAfterIt(t *testing.T) {
 	m := claude("a")
 	r := newRig(m)
@@ -640,6 +661,9 @@ func TestATimeInThePastKeepsWhatBeganAfterIt(t *testing.T) {
 	r.use(m, 5*30, 5)
 	r.poll()
 	r.since = changed
+	if check := r.book.Check("claude"); r.rate(t, m) != 28 || check.Blocks != 0 {
+		t.Fatalf("before the next poll: rate %v, check %+v", r.rate(t, m), check)
+	}
 	r.poll()
 	if check := r.book.Check("claude"); !near(r.rate(t, m), 30, 0.01) || check.Blocks != 0 {
 		t.Fatalf("rate %v, and a block judged by what no longer counts stays: %+v", r.rate(t, m), check)
@@ -715,7 +739,7 @@ func TestAReadingFromBeforeTheChangeOpensNoBlock(t *testing.T) {
 	r.meters = append(r.meters, added)
 	known.unread, added.unread, added.readAt = true, true, r.now
 	r.poll()
-	known.unread, added.unread = false, false
+	known.unread, added.unread, r.since = false, false, time.Time{}
 	for _, m := range r.meters {
 		m.used += 2
 	}
@@ -731,6 +755,21 @@ func TestAReadingFromBeforeTheChangeOpensNoBlock(t *testing.T) {
 	}
 }
 
+func TestWhatATimeDropsStaysGoneWithTheSetting(t *testing.T) {
+	m := claude("a")
+	r := newRig(m)
+	r.poll()
+	r.elevenPoints(m, 57)
+	m.unread, r.since = true, r.now.Add(time.Hour)
+	r.now = r.since
+	r.poll()
+	r.since = time.Time{}
+	r.restart()
+	if got := r.rate(t, m); got != 28 {
+		t.Fatalf("rate %v: the drop wasn't kept", got)
+	}
+}
+
 func TestAProviderThatIsReadyStaysReadyWhenItsCheckStartsAgain(t *testing.T) {
 	m := claude("a")
 	r := newRig(m)
@@ -741,7 +780,10 @@ func TestAProviderThatIsReadyStaysReadyWhenItsCheckStartsAgain(t *testing.T) {
 	for r.book.Check("claude").FailingSince.IsZero() {
 		r.elevenPoints(m, 15)
 	}
-	r.since = r.now.Add(time.Minute)
+	r.since = r.now
+	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() {
+		t.Fatalf("before the next poll: %+v", check)
+	}
 	r.poll()
 	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 0 || !check.FailingSince.IsZero() {
 		t.Fatalf("started again: %+v", check)
@@ -753,6 +795,11 @@ func TestAProviderThatIsReadyStaysReadyWhenItsCheckStartsAgain(t *testing.T) {
 	r.elevenPoints(m, 28)
 	if check := r.book.Check("claude"); !check.Ready || check.Blocks != 2 || check.Good != 0 || check.FailingSince.IsZero() {
 		t.Fatalf("two bad blocks, so nine of ten can't pass any more: %+v", check)
+	}
+	r.margin = 5
+	r.poll()
+	if check := r.book.Check("claude"); !check.FailingSince.IsZero() || check.Blocks != 2 {
+		t.Fatalf("none of them is bad any more: %+v", check)
 	}
 }
 
