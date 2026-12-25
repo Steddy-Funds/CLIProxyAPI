@@ -21,7 +21,8 @@ type BudgetTurn struct {
 	view    View
 	closed  bool
 
-	fallbackOf string
+	asked  string
+	served modelRouteStep
 }
 
 type budgetTurnContextKey struct{}
@@ -38,25 +39,41 @@ func (t *BudgetTurn) RunsOn(loginID string) {
 	t.loginID = loginID
 }
 
-func noteModelOfTurn(ctx context.Context, asked, served string) {
-	turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn)
-	if !ok {
-		return
-	}
-	turn.mu.Lock()
-	defer turn.mu.Unlock()
-	turn.fallbackOf = ""
-	if !sameCanonicalModelKey(served, asked) {
-		turn.fallbackOf = asked
+func noteStepOfTurn(ctx context.Context, asked string, served modelRouteStep) {
+	if turn, ok := ctx.Value(budgetTurnContextKey{}).(*BudgetTurn); ok {
+		turn.mu.Lock()
+		defer turn.mu.Unlock()
+		turn.asked, turn.served = asked, served
 	}
 }
 
 func (m *Manager) runsOnAFallbackNotForItsKey(ctx context.Context, turn *BudgetTurn) bool {
 	turn.mu.Lock()
-	asked := turn.fallbackOf
+	asked, served := turn.asked, turn.served
 	turn.mu.Unlock()
+	return m.isFallbackNotForItsKey(ctx, asked, served)
+}
+
+func (m *Manager) LoginIsAFallbackNotForItsKey(ctx context.Context, model, loginID string) bool {
+	if m == nil || m.HomeEnabled() {
+		return false
+	}
+	m.mu.RLock()
+	login := m.auths[loginID]
+	provider := canonicalSchedulingProvider(executorKeyFromAuth(login))
+	m.mu.RUnlock()
+	return login != nil && m.isFallbackNotForItsKey(ctx, model, modelRouteStep{model, provider})
+}
+
+func (m *Manager) isFallbackNotForItsKey(ctx context.Context, asked string, served modelRouteStep) bool {
 	route, _ := m.modelRoute(thinking.ParseSuffix(asked).ModelName)
-	return slices.Contains(route.ExceptKeys, BudgetKeyFromContext(ctx))
+	if !slices.Contains(route.ExceptKeys, BudgetKeyFromContext(ctx)) {
+		return false
+	}
+	ofTheRoute := len(route.Providers) == 0 || slices.ContainsFunc(route.Providers, func(provider string) bool {
+		return canonicalSchedulingProvider(provider) == served.provider
+	})
+	return !ofTheRoute || !sameCanonicalModelKey(served.model, asked)
 }
 
 func (t *BudgetTurn) End() {

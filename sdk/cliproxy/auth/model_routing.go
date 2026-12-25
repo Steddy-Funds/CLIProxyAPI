@@ -364,7 +364,7 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			if step.provider == "antigravity" {
 				stepCtx = withAntigravityRequestCredentialTracking(stepCtx, stepReq, stepOpts)
 			}
-			noteModelOfTurn(ctx, req.Model, step.model)
+			noteStepOfTurn(ctx, req.Model, step)
 			response, err := direct(stepCtx, []string{step.provider}, stepReq, stepOpts)
 			if err == nil {
 				if step != plan.steps[0] || step.model != req.Model {

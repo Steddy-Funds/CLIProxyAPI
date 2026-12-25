@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -105,27 +107,41 @@ func TestExceptKeysStayOnTheProvidersOfTheRoute(t *testing.T) {
 }
 
 func TestATurnOfAnExceptKeyLeavesTheFallbackItsConnectionRunsOn(t *testing.T) {
-	for served, first := range map[string]struct{ fails, refused error }{
-		"two": {modelRouteQuotaError(), errBoundToAFallback},
-		"one": {nil, nil},
+	toCodex := []internalconfig.ModelRouteTarget{{Model: codexModel}}
+	toAnotherProvider := []internalconfig.ModelRouteTarget{{Model: budgetModel, Providers: []string{"antigravity"}}}
+	for name, first := range map[string]struct {
+		fallbacks []internalconfig.ModelRouteTarget
+		fails     error
+		served    string
+		refused   error
+	}{
+		"another model":       {toCodex, modelRouteQuotaError(), "two", errBoundToAFallback},
+		"another provider":    {toAnotherProvider, modelRouteQuotaError(), "elsewhere", errBoundToAFallback},
+		"the route's own one": {toCodex, nil, "one", nil},
 	} {
-		t.Run(served, func(t *testing.T) {
-			r := newModelRouteTest(t, budgetModel, codexModel)
+		t.Run(name, func(t *testing.T) {
+			r := newModelRouteTest(t, budgetModel)
+			r.cfg.ModelRouting.Routes[0].Providers = []string{"claude"}
+			r.cfg.ModelRouting.Routes[0].Fallbacks = first.fallbacks
 			r.cfg.ModelRouting.Routes[0].ExceptKeys = []string{"agents"}
 			r.manager.SetConfig(r.cfg)
 			r.loginAs("one", "claude", nil)
 			r.loginAs("two", "codex", nil)
+			r.login("elsewhere", "antigravity", budgetModel)
 			r.fail["one"] = first.fails
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ctx, turn := WithBudgetTurn(WithBudgetKey(ctx, "app"))
-			result, err := r.manager.ExecuteStream(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
+			result, err := r.manager.ExecuteStream(ctx, []string{"claude", "antigravity"}, cliproxyexecutor.Request{Model: budgetModel}, cliproxyexecutor.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			for range result.Chunks {
 			}
-			turn.RunsOn(served)
+			if served, _, _ := strings.Cut(r.calls[len(r.calls)-1], "@"); served != first.served {
+				t.Fatalf("%v", r.calls)
+			}
+			turn.RunsOn(first.served)
 			if err := r.manager.AdmitNextTurn(ctx, turn); err != nil {
 				t.Error(err)
 			}
