@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,7 +33,10 @@ var loginsOffStatus = map[refusalPath]struct {
 	otherPath:    {http.StatusServiceUnavailable, "api_error"},
 }
 
-type LoginsOff struct{ Providers []string }
+type LoginsOff struct {
+	Providers []string
+	toldAs    int
+}
 
 type loginsOffError struct {
 	Type     string `json:"type"`
@@ -65,7 +69,15 @@ func providerNames(providers []string) string {
 	return strings.Join(names, " and ")
 }
 
-func (o *LoginsOff) StatusCode() int { return loginsOffStatus[otherPath].status }
+func (o *LoginsOff) StatusCode() int { return o.statusOn(otherPath) }
+
+func (o *LoginsOff) ToldAs(status int) *LoginsOff {
+	return &LoginsOff{Providers: o.Providers, toldAs: status}
+}
+
+func (o *LoginsOff) statusOn(path refusalPath) int {
+	return cmp.Or(o.toldAs, loginsOffStatus[path].status)
+}
 
 func (o *LoginsOff) body(path refusalPath) loginsOffBody {
 	return loginsOffBody{Error: loginsOffError{
@@ -78,7 +90,7 @@ func (o *LoginsOff) answer(path refusalPath, _ time.Time) refusalAnswer {
 	if path == messagesPath {
 		body.Type = "error"
 	}
-	return refusalAnswer{status: loginsOffStatus[path].status, body: mustMarshal(body)}
+	return refusalAnswer{status: o.statusOn(path), body: mustMarshal(body)}
 }
 
 func (o *LoginsOff) websocketFrame(time.Time) []byte {

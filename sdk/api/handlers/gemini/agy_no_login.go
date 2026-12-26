@@ -30,6 +30,11 @@ func whatAgyStopsOn(request *http.Request, msg *interfaces.ErrorMessage) *interf
 	if msg == nil || msg.StatusCode != http.StatusServiceUnavailable || !isAgyGatewayClient(request.UserAgent()) {
 		return msg
 	}
+	if off, everyLoginIsOff := errors.AsType[*coreauth.LoginsOff](msg.Error); everyLoginIsOff {
+		told := *msg
+		told.StatusCode, told.Error = http.StatusBadRequest, off.ToldAs(http.StatusBadRequest)
+		return &told
+	}
 	noLogin, ok := errors.AsType[*coreauth.NoLogin](msg.Error)
 	if !ok {
 		return msg
