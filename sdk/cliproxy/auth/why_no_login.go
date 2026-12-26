@@ -28,6 +28,12 @@ func (e *NoLogin) UsedUp() (provider string, opens time.Time, usedUp bool) {
 	return e.opensOn, e.opens, e.usedUp
 }
 
+func (e *NoLogin) NeedsNewSignIn() bool { return !e.usedUp }
+
+func (e *NoLogin) OpensIn() (wait time.Duration, known bool) {
+	return e.opens.Sub(e.now).Round(time.Second), e.usedUp && e.toldWhen
+}
+
 func (e *NoLogin) Error() string {
 	if isAlreadyToldUntilWhen(e.err) {
 		return e.err.Error()
@@ -37,8 +43,9 @@ func (e *NoLogin) Error() string {
 	if !e.usedUp {
 		return fmt.Sprintf("%sGateway: every %s login needs a new sign-in: %s", code, providerNames(e.providers), text)
 	}
+	wait, _ := e.OpensIn()
 	return fmt.Sprintf("%sGateway: every %s login has used up its limit: %s. Opens %s. (reset after %s)",
-		code, providerNames(e.providers), text, e.opens.UTC().Format("2006-01-02 15:04Z"), e.opens.Sub(e.now).Round(time.Second))
+		code, providerNames(e.providers), text, e.opens.UTC().Format("2006-01-02 15:04Z"), wait)
 }
 
 func isAlreadyToldUntilWhen(err error) bool {

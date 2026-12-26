@@ -49,6 +49,13 @@ func startGoogleGateway(t *testing.T, routing string, says func(opens time.Time)
 
 func startGoogleGatewayPerModel(t *testing.T, routing string, says func(model string, opens time.Time) string) googleGateway {
 	t.Helper()
+	return startGoogleGatewayAnswering(t, routing, func(model string, opens time.Time) (int, string) {
+		return http.StatusTooManyRequests, says(model, opens)
+	})
+}
+
+func startGoogleGatewayAnswering(t *testing.T, routing string, says func(model string, opens time.Time) (status int, body string)) googleGateway {
+	t.Helper()
 	upstream, _ := fakeUpstream(t)
 	fake := fakeProvidersBehindAProxy(t)
 	fake.opensAt = time.Now().Add(150 * time.Minute).Truncate(time.Minute).Add(30 * time.Second)
@@ -59,10 +66,14 @@ func startGoogleGatewayPerModel(t *testing.T, routing string, says func(model st
 		case strings.HasSuffix(r.URL.Path, "enerateContent"):
 			calls.Add(1)
 			body, _ := io.ReadAll(r.Body)
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, says(ojson.GetBytes(body, "model").String(), fake.opensAt))
+			status, answer := says(ojson.GetBytes(body, "model").String(), fake.opensAt)
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, answer)
 		case strings.HasSuffix(r.URL.Path, ":fetchAvailableModels"):
 			_, _ = io.WriteString(w, googleModels)
+		case r.URL.Path == "/token":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`)
 		default:
 			_, _ = io.WriteString(w, "{}")
 		}
