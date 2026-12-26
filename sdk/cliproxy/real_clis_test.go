@@ -4,6 +4,7 @@ package cliproxy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -245,6 +246,8 @@ type realClis struct {
 	files gatewayFiles
 	block string
 	keys  []clientKey
+
+	codexModel string
 }
 
 func (r *realClis) names() (names []string) {
@@ -567,7 +570,7 @@ func (r *realClis) runWith(t *testing.T, cli, key, what string) (said string, re
 		env = append(env, "CLAUDE_CONFIG_DIR="+home, "ANTHROPIC_BASE_URL="+f.url, "ANTHROPIC_AUTH_TOKEN="+key, "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1", "DISABLE_ERROR_REPORTING=1")
 	} else {
 		env = append(env, "CODEX_HOME="+home)
-		mustWrite(t, filepath.Join(home, "config.toml"), fmt.Sprintf("model = \"gpt-6.2-sol\"\nmodel_provider = \"gw\"\n[model_providers.gw]\nname = \"gw\"\nbase_url = \"%s/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nsupports_websockets = %t\n[analytics]\nenabled = false\n", f.url, cli == "codex-ws"))
+		mustWrite(t, filepath.Join(home, "config.toml"), fmt.Sprintf("model = %q\nmodel_provider = \"gw\"\n[model_providers.gw]\nname = \"gw\"\nbase_url = \"%s/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nsupports_websockets = %t\n[analytics]\nenabled = false\n", cmp.Or(r.codexModel, "gpt-6.2-sol"), f.url, cli == "codex-ws"))
 		mustWrite(t, filepath.Join(home, "auth.json"), `{"OPENAI_API_KEY":"`+key+`"}`)
 		args = []string{"codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", prompts[what]}
 	}
@@ -743,5 +746,29 @@ func TestRealClisStopAtASpentChildKey(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRealCodexStopsWhenGoogleIsUsedUp(t *testing.T) {
+	t.Parallel()
+	for _, cli := range []string{"codex-http", "codex-ws"} {
+		t.Run(cli, func(t *testing.T) {
+			t.Parallel()
+			g := startGoogleGateway(t, noRoutes, googleIsUsedUpUntil)
+			codex := &realClis{gateway: g.gateway, codexModel: googleModel}
+			for _, run := range []string{"the call that uses it up", "the next one"} {
+				said, requests, _ := codex.runWith(t, cli, "client-agent", "hello")
+				t.Logf("%s: the client says:\n%s", run, said)
+				asked := slices.DeleteFunc(slices.Clone(requests), func(request string) bool {
+					return !strings.HasPrefix(request, "POST ") && request != "WS > response.create"
+				})
+				if len(asked) != 1 || !strings.Contains(said, g.fake.opensAt.Local().Format("3:04 PM")) {
+					t.Errorf("%s: requests: %s", run, strings.Join(requests, " | "))
+				}
+			}
+			if calls := g.calls.Load(); calls != 1 {
+				t.Errorf("%d calls reached Google", calls)
+			}
+		})
 	}
 }
