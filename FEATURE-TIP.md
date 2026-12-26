@@ -18,6 +18,7 @@
 | [#43](https://github.com/Steddy-Funds/CLIProxyAPI/pull/43) | `/v1/budgets` says for every key what each pool of logins has left of its week, over how many logins, and the next reset. It only informs | [Key budgets](docs/key-budgets.md), `providers[].week`. Nothing to configure |
 | [#42](https://github.com/Steddy-Funds/CLIProxyAPI/pull/42) | Antigravity's own `agy`, in its gateway mode, is listed the models this gateway's Antigravity logins offer, with their thinking levels, in one fixed order. Every other client's list stays as it was | Nothing to set. `agy` is told by its User-Agent. |
 | [#45](https://github.com/Steddy-Funds/CLIProxyAPI/pull/45), [#46](https://github.com/Steddy-Funds/CLIProxyAPI/pull/46), [#51](https://github.com/Steddy-Funds/CLIProxyAPI/pull/51) | A key with `may-have-children` can give a part of its work a key of its own, with a cap in dollars that also holds with `enforce: off`. A child's call is its parent's in everything else, and what the child is refused never counts on the parent | [Key budgets](docs/key-budgets.md#child-keys), `may-have-children`, `/v1/budgets/keys` |
+| [#53](https://github.com/Steddy-Funds/CLIProxyAPI/pull/53) | When every Google login is used up, Codex's paths say so and until when, from the first call on, so Codex stops after one call. The same for a used-up Claude login on the first call | [Key budgets](docs/key-budgets.md). Needs a `key-budgets` block to list it in `last_refused`, the answer itself needs nothing |
 
 ## Updating the fork
 
