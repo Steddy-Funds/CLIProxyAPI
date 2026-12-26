@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -34,9 +35,17 @@ func googleSaysItIsUsedUp(refusal *Error) bool {
 }
 
 func googleNamesItsReset(refusal *Error) bool {
-	for _, detail := range ojson.Get(refusal.Message, "error.details").Array() {
-		if detail.Get("metadata.quotaResetDelay").String() != "" || detail.Get("retryDelay").String() != "" {
-			return true
+	delayFields := map[string][]string{
+		"type.googleapis.com/google.rpc.RetryInfo": {"retryDelay", "retry_delay"},
+		"type.googleapis.com/google.rpc.ErrorInfo": {"metadata.quotaResetDelay", "metadata.quota_reset_delay"},
+	}
+	for _, details := range ojson.GetMany(refusal.Message, "error.details", "response.error.details", "0.error.details", "0.response.error.details") {
+		for _, detail := range details.Array() {
+			for _, field := range delayFields[detail.Get("@type").String()] {
+				if delay, err := time.ParseDuration(detail.Get(field).String()); err == nil && delay > 0 {
+					return true
+				}
+			}
 		}
 	}
 	return false

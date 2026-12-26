@@ -18,20 +18,29 @@ func TestCodexIsToldWhenGoogleOpensOnlyInGooglesOwnWords(t *testing.T) {
 		full  = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}`
 		delay = `{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"20m0s"}}`
 		retry = `{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1200s"}`
+		bare  = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"no","details":[%s]}}`
 	)
 	model := servedModel("antigravity")
 	for name, says := range map[string]struct {
+		body    string
 		details []string
 		opens   time.Duration
 		told    bool
 	}{
-		"soon, by the quota's own delay":       {[]string{delay}, 20 * time.Minute, true},
-		"soon, by the retry delay":             {[]string{quota, retry}, 20 * time.Minute, true},
-		"soon, and Google names no time":       {[]string{quota}, 20 * time.Minute, false},
-		"in hours":                             {[]string{quota}, 5 * time.Hour, true},
-		"no time":                              {[]string{quota}, 0, false},
-		"the model is full too":                {[]string{delay, full}, 5 * time.Hour, false},
-		"a retry delay without a used-up word": {[]string{retry}, 5 * time.Hour, false},
+		"soon, by the quota's own delay":       {bare, []string{delay}, 20 * time.Minute, true},
+		"soon, by the retry delay":             {bare, []string{quota, retry}, 20 * time.Minute, true},
+		"soon, and Google names no time":       {bare, []string{quota}, 20 * time.Minute, false},
+		"in hours":                             {bare, []string{quota}, 5 * time.Hour, true},
+		"no time":                              {bare, []string{quota}, 0, false},
+		"the model is full too":                {bare, []string{delay, full}, 5 * time.Hour, false},
+		"a retry delay without a used-up word": {bare, []string{retry}, 5 * time.Hour, false},
+		"soon, in a list":                      {"[" + bare + "]", []string{quota, retry}, 20 * time.Minute, true},
+		"soon, in a response":                  {`{"response":` + bare + `}`, []string{delay}, 20 * time.Minute, true},
+		"soon, in a response in a list":        {`[{"response":` + bare + `}]`, []string{delay}, 20 * time.Minute, true},
+		"soon, in snake case":                  {bare, []string{strings.Replace(delay, "quotaResetDelay", "quota_reset_delay", 1)}, 20 * time.Minute, true},
+		"soon, by a snake case retry delay":    {bare, []string{quota, strings.Replace(retry, "retryDelay", "retry_delay", 1)}, 20 * time.Minute, true},
+		"soon, and the delay is no time":       {bare, []string{strings.Replace(delay, "20m0s", "later", 1)}, 20 * time.Minute, false},
+		"soon, and the delay is zero":          {bare, []string{quota, strings.Replace(retry, "1200s", "0s", 1)}, 20 * time.Minute, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			test := newModelRouteTest(t, model)
@@ -41,7 +50,7 @@ func TestCodexIsToldWhenGoogleOpensOnlyInGooglesOwnWords(t *testing.T) {
 			})
 			result := Result{AuthID: id, Provider: "antigravity", Model: model, Error: &Error{
 				HTTPStatus: http.StatusTooManyRequests,
-				Message:    fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"no","details":[%s]}}`, strings.Join(says.details, ",")),
+				Message:    fmt.Sprintf(says.body, strings.Join(says.details, ",")),
 			}}
 			if says.opens > 0 {
 				result.RetryAfter = &says.opens
