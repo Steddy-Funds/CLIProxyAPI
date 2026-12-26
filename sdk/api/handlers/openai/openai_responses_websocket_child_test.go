@@ -182,7 +182,7 @@ func TestOnlyARealErrorOnAChildsSteeredConnectionWritesAnErrorLog(t *testing.T) 
 				}
 			}
 			_ = conn.Close()
-			<-g.ended
+			g.handlers.Wait()
 			if logs, err := filepath.Glob(filepath.Join(g.logs, "error-*.log")); err != nil || len(logs) != test.logs {
 				t.Errorf("%d error logs, want %d: %v", len(logs), test.logs, err)
 			}

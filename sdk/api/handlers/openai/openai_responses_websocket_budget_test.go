@@ -80,8 +80,8 @@ type steeredGateway struct {
 	finish chan struct{}
 	refuse map[int]string
 
-	logs  string
-	ended chan struct{}
+	logs     string
+	handlers sync.WaitGroup
 }
 
 const (
@@ -96,7 +96,7 @@ func steeredGatewayWith(t *testing.T, logins ...string) *steeredGateway {
 
 func steeredGatewayOf(t *testing.T, prepare func(*OpenAIResponsesAPIHandler), logins ...string) *steeredGateway {
 	t.Helper()
-	g := &steeredGateway{t: t, budget: &turnBudget{}, model: steeredModel, finish: make(chan struct{}, 16), logs: t.TempDir(), ended: make(chan struct{}, 16)}
+	g := &steeredGateway{t: t, budget: &turnBudget{}, model: steeredModel, finish: make(chan struct{}, 16), logs: t.TempDir()}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if err != nil {
@@ -156,15 +156,19 @@ func steeredGatewayOf(t *testing.T, prepare func(*OpenAIResponsesAPIHandler), lo
 	prepare(h)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
+		g.handlers.Add(1)
+		defer g.handlers.Done()
 		c.Next()
-		g.ended <- struct{}{}
 	}, middleware.RequestLoggingMiddleware(logging.NewFileRequestLogger(false, g.logs, "", 10)))
 	router.GET("/v1/responses", func(c *gin.Context) {
 		c.Request = c.Request.WithContext(coreauth.WithBudgetKey(c.Request.Context(), "main"))
 		h.ResponsesWebsocket(c)
 	})
 	downstream := httptest.NewServer(router)
-	t.Cleanup(downstream.Close)
+	t.Cleanup(func() {
+		downstream.Close()
+		g.handlers.Wait()
+	})
 	g.url = "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
 	return g
 }
