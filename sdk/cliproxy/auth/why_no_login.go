@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -100,7 +101,7 @@ func whyLoginIsBlocked(ctx context.Context, auth *Auth, model string, now time.T
 
 func usedUpRefusal(auth *Auth, model string) *Error {
 	if state := existingModelState(auth, model); state != nil && state.LastError != nil {
-		if errorBodyHasPositiveQuotaClassification(state.LastError) {
+		if saysItIsUsedUp(state.LastError) {
 			return state.LastError
 		}
 		oneLimitForAllModels := state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota"
@@ -108,14 +109,22 @@ func usedUpRefusal(auth *Auth, model string) *Error {
 			return nil
 		}
 	}
-	if auth.LastError != nil && errorBodyHasPositiveQuotaClassification(auth.LastError) {
+	if auth.LastError != nil && saysItIsUsedUp(auth.LastError) {
 		return auth.LastError
 	}
 	return nil
 }
 
+func saysItIsUsedUp(refusal *Error) bool {
+	return errorBodyHasPositiveQuotaClassification(refusal) || googleSaysItIsUsedUp(refusal)
+}
+
 func namesItsReset(refusal *Error) bool {
-	said := ojson.Get(refusal.Message, "error")
+	return codexIsToldTheReset(refusal.Message) || googleNamesItsReset(refusal)
+}
+
+func codexIsToldTheReset(body string) bool {
+	said := ojson.Get(body, "error")
 	return said.Get("resets_at").Int() > 0 || said.Get("resets_in_seconds").Int() > 0
 }
 
@@ -128,6 +137,11 @@ func isOwnBackoff(auth *Auth, model string, opens, now time.Time) bool {
 }
 
 func (m *Manager) whyNoLogin(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	if err != nil && isOnCodexPath(ctx) && !codexIsToldTheReset(extractErrorBody(err)) {
+		if noLogin, ok := errors.AsType[*NoLogin](m.usedUpNowOr(ctx, err, steps, opts)); ok && noLogin.toldWhen {
+			return noLogin
+		}
+	}
 	coolingDown := isAlreadyToldUntilWhen(err)
 	unavailable, ok := errors.AsType[*Error](err)
 	if (!ok || unavailable.Code != "auth_unavailable" && unavailable.Code != "auth_not_found") && !coolingDown || m.HomeEnabled() || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
@@ -176,7 +190,11 @@ func (m *Manager) whatBlocksEveryLogin(ctx context.Context, steps []modelRouteSt
 				!eligibility.allows(auth, step.model) || !m.listsOrIsAboutToListModel(cfg, models, auth, step.model) {
 				continue
 			}
-			block := whyLoginIsBlocked(ctx, auth, m.selectionModelForAuth(auth, step.model), now, opts)
+			model := m.selectionModelForAuth(auth, step.model)
+			block := whyLoginIsBlocked(ctx, auth, model, now, opts)
+			if variant := googleVariantFor(ctx, auth, step.model, model, opts, cfg); block.why == notNamed && variant != "" {
+				block = whyLoginIsBlocked(ctx, auth, variant, now, opts)
+			}
 			switch block.why {
 			case limitUsedUp:
 				left.usedUp = append(left.usedUp, step.provider)
@@ -200,8 +218,23 @@ func (m *Manager) whyTheCallFailed(ctx context.Context, view View, err error, st
 	return m.usedUpOr(ctx, view, err, steps, opts)
 }
 
+func isOnCodexPath(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	call, ok := ctx.Value("gin").(*gin.Context)
+	return ok && call != nil && refusalPathOf(call.Request) == codexPath
+}
+
 func (m *Manager) usedUpOr(ctx context.Context, view View, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
-	if err == nil || view.reportFailed == nil || m.HomeEnabled() || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
+	if view.reportFailed == nil {
+		return err
+	}
+	return m.usedUpNowOr(ctx, err, steps, opts)
+}
+
+func (m *Manager) usedUpNowOr(ctx context.Context, err error, steps []modelRouteStep, opts cliproxyexecutor.Options) error {
+	if err == nil || m.HomeEnabled() || isRequestStopError(err) || IsExplicitSchedulerRejection(err) {
 		return err
 	}
 	err = unwrapExecutionBoundaryError(err)
