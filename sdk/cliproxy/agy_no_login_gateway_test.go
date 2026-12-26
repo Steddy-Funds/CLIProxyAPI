@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	agyUserAgent     = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; auth_method=gateway)"
-	agyOnGoogleLogin = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)"
-	sayHi            = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
-	googleSignedOut  = `{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}`
+	agyUserAgent               = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; auth_method=gateway)"
+	agyOnGoogleLogin           = "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)"
+	sayHi                      = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	everyAntigravityLoginIsOff = "Gateway: every Antigravity login is switched off in the gateway's dashboard. Switch one on to go on. Signing in again won't help."
+	googleSignedOut            = `{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}`
 )
 
 type refusedCall struct {
@@ -92,20 +93,23 @@ func TestAntigravityStopsWhenNoLoginCanServe(t *testing.T) {
 	for name, state := range map[string]struct {
 		routing               string
 		claudeSays, codexSays int32
+		claudeIsOff           bool
 		status                int
 		says                  func(noLoginGateway) func(string) bool
 	}{
-		"a sign-in is needed":               {codexOnlyRoute, aLoginServes, aLoginIsSignedOut, http.StatusBadRequest, exactly(needsASignIn)},
-		"used up":                           {codexOnlyRoute, aLoginServes, aLoginIsUsedUp, http.StatusTooManyRequests, usedUpFor("Codex")},
-		"some of each and one opens":        {claudeAndCodexRoutes, aLoginIsSignedOut, aLoginIsUsedUp, http.StatusTooManyRequests, usedUpFor("Codex")},
-		"both used up":                      {claudeAndCodexRoutes, aLoginIsUsedUp, aLoginIsUsedUp, http.StatusTooManyRequests, usedUpFor("Claude and Codex")},
-		"used up and no time is known":      {codexOnlyRoute, aLoginServes, aLoginIsUsedUpWithNoTime, http.StatusServiceUnavailable, startingWith("auth_unavailable: Gateway: every Codex login has used up its limit: ")},
-		"a short cooldown for an error":     {codexOnlyRoute, aLoginServes, aLoginFails, http.StatusServiceUnavailable, startingWith(noLoginAndNoReason)},
-		"one signed out and one that fails": {claudeAndCodexRoutes, aLoginFails, aLoginIsSignedOut, http.StatusServiceUnavailable, startingWith(noLoginAndNoReason)},
+		"a sign-in is needed":                 {codexOnlyRoute, aLoginServes, aLoginIsSignedOut, false, http.StatusBadRequest, exactly(needsASignIn)},
+		"used up":                             {codexOnlyRoute, aLoginServes, aLoginIsUsedUp, false, http.StatusTooManyRequests, usedUpFor("Codex")},
+		"some of each and one opens":          {claudeAndCodexRoutes, aLoginIsSignedOut, aLoginIsUsedUp, false, http.StatusTooManyRequests, usedUpFor("Codex")},
+		"both used up":                        {claudeAndCodexRoutes, aLoginIsUsedUp, aLoginIsUsedUp, false, http.StatusTooManyRequests, usedUpFor("Claude and Codex")},
+		"used up and no time is known":        {codexOnlyRoute, aLoginServes, aLoginIsUsedUpWithNoTime, false, http.StatusServiceUnavailable, startingWith("auth_unavailable: Gateway: every Codex login has used up its limit: ")},
+		"a short cooldown for an error":       {codexOnlyRoute, aLoginServes, aLoginFails, false, http.StatusServiceUnavailable, startingWith(noLoginAndNoReason)},
+		"one signed out and one that fails":   {claudeAndCodexRoutes, aLoginFails, aLoginIsSignedOut, false, http.StatusServiceUnavailable, startingWith(noLoginAndNoReason)},
+		"one switched off and one signed out": {claudeAndCodexRoutes, aLoginServes, aLoginIsSignedOut, true, http.StatusBadRequest, exactly(needsASignIn)},
+		"one switched off and one used up":    {claudeAndCodexRoutes, aLoginServes, aLoginIsUsedUp, true, http.StatusTooManyRequests, usedUpFor("Codex")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			g := startNoLoginGateway(t, state.routing, state.claudeSays, state.codexSays, false)
+			g := startNoLoginGateway(t, state.routing, state.claudeSays, state.codexSays, state.claudeIsOff)
 			calls := onGeminiPaths("gpt-6.2-sol")
 			g.untilNoLoginIsLeft(calls[0])
 			g.checkOnlyAgyIsTold(state.status, state.says(g), calls)
@@ -162,33 +166,80 @@ func TestAntigravityGetsTheAnswersThatAlreadyStopItAsTheyAre(t *testing.T) {
 	}
 }
 
-func TestAntigravityIsRefusedByABudgetAndBySwitchedOffLoginsLikeOthers(t *testing.T) {
+func TestAntigravityIsRefusedByABudgetLikeOthers(t *testing.T) {
+	t.Parallel()
+	upstream, _ := fakeUpstream(t)
+	files := gatewayIn(t, upstream, "")
+	files.write(t, upstream, strings.Replace(files.block(), "{name: agent, mode: free, ", "{name: agent, mode: spare, ", 1))
+	g := files.startServing(t, "house-model")
+	for _, call := range onGeminiPaths("claude-opus-5-5") {
+		told, kept := g.refusedAs(agyUserAgent, call), g.refusedAs("", call)
+		if told.status != http.StatusTooManyRequests || !strings.Contains(told.whole, `"code":"gateway_key_budget"`) || withoutTimes(told) != withoutTimes(kept) {
+			t.Errorf("%s: %+v, want %+v", call.path, told, kept)
+		}
+	}
+}
+
+func TestAntigravityStopsWhenEveryLoginIsSwitchedOff(t *testing.T) {
 	t.Parallel()
 	for name, state := range map[string]struct {
-		prepare func(files gatewayFiles, upstream string)
-		status  int
-		code    string
+		routing, model, providers, says string
 	}{
-		"a budget": {func(files gatewayFiles, upstream string) {
-			files.write(t, upstream, strings.Replace(files.block(), "{name: agent, mode: free, ", "{name: agent, mode: spare, ", 1))
-		}, http.StatusTooManyRequests, `"code":"gateway_key_budget"`},
-		"switched-off logins": {func(files gatewayFiles, upstream string) {
-			files.withLoginsForKeys(t, upstream)
-			files.login(t, "claude", "one", true)
-		}, http.StatusServiceUnavailable, `"code":"gateway_logins_off"`},
+		"no route":                            {noRoutes, "claude-opus-5-5", "claude", everyClaudeLoginIsOff},
+		"every model on the route":            {claudeAndCodexRoutes, "gpt-6.2-sol", "claude,codex", bothAreOff},
+		"the model agy asks for, on no route": {noRoutes, "gemini-4-neon", "antigravity", everyAntigravityLoginIsOff},
 	} {
 		t.Run(name, func(t *testing.T) {
-			upstream, _ := fakeUpstream(t)
+			t.Parallel()
+			upstream, attempts := fakeUpstream(t)
 			files := gatewayIn(t, upstream, "")
-			state.prepare(files, upstream)
+			files.withLoginsForKeys(t, upstream)
+			files.edit(t, noRoutes, state.routing)
+			for _, provider := range []string{"claude", "codex", "antigravity"} {
+				files.login(t, provider, "one", true)
+				files.login(t, provider, "two", true)
+			}
 			g := files.startServing(t, "house-model")
-			for _, call := range onGeminiPaths("claude-opus-5-5") {
-				told, kept := g.refusedAs(agyUserAgent, call), g.refusedAs("", call)
-				if told.status != state.status || !strings.Contains(told.whole, state.code) || withoutTimes(told) != withoutTimes(kept) {
-					t.Errorf("%s: %+v, want %+v", call.path, told, kept)
+			before := attempts.Load()
+			calls := append(onGeminiPaths(state.model),
+				pathCall{"/v1beta/interactions", fmt.Sprintf(`{"model":%q,"input":"hi"}`, state.model)},
+				pathCall{"/v1beta/interactions", fmt.Sprintf(`{"model":%q,"input":"hi","stream":true}`, state.model)})
+			if countingFollowsNoRoute := state.routing == noRoutes; countingFollowsNoRoute {
+				calls = append(calls, pathCall{"/v1beta/models/" + state.model + ":countTokens", sayHi})
+			}
+			for _, call := range calls {
+				told := g.refusedAs(agyUserAgent, call)
+				if told.status != http.StatusBadRequest || told.retryAfter != "" {
+					t.Errorf("%s: %+v", call.path, told)
+				}
+				checkLoginsOff(t, ojson.Get(told.whole, "error"), "api_error", state.providers, state.says)
+				for _, other := range []string{"", agyOnGoogleLogin, "google-genai-sdk/1.30.0"} {
+					if kept := g.refusedAs(other, call); kept.status != http.StatusServiceUnavailable || kept.whole != told.whole || kept.retryAfter != "" {
+						t.Errorf("%s as %q: %+v", call.path, other, kept)
+					}
 				}
 			}
+			for _, call := range onAnotherModel(slices.Concat(onOtherPaths(), codexCalls), state.model) {
+				if asAgy, asAnother := g.refusedAs(agyUserAgent, call), g.refusedAs("", call); asAgy != asAnother || strings.Contains(call.path, "/chat/") && asAgy.status != http.StatusServiceUnavailable {
+					t.Errorf("%s: %+v, want %+v", call.path, asAgy, asAnother)
+				}
+			}
+			if attempts.Load() != before {
+				t.Error("a call went upstream")
+			}
 		})
+	}
+}
+
+func TestARouteGoesOnForAntigravityWhenItsFirstModelIsSwitchedOff(t *testing.T) {
+	t.Parallel()
+	upstream, attempts := fakeUpstream(t)
+	g := routedGateway(t, upstream, false, "claude").startServing(t, "house-model", "gpt-6.2-sol")
+	for _, call := range onGeminiPaths("claude-opus-5-5") {
+		before := attempts.Load()
+		if served := g.refusedAs(agyUserAgent, call); served.status != http.StatusOK || attempts.Load() == before {
+			t.Errorf("%s: %+v", call.path, served)
+		}
 	}
 }
 
