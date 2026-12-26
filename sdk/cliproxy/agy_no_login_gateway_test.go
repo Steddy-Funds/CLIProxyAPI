@@ -128,12 +128,16 @@ func TestAntigravityStopsWhenItsOwnLoginCannotServe(t *testing.T) {
 		}
 		g.checkOnlyAgyIsTold(http.StatusTooManyRequests, g.usedUp("Antigravity", "antigravity", "gemini-4-neon-high"), calls)
 	})
-	t.Run("a sign-in is needed", func(t *testing.T) {
-		t.Parallel()
-		g := startGoogleGatewayAnswering(t, noRoutes, func(string, time.Time) (int, string) { return http.StatusUnauthorized, googleSignedOut })
-		g.untilNoLoginIsLeft(calls[0])
-		g.checkOnlyAgyIsTold(http.StatusBadRequest, startingWith("auth_unavailable: Gateway: every Antigravity login needs a new sign-in: no auth available (providers=antigravity, model=gemini-4-neon-high")(g.noLoginGateway), calls)
-	})
+	const sayHiInOneToken = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":1}}`
+	for _, model := range []string{"gemini-4-neon-high", "gemini-4-neon"} {
+		t.Run("a sign-in is needed, asked for "+model, func(t *testing.T) {
+			t.Parallel()
+			calls := append(onGeminiPaths(model), pathCall{"/v1beta/models/" + model + ":generateContent", sayHiInOneToken})
+			g := startGoogleGatewayAnswering(t, noRoutes, func(string, time.Time) (int, string) { return http.StatusUnauthorized, googleSignedOut })
+			g.untilNoLoginIsLeft(calls[0])
+			g.checkOnlyAgyIsTold(http.StatusBadRequest, startingWith("auth_unavailable: Gateway: every Antigravity login needs a new sign-in: no auth available (providers=antigravity, model="+model+";")(g.noLoginGateway), calls)
+		})
+	}
 }
 
 func TestAntigravityGetsTheAnswersThatAlreadyStopItAsTheyAre(t *testing.T) {
