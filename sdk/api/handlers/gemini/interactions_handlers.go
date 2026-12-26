@@ -281,6 +281,7 @@ func (h *GeminiAPIHandler) forwardInteractionsStream(c *gin.Context, flusher htt
 			if errMsg == nil {
 				return
 			}
+			errMsg = whatAgyStopsOn(c.Request, errMsg)
 			h.LoggingAPIResponseError(c, errMsg)
 			status := http.StatusInternalServerError
 			if errMsg.StatusCode > 0 {
