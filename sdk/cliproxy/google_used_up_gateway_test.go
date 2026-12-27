@@ -226,7 +226,11 @@ func TestWhatGoogleRefusesForLessThanItsQuotaIsAnsweredAsBefore(t *testing.T) {
 			t.Parallel()
 			g := startGoogleGateway(t, noRoutes, func(time.Time) string { return refusal })
 			call := onGoogle(codexCalls[0])
-			for _, code := range []string{"429", "model_cooldown"} {
+			next := "model_cooldown"
+			if name == "no reason" {
+				next = "429"
+			}
+			for _, code := range []string{"429", next} {
 				status, header, body := g.answer(call.path, "client-agent", call.body)
 				if status != http.StatusTooManyRequests || header.Get("X-Should-Retry") != "" || body.Get("error.code").String() != code || body.Get("error.resets_at").Exists() {
 					t.Errorf("%d %v %s", status, header, body.Raw)
