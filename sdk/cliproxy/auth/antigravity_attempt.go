@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,8 +20,9 @@ type antigravityModelStateContextKey struct{}
 type antigravityAttemptedModelsContextKey struct{}
 
 type antigravityAttemptedModels struct {
-	mu     sync.Mutex
-	models map[string]string
+	mu           sync.Mutex
+	models       map[string]string
+	bareRefusals map[string]struct{}
 }
 
 func withAntigravityAttemptedModels(ctx context.Context) context.Context {
@@ -33,6 +35,45 @@ func withAntigravityAttemptedModels(ctx context.Context) context.Context {
 	return context.WithValue(ctx, antigravityAttemptedModelsContextKey{}, &antigravityAttemptedModels{})
 }
 
+func antigravityAttempts(ctx context.Context) *antigravityAttemptedModels {
+	if ctx == nil {
+		return nil
+	}
+	tracker, _ := ctx.Value(antigravityAttemptedModelsContextKey{}).(*antigravityAttemptedModels)
+	return tracker
+}
+
+func recordBareGoogleRefusal(ctx context.Context, authID string) {
+	tracker := antigravityAttempts(ctx)
+	if tracker == nil || authID == "" {
+		return
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.bareRefusals == nil {
+		tracker.bareRefusals = make(map[string]struct{})
+	}
+	tracker.bareRefusals[authID] = struct{}{}
+}
+
+func priorGoogleRefusals(ctx context.Context) map[string]struct{} {
+	tried := make(map[string]struct{})
+	if tracker := antigravityAttempts(ctx); tracker != nil {
+		tracker.mu.Lock()
+		maps.Copy(tried, tracker.bareRefusals)
+		tracker.mu.Unlock()
+	}
+	return tried
+}
+
+func clearGoogleRefusals(ctx context.Context) {
+	if tracker := antigravityAttempts(ctx); tracker != nil {
+		tracker.mu.Lock()
+		clear(tracker.bareRefusals)
+		tracker.mu.Unlock()
+	}
+}
+
 func recordAntigravityAttemptedModel(ctx context.Context, authID, model string) {
 	if ctx == nil || authID == "" {
 		return
@@ -41,8 +82,8 @@ func recordAntigravityAttemptedModel(ctx context.Context, authID, model string) 
 	if modelKey == "" {
 		return
 	}
-	tracker, ok := ctx.Value(antigravityAttemptedModelsContextKey{}).(*antigravityAttemptedModels)
-	if !ok || tracker == nil {
+	tracker := antigravityAttempts(ctx)
+	if tracker == nil {
 		return
 	}
 	tracker.mu.Lock()
@@ -57,8 +98,8 @@ func antigravityAttemptedModelForAuth(ctx context.Context, authID string) string
 	if ctx == nil || authID == "" {
 		return ""
 	}
-	tracker, ok := ctx.Value(antigravityAttemptedModelsContextKey{}).(*antigravityAttemptedModels)
-	if !ok || tracker == nil {
+	tracker := antigravityAttempts(ctx)
+	if tracker == nil {
 		return ""
 	}
 	tracker.mu.Lock()

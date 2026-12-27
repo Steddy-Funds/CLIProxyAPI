@@ -1981,6 +1981,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		found   bool
 		minWait time.Duration
 	)
+	bareRefusals := priorGoogleRefusals(ctx)
 	for _, auth := range m.auths {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 			continue
@@ -2028,7 +2029,8 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		// by its actual remaining cooldown (including an explicit zero
 		// hint) instead of gaining the quota wait floor.
 		transientZeroWait := !hasLiveQuotaCooldown(auth, checkModel, now) && hasTransientZeroWaitEligibility(auth, checkModel)
-		if !wasAttempted || coolingDisabled || status != http.StatusTooManyRequests || transientZeroWait {
+		_, bare := bareRefusals[auth.ID]
+		if !bare && (!wasAttempted || coolingDisabled || status != http.StatusTooManyRequests || transientZeroWait) {
 			if next.IsZero() {
 				return 0, true
 			}
@@ -2176,6 +2178,12 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 			}
 			return *retryAfter, true
 		}
+		if status == http.StatusTooManyRequests && isBareGoogleRefusal(attemptProviderFromError(err), Result{Error: resultErrorFromError(err), CredentialScope: isCredentialScopedError(err)}) {
+			if maxWait < minQuotaCooldownFloor {
+				return 0, false
+			}
+			return minQuotaCooldownFloor, true
+		}
 		// Home will provide a cooldown error on the next round if all
 		// credentials are still cooling down; otherwise retry immediately.
 		return 0, true
@@ -2229,6 +2237,9 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if found {
 		if wait > 0 && (maxWait <= 0 || wait > maxWait) {
 			return 0, false
+		}
+		if wait > 0 {
+			clearGoogleRefusals(ctx)
 		}
 		return wait, true
 	}
