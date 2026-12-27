@@ -3171,6 +3171,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 								reusedOpenWindow = quotaForFailure.NextRecoverAt.After(now)
 								baseBackoffBefore = quotaForFailure.BackoffLevel
 								next, backoffLevel = quotaCooldownAfterFailure(quotaForFailure, now)
+								if !reusedOpenWindow && !result.CredentialScope && next.Sub(now) > googleThrottleMax && isGoogleThrottle(auth.Provider, result.Error) {
+									next = now.Add(googleThrottleMax).Round(0)
+									backoffLevel = baseBackoffBefore
+								}
 							}
 							credentialNext = next
 							if isForceResult {
