@@ -33,9 +33,35 @@ func isGoogleThrottle(provider string, refusal *Error) bool {
 	if !strings.EqualFold(strings.TrimSpace(provider), "antigravity") || refusal == nil || isForceCooldownError(refusal) {
 		return false
 	}
+	resourceExhausted := false
+	for _, envelope := range googleErrorEnvelopes(refusal.Message) {
+		if strings.EqualFold(strings.TrimSpace(envelope.Get("status").Str), "RESOURCE_EXHAUSTED") {
+			resourceExhausted = true
+		}
+		message := strings.ToLower(envelope.Get("message").Str)
+		if strings.Contains(message, "exceeded your current quota") ||
+			hasExplicitAntigravityQuotaPhrase(strings.ReplaceAll(message, "resource has been exhausted", "")) {
+			return false
+		}
+		for _, detail := range envelope.Get("details").Array() {
+			switch detail.Get("@type").Str {
+			case "type.googleapis.com/google.rpc.QuotaFailure":
+				return false
+			case "type.googleapis.com/google.rpc.ErrorInfo":
+				if antigravity.IsAntigravityHardBillingReason(detail.Get("reason").Str) {
+					return false
+				}
+			}
+			if googleDetailNamesReset(detail) {
+				return false
+			}
+		}
+	}
+	if !resourceExhausted || errorBodyHasPositiveQuotaClassification(refusal) || hasAntigravityHardQuotaMessageText(refusal.Message) {
+		return false
+	}
 	quotaIsUsedUp, modelIsFull := googleExhaustion(refusal)
-	return !quotaIsUsedUp && !modelIsFull && !googleNamesItsReset(refusal) &&
-		!errorBodyHasPositiveQuotaClassification(refusal) && !hasAntigravityHardQuotaMessageText(refusal.Message)
+	return !quotaIsUsedUp && !modelIsFull
 }
 
 func googleExhaustion(refusal *Error) (quotaIsUsedUp, modelIsFull bool) {
@@ -50,17 +76,47 @@ func googleExhaustion(refusal *Error) (quotaIsUsedUp, modelIsFull bool) {
 	return quotaIsUsedUp, modelIsFull
 }
 
-func googleNamesItsReset(refusal *Error) bool {
-	delayFields := map[string][]string{
-		"type.googleapis.com/google.rpc.RetryInfo": {"retryDelay", "retry_delay"},
-		"type.googleapis.com/google.rpc.ErrorInfo": {"metadata.quotaResetDelay", "metadata.quota_reset_delay"},
+func googleErrorEnvelopes(body string) []ojson.Result {
+	if !ojson.Valid(body) {
+		return nil
 	}
-	for _, details := range ojson.GetMany(refusal.Message, "error.details", "response.error.details", "0.error.details", "0.response.error.details") {
-		for _, detail := range details.Array() {
-			for _, field := range delayFields[detail.Get("@type").String()] {
-				if delay, err := time.ParseDuration(detail.Get(field).String()); err == nil && delay > 0 {
-					return true
-				}
+	var envelopes []ojson.Result
+	for _, entry := range ojson.Parse(body).Array() {
+		for _, envelope := range [...]ojson.Result{entry, entry.Get("error"), entry.Get("response.error")} {
+			if envelope.IsObject() {
+				envelopes = append(envelopes, envelope)
+			}
+		}
+	}
+	return envelopes
+}
+
+func googleDetailNamesReset(detail ojson.Result) bool {
+	var fields []string
+	switch detail.Get("@type").Str {
+	case "type.googleapis.com/google.rpc.RetryInfo":
+		fields = []string{"retryDelay", "retry_delay"}
+	case "type.googleapis.com/google.rpc.ErrorInfo":
+		if stamp := strings.TrimSpace(detail.Get("metadata.quotaResetTimeStamp").Str); stamp != "" {
+			if _, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+				return true
+			}
+		}
+		fields = []string{"metadata.quotaResetDelay", "metadata.quota_reset_delay"}
+	}
+	for _, field := range fields {
+		if delay, err := time.ParseDuration(strings.ToLower(strings.TrimSpace(detail.Get(field).Str))); err == nil && delay > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func googleNamesItsReset(refusal *Error) bool {
+	for _, envelope := range googleErrorEnvelopes(refusal.Message) {
+		for _, detail := range envelope.Get("details").Array() {
+			if googleDetailNamesReset(detail) {
+				return true
 			}
 		}
 	}
