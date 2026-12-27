@@ -374,7 +374,7 @@ func (g *Gate) Admit(key, askedModel string, providers []string, now time.Time) 
 
 	var whole []*auth.BudgetDenied
 	withheld := map[string]*auth.BudgetDenied{}
-	var end func()
+	var release, resume func()
 	g.mu.Lock()
 	func() {
 		defer g.mu.Unlock()
@@ -386,15 +386,15 @@ func (g *Gate) Admit(key, askedModel string, providers []string, now time.Time) 
 				continue
 			}
 			ask.withhold(policy, books[i], name, now, withheld)
-			if end == nil {
-				end = g.reserve(p, books[i], who, name)
+			if release == nil {
+				release, resume = g.reserve(p, books[i], who)
 			}
 		}
 	}()
 	if len(whole) == len(names) {
 		return g.deny(who, askedModel, whole, now)
 	}
-	view = auth.NewView(withheld, end).ReportingFailures(report)
+	view = auth.NewReservedView(withheld, release, resume).ReportingFailures(report)
 	if len(whole) > 0 {
 		view.RefusedProviders = make(map[string]*auth.BudgetDenied, len(whole))
 		for _, no := range whole {
@@ -514,28 +514,25 @@ func (p *provider) insideLeft(b *book, key string) float64 {
 
 func usdOf(micros int64) float64 { return float64(micros) / 1e6 }
 
-func (g *Gate) reserve(p *provider, b *book, who standing, name string) func() {
+func (g *Gate) reserve(p *provider, b *book, who standing) (release, resume func()) {
 	if !who.sharesPot() || !b.enforcing || !b.known {
-		return nil
+		return nil, nil
 	}
 	usd := int64(b.callUSD[who.name] * 1e6)
+	change := func(delta int64) { p.reserved += delta }
 	if p.insideLeft(b, who.name) > 0 {
 		if p.inside == nil {
 			p.inside = map[string]int64{}
 		}
-		p.inside[who.name] += usd
-		return func() {
-			g.mu.Lock()
-			defer g.mu.Unlock()
-			p.inside[who.name] -= usd
-		}
+		change = func(delta int64) { p.inside[who.name] += delta }
 	}
-	p.reserved += usd
-	return func() {
+	change(usd)
+	adjust := func(delta int64) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		p.reserved -= usd
+		change(delta)
 	}
+	return func() { adjust(-usd) }, func() { adjust(usd) }
 }
 
 func (g *Gate) Release(view auth.View) { view.End() }

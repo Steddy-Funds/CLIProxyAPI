@@ -33,6 +33,20 @@ type continuityClock interface {
 
 type realContinuityClock struct{}
 
+func waitForLogin(ctx context.Context, clock continuityClock, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	view := budgetViewFromContext(ctx)
+	if view == nil || !view.lease.rest() {
+		return clock.Wait(ctx, delay)
+	}
+	if err := clock.Wait(ctx, delay); err != nil {
+		return err
+	}
+	return view.lease.wake(ctx)
+}
+
 func (realContinuityClock) Now() time.Time {
 	return time.Now()
 }
@@ -111,7 +125,7 @@ func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session 
 				bounded = remaining
 			}
 			if m.hasContinuityClockOverride() {
-				if errWait := clock.Wait(ctx, bounded); errWait != nil {
+				if errWait := waitForLogin(ctx, clock, bounded); errWait != nil {
 					return false, errWait
 				}
 			} else if errWait := waitForCooldown(ctx, bounded, remaining); errWait != nil {
@@ -648,7 +662,7 @@ func (m *Manager) runCodexContinuityGate(
 				cliproxyexecutor.NotifyContinuityWaitStart(ctx)
 				waitNotified = true
 			}
-			if errWait := clock.Wait(ctx, pollInterval); errWait != nil {
+			if errWait := waitForLogin(ctx, clock, pollInterval); errWait != nil {
 				return continuityOutcomeCanceled, errWait
 			}
 			session.waitedLastGate = true
