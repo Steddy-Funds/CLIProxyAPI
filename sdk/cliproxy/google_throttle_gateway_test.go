@@ -372,6 +372,9 @@ func TestGoogleThrottleWhenTheEffortIsKnownAfterRouting(t *testing.T) {
 					ask("unsigned", 3, false)
 					fallbacks++
 				}
+				eventually(t, "the gateway logs all fallbacks to Astra", func() bool {
+					return strings.Count(g.log.String(), "served_model=gpt-6.3-astra") >= fallbacks
+				}, g.log.String)
 				if g.calls.Load() != 3 || strings.Count(g.log.String(), "served_model=gpt-6.3-astra") != fallbacks {
 					t.Fatalf("want %d immediate fallbacks to Astra, %d calls reached Google", fallbacks, g.calls.Load())
 				}
