@@ -37,6 +37,8 @@ func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
 		return fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q,"metadata":{%s}}]}}`, reason, extra)
 	}
 	hint := 3 * time.Minute
+	now := time.Now().UTC()
+	reset := info("RATE_LIMIT_EXCEEDED", fmt.Sprintf(`"quotaResetTimeStamp":%q`, now.Add(5*time.Minute).Format(time.RFC3339Nano)))
 	for _, tc := range []struct {
 		name, provider, body string
 		retry                *time.Duration
@@ -63,7 +65,10 @@ func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
 		{"retry header", "antigravity", bareGoogleRefusal, &hint, hint},
 		{"reset", "antigravity", info("RATE_LIMIT_EXCEEDED", `"quotaResetDelay":"180s"`), &hint, hint},
 		{"reset in body", "antigravity", info("RATE_LIMIT_EXCEEDED", `"quotaResetDelay":"180s"`), nil, 128 * time.Second},
-		{"timestamp", "antigravity", info("RATE_LIMIT_EXCEEDED", `"quotaResetTimeStamp":"2099-06-10T05:45:00.123Z"`), nil, 128 * time.Second},
+		{"timestamp", "antigravity", reset, nil, 5 * time.Minute},
+		{"timestamp and retry header", "antigravity", reset, &hint, hint},
+		{"timestamp from another provider", "gemini", reset, nil, 128 * time.Second},
+		{"past timestamp", "antigravity", info("RATE_LIMIT_EXCEEDED", `"quotaResetTimeStamp":"2020-06-10T05:45:00.123Z"`), nil, 128 * time.Second},
 		{"retry in body", "antigravity", `{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"180s"}]}}`, nil, 128 * time.Second},
 		{"reset later in list", "antigravity", `[` + bareGoogleRefusal + `,{"response":` + info("RATE_LIMIT_EXCEEDED", `"quota_reset_delay":"180s"`) + `}]`, nil, 128 * time.Second},
 		{"top level retry", "antigravity", `{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"180s"}]}`, nil, 128 * time.Second},
@@ -72,7 +77,6 @@ func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
 		{"Gemini", "gemini", bareGoogleRefusal, nil, 128 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			now := time.Now()
 			login := &Auth{ID: "test", Provider: tc.provider, ModelStates: map[string]*ModelState{"model": {Quota: QuotaState{BackoffLevel: 7}}}}
 			failure := Result{Provider: tc.provider, Model: "model", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: tc.body}, RetryAfter: tc.retry}
 			ApplyCredentialResult(login, failure, now, CredentialResultPolicy{})
