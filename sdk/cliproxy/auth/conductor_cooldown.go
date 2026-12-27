@@ -3156,7 +3156,13 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						if !disableCooling {
 							reusedOpenWindow := false
 							var baseBackoffBefore int
-							if result.RetryAfter != nil {
+							if result.RetryAfter == nil && isAntigravityProvider(auth.Provider) {
+								next = googleResetAfter(result.Error, now)
+							}
+							if !next.IsZero() {
+								delay := next.Sub(now)
+								result.RetryAfter = &delay
+							} else if result.RetryAfter != nil {
 								next, _ = QuotaRecoveryWindow(QuotaState{BackoffLevel: backoffLevel}, now, result.RetryAfter)
 							} else {
 								quotaForFailure := state.Quota
@@ -6383,6 +6389,10 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 						cooldown = minQuotaCooldownFloor
 					}
 					next = now.Add(cooldown).Round(0)
+				} else if isAntigravityProvider(auth.Provider) {
+					next = googleResetAfter(resultErr, now)
+				}
+				if !next.IsZero() {
 					if isForceAuth {
 						ownAuthForceDeadline = next
 					}
