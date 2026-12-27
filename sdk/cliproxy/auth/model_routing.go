@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -209,13 +210,13 @@ type modelRouteCredentials struct {
 	retryAt   time.Time
 }
 
-func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep, opts cliproxyexecutor.Options, plan modelRoutePlan, now time.Time, round int, forRetry bool) modelRouteCredentials {
+func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep, opts cliproxyexecutor.Options, plan modelRoutePlan, now time.Time, round int) modelRouteCredentials {
 	var view modelRouteCredentials
 	eligible := authSelectionEligibilityForRequest(ctx, opts)
 	selector := m.Selector()
 	excludeZero := selectorExcludesZeroWeight(selector)
 	var boundID string
-	if affinity, ok := selector.(*SessionAffinitySelector); forRetry && ok && affinity != nil && affinity.rebindNeverForModel(step.model) {
+	if affinity, ok := selector.(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindNeverForModel(step.model) {
 		var bound bool
 		boundID, bound = affinity.peekRequestBinding([]string{step.provider}, step.model, opts)
 		if bound && boundID == "" {
@@ -223,13 +224,14 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 		}
 	}
 	reg := registry.GetGlobalRegistry()
-	keyHoldsReplaceReserve := !forRetry && m.budgetHoldsInForce(step.provider, now)
+	keyHoldsReplaceReserve := m.budgetHoldsInForce(step.provider, now)
 	retries, _, maxWait := m.retrySettings()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, auth := range m.auths {
 		if isAuthDisabled(auth) || canonicalSchedulingProvider(executorKeyFromAuth(auth)) != step.provider ||
-			(boundID != "" && auth.ID != boundID) || !RequestRetryRoundAllowed(auth, round, retries) {
+			(boundID != "" && auth.ID != boundID) || !RequestRetryRoundAllowed(auth, round, retries) ||
+			!loginCanRetry(ctx, auth, opts.Headers) {
 			continue
 		}
 		if _, ok := m.executorLocked(executorKeyFromAuth(auth)); !ok {
@@ -240,21 +242,16 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 		if (excludeZero && authWeight(auth) <= 0) || !eligible.allows(auth, step.model) || !m.authSupportsRouteModel(reg, auth, step.model) {
 			continue
 		}
-		if forRetry {
-			model := m.retryModelForAuth(ctx, auth, step.model)
-			retry, next := retryRoundAvailabilityForAuthForRequest(ctx, auth, model, now, opts.Headers)
-			if retry && next.IsZero() {
-				view.usable++
-			} else if retry && next.After(now) && next.Sub(now) <= maxWait && (view.retryAt.IsZero() || next.Before(view.retryAt)) &&
-				whyLoginIsBlocked(ctx, auth, model, now, opts).why == notNamed {
-				view.retryAt = next
-			}
-			continue
-		}
-		model := m.selectionModelForAuth(auth, step.model)
+		model := m.retryModelForAuth(ctx, auth, step.model)
 		if blocked, reason, next := isAuthBlockedForModelForRequest(ctx, auth, model, now, opts.Headers); blocked {
 			if reason == blockReasonCooldown || next.After(now) {
 				view.exhausted = true
+				if next.After(now) && next.Sub(now) <= maxWait && (view.retryAt.IsZero() || next.Before(view.retryAt)) &&
+					whyLoginIsBlocked(ctx, auth, model, now, opts).why == notNamed {
+					if retry, _ := retryRoundAvailabilityForAuthForRequest(ctx, auth, model, now, opts.Headers); retry {
+						view.retryAt = next
+					}
+				}
 			}
 			continue
 		}
@@ -274,7 +271,9 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 
 type modelRouteExecution struct {
 	deferWait bool
-	deferred  bool
+	retryAt   time.Time
+	retryNow  bool
+	reached   atomic.Bool
 	stopped   bool
 	round     int
 	step      modelRouteStep
@@ -302,7 +301,6 @@ func activeModelRoute(ctx context.Context) *modelRouteExecution {
 func modelRouteContext(ctx context.Context, lowIDs []string, deferWait bool) context.Context {
 	ctx = WithFreshRequestContinuitySession(ctx)
 	ctx = context.WithValue(ctx, requestRefusedAuthsContextKey{}, make(map[string]struct{}, len(lowIDs)))
-	ctx = context.WithValue(ctx, requestRetryRefusedAuthsContextKey{}, make(map[string]struct{}))
 	for _, id := range lowIDs {
 		recordRequestRefusedAuth(ctx, id)
 	}
@@ -360,9 +358,19 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var original error
+	ctx = withRequestRefusedAuths(ctx)
+	contexts := make(map[modelRouteStep]context.Context, len(plan.steps))
+	for _, step := range plan.steps {
+		contexts[step] = ctx
+		if step.provider == "antigravity" {
+			stepCtx := context.WithValue(ctx, requestRetryRefusedAuthsContextKey{}, maps.Clone(requestRetryRefusedAuthsFromContext(ctx)))
+			contexts[step] = context.WithValue(stepCtx, antigravityAttemptedModelsContextKey{}, &antigravityAttemptedModels{})
+		}
+	}
+	var answer error
+	var received time.Time
 	for round := 0; ; round++ {
-		pass := routePass{round: round}
+		pass := routePass{round: round, contexts: contexts}
 		response, err := executeRoutePass(m, ctx, plan, req, opts, direct, &pass)
 		if err == nil {
 			return response, nil
@@ -370,60 +378,68 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
-		if original == nil {
-			original = err
-			if _, bootstrap := errors.AsType[*streamBootstrapError](err); !bootstrap {
-				original = m.whyNoLogin(ctx, err, plan.steps, opts)
-			}
-		}
 		if !pass.complete {
-			return zero, original
-		}
-		_, _, maxWait := m.retrySettings()
-		if maxWait <= 0 {
-			return zero, original
-		}
-		step, opens := pass.firstOpening(m, ctx, plan, opts)
-		if opens.IsZero() {
-			return zero, original
-		}
-		start := time.Now()
-		if !opens.After(start) {
-			continue
-		}
-		err = waitForCooldown(ctx, opens.Sub(start), maxWait)
-		recordCooldownWait(ctx, step, start)
-		if err != nil {
 			return zero, err
 		}
+		if answer == nil || pass.reached {
+			answer, received = err, time.Now()
+		}
+		pass.checkSkipped(m, plan, opts)
+		if pass.opens.IsZero() {
+			if pass.retryNow {
+				continue
+			}
+			return zero, remainingRouteRefusal(answer, received)
+		}
+		_, _, maxWait := m.retrySettings()
+		if errWait := waitForLoggedCooldown(ctx, pass.step, time.Until(pass.opens), maxWait); errWait != nil {
+			return zero, errWait
+		}
 	}
+}
+
+func remainingRouteRefusal(err error, received time.Time) error {
+	switch e := err.(type) {
+	case *modelCooldownError:
+		copy := *e
+		copy.resetIn = max(0, e.resetIn-time.Since(received))
+		return &copy
+	case *NoLogin:
+		copy := *e
+		copy.now = time.Now()
+		copy.err = remainingRouteRefusal(copy.err, received)
+		return &copy
+	}
+	return err
 }
 
 type routePass struct {
 	round    int
 	complete bool
-	attempts map[modelRouteStep]context.Context
-	paused   []modelRouteStep
+	reached  bool
+	retryNow bool
+	step     modelRouteStep
+	opens    time.Time
+	contexts map[modelRouteStep]context.Context
+	skipped  []modelRouteStep
 }
 
-func (pass *routePass) firstOpening(m *Manager, ctx context.Context, plan modelRoutePlan, opts cliproxyexecutor.Options) (modelRouteStep, time.Time) {
-	var earliest modelRouteStep
-	var opens time.Time
-	now := time.Now()
-	for _, step := range plan.steps {
-		stepCtx := pass.attempts[step]
-		if stepCtx == nil {
-			stepCtx = ctx
-		}
-		view := m.routeStepCredentials(stepCtx, step, opts, plan, now, pass.round+1, true)
-		if view.usable > 0 && slices.Contains(pass.paused, step) {
-			return step, now
-		}
-		if !view.retryAt.IsZero() && (opens.IsZero() || view.retryAt.Before(opens)) {
-			earliest, opens = step, view.retryAt
-		}
+func (pass *routePass) consider(step modelRouteStep, opens time.Time) {
+	if !opens.IsZero() && (pass.opens.IsZero() || opens.Before(pass.opens)) {
+		pass.step, pass.opens = step, opens
 	}
-	return earliest, opens
+}
+
+func (pass *routePass) checkSkipped(m *Manager, plan modelRoutePlan, opts cliproxyexecutor.Options) {
+	now := time.Now()
+	for _, step := range pass.skipped {
+		view := m.routeStepCredentials(pass.contexts[step], step, opts, plan, now, pass.round+1)
+		if view.usable > 0 {
+			pass.consider(step, now)
+			return
+		}
+		pass.consider(step, view.retryAt)
+	}
 }
 
 func executeRoutePass[T any](m *Manager, ctx context.Context, plan modelRoutePlan, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
@@ -443,12 +459,12 @@ func executeRoutePass[T any](m *Manager, ctx context.Context, plan modelRoutePla
 			if err := ctx.Err(); err != nil {
 				return zero, err
 			}
-			view := m.routeStepCredentials(ctx, step, opts, plan, time.Now(), pass.round, false)
+			view := m.routeStepCredentials(pass.contexts[step], step, opts, plan, time.Now(), pass.round)
 			if view.usable == 0 {
 				reason = routeNoCredentials
 				if view.exhausted {
 					reason = routeExhausted
-					pass.paused = append(pass.paused, step)
+					pass.skipped = append(pass.skipped, step)
 				}
 				if denied := m.denialOfEveryLogin(ctx, []string{step.provider}, step.model, opts); denied != nil {
 					reason = routeWithheld
@@ -468,7 +484,7 @@ func executeRoutePass[T any](m *Manager, ctx context.Context, plan modelRoutePla
 			}
 			hasLater := i+1 < len(steps) || (!relaxed && len(lowSteps) > 0)
 			routeWaits := len(plan.steps) > 1 || pass.round > 0
-			stepCtx := modelRouteContext(ctx, view.lowIDs, routeWaits || hasLater)
+			stepCtx := modelRouteContext(pass.contexts[step], view.lowIDs, routeWaits || hasLater)
 			execution := activeModelRoute(stepCtx)
 			execution.round, execution.step = pass.round, step
 			stepReq := req
@@ -480,11 +496,6 @@ func executeRoutePass[T any](m *Manager, ctx context.Context, plan modelRoutePla
 			}
 			if step.provider == "antigravity" {
 				stepCtx = withAntigravityRequestCredentialTracking(stepCtx, stepReq, stepOpts)
-				stepCtx = withAntigravityAttemptedModels(stepCtx)
-				if pass.attempts == nil {
-					pass.attempts = make(map[modelRouteStep]context.Context)
-				}
-				pass.attempts[step] = stepCtx
 			}
 			noteModelsOfTurn(ctx, req.Model, step.model)
 			response, err := direct(stepCtx, []string{step.provider}, stepReq, stepOpts)
@@ -506,16 +517,14 @@ func executeRoutePass[T any](m *Manager, ctx context.Context, plan modelRoutePla
 				return zero, err
 			}
 			if !execution.deferWait {
-				pass.complete = errorCodeFromError(err) == "session_auth_unavailable"
 				return zero, err
 			}
-			if execution.deferred {
-				pass.paused = append(pass.paused, step)
-			}
+			pass.reached = pass.reached || execution.reached.Load() || hasUpstreamExecutionAttempt(err)
+			pass.consider(step, execution.retryAt)
+			pass.retryNow = pass.retryNow || execution.retryNow
 			reason = modelRouteFallbackReason(err)
 			if reason == "" {
-				pass.complete = !hasLater && statusCodeFromError(err) >= http.StatusInternalServerError &&
-					isRequestRetryRoundError(err) && !modelRouteStopped(err)
+				pass.complete = !hasLater && isRequestRetryRoundError(err) && !modelRouteStopped(err)
 				return zero, err
 			}
 			if denied, ok := errors.AsType[*BudgetDenied](err); ok {

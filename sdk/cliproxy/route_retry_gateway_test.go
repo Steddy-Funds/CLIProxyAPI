@@ -12,6 +12,22 @@ import (
 
 const solToAstra = "model-routing: {enabled: true, routes: [{model: gpt-6.2-sol, fallbacks: [{model: gpt-6.3-astra}]}]}\n"
 
+func waitForRouteLogs(t *testing.T, g *gateway, count int) []string {
+	t.Helper()
+	var waits []string
+	eventually(t, "the gateway's wait logs", func() bool {
+		waits = waits[:0]
+		lines := strings.Split(g.log.String(), "\n")
+		for _, line := range lines[:len(lines)-1] {
+			if strings.Contains(line, "model cooldown wait") {
+				waits = append(waits, line)
+			}
+		}
+		return len(waits) >= count
+	}, g.log.String)
+	return waits
+}
+
 func TestRouteRetryRechecksTheWholeRouteAfterItsFirstPass(t *testing.T) {
 	const sol = "gpt-6.2-sol"
 	for _, tc := range []struct {
@@ -63,18 +79,16 @@ func TestRouteRetryRechecksTheWholeRouteAfterItsFirstPass(t *testing.T) {
 				t.Errorf("served after %s with %d attempts, want at least %s and %d attempts", elapsed, attempts.Load(), minimum, waits+2)
 			}
 			var steps []string
-			for _, line := range strings.Split(g.log.String(), "\n") {
-				if strings.Contains(line, "model cooldown wait") {
-					if !strings.Contains(line, "requested_model="+sol) || !strings.Contains(line, "wait_ms=") || !strings.Contains(line, "outcome=served") {
-						t.Errorf("incomplete wait log %q", line)
-					}
-					if strings.Contains(line, "waited_model="+sol) {
-						steps = append(steps, sol)
-					} else if strings.Contains(line, "waited_model="+astraModel) {
-						steps = append(steps, astraModel)
-					} else {
-						t.Error("no step in wait log")
-					}
+			for _, line := range waitForRouteLogs(t, g, waits) {
+				if !strings.Contains(line, "requested_model="+sol) || !strings.Contains(line, "wait_ms=") || !strings.Contains(line, "outcome=served") {
+					t.Errorf("incomplete wait log %q", line)
+				}
+				if strings.Contains(line, "waited_model="+sol) {
+					steps = append(steps, sol)
+				} else if strings.Contains(line, "waited_model="+astraModel) {
+					steps = append(steps, astraModel)
+				} else {
+					t.Error("no step in wait log")
 				}
 			}
 			if len(steps) != waits || steps[len(steps)-1] != tc.want || tc.again && steps[0] != sol {
@@ -85,7 +99,7 @@ func TestRouteRetryRechecksTheWholeRouteAfterItsFirstPass(t *testing.T) {
 	}
 }
 
-func TestRouteRetryKeepsTheFirstRefusalWhenAllRoundsFail(t *testing.T) {
+func TestRouteRetryKeepsTheLastProviderRefusalWhenAllRoundsFail(t *testing.T) {
 	t.Parallel()
 	var attempts atomic.Int64
 	g := startCodexThrottleGateway(t, solToAstra, func(w http.ResponseWriter, model string) {
@@ -100,10 +114,10 @@ func TestRouteRetryKeepsTheFirstRefusalWhenAllRoundsFail(t *testing.T) {
 	})
 	call := codexCalls[1]
 	code, body := g.call(http.MethodPost, call.path, "client-agent", call.body, nil)
-	if code != http.StatusTooManyRequests || !strings.Contains(body, "Rate limit exceeded") || attempts.Load() != 5 {
-		t.Errorf("want the last refusal of the first pass and three retries, got %d %s, %d attempts", code, body, attempts.Load())
+	if code != http.StatusTooManyRequests || !strings.Contains(body, "refusal 5") || attempts.Load() != 5 {
+		t.Errorf("want the final provider refusal after three retries, got %d %s, %d attempts", code, body, attempts.Load())
 	}
-	if strings.Count(g.log.String(), "model cooldown wait") != 3 || strings.Count(g.log.String(), "outcome=refused") != 3 {
+	if logs := waitForRouteLogs(t, g, 3); len(logs) != 3 || strings.Count(strings.Join(logs, "\n"), "outcome=refused") != 3 {
 		t.Error("expected one refusal log per wait")
 	}
 }
@@ -148,9 +162,15 @@ func TestUnsignedLateGoogleEffortWithNoRoute(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			var ready atomic.Bool
 			g := startNeonGateway(t, liveRetry, func(w http.ResponseWriter, r *http.Request, model string, n int64) {
+				if !ready.Load() {
+					ready.Store(model == neonHigh)
+					serveGoogle(w, r)
+					return
+				}
 				if model != neonHigh {
-					t.Errorf("requested %s, got %s", neonHigh, model)
+					t.Errorf("attempt %d requested %s, got %s", n, neonHigh, model)
 				}
 				if n == 1 {
 					w.WriteHeader(http.StatusTooManyRequests)
@@ -162,6 +182,10 @@ func TestUnsignedLateGoogleEffortWithNoRoute(t *testing.T) {
 				files.edit(t, "oauth: {auth-dir: ", "oauth: {model-alias: {antigravity: [{name: gemini-4-neon-xhigh, alias: gemini-4-neon, fork: true}]}, auth-dir: ")
 			})
 			first := neonConversationTurn(false, 1, false)
+			eventually(t, "HIGH resolves through the published catalog", func() bool {
+				return g.refusedAs(agyUserAgent, first).status == http.StatusOK && ready.Load()
+			}, g.log.String)
+			g.calls.Store(0)
 			firstDone := make(chan int, 1)
 			go func() { firstDone <- g.refusedAs(agyUserAgent, first).status }()
 			eventually(t, "the high refusal", func() bool {
@@ -180,6 +204,40 @@ func TestUnsignedLateGoogleEffortWithNoRoute(t *testing.T) {
 				t.Errorf("%d calls reached Google", g.calls.Load())
 			}
 			t.Logf("second call took %s", elapsed)
+		})
+	}
+}
+
+func TestRouteRetryReportsQuotaThatRunsOutWhileWaiting(t *testing.T) {
+	for i, call := range onAnotherModel(codexCalls[:2], astraModel) {
+		t.Run(fmt.Sprintf("stream=%t", i == 0), func(t *testing.T) {
+			t.Parallel()
+			var attempts atomic.Int64
+			fake := &fakeProviders{opensAt: time.Now().Add(time.Hour).UTC().Truncate(time.Second)}
+			g := noLoginGateway{startCodexThrottleGateway(t, astraRoute, func(w http.ResponseWriter, _ string) {
+				if attempts.Add(1) == 1 {
+					throttleCodex(w, "10")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fake.sayTheLimitIsUsedUp(w, false)
+			}), fake}
+			first := make(chan int, 1)
+			go func() {
+				code, _ := g.call(http.MethodPost, call.path, "client-product", call.body, nil)
+				first <- code
+			}()
+			eventually(t, "the first refusal", func() bool { return strings.Contains(g.log.String(), "route_rate_limit_exceeded") }, g.log.String)
+			code, headers, body := g.answer(call.path, "client-agent", call.body)
+			if earlier := <-first; earlier != 429 || code != 429 || body.Get("error.type").String() != usageLimitReached || headers.Get("Retry-After") == "" {
+				t.Errorf("first status %d, waiting caller got %d %s, Retry-After %q", earlier, code, body.Raw, headers.Get("Retry-After"))
+			}
+			if !g.emptyOn("codex", astraModel) {
+				t.Errorf("missing empty quota: %s", g.used("agent").Get("last_refused").Raw)
+			}
+			if attempts.Load() != 2 {
+				t.Errorf("%d upstream calls, want 2", attempts.Load())
+			}
 		})
 	}
 }

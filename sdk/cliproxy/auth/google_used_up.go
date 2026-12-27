@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"time"
 
@@ -103,27 +104,35 @@ func googleResetTimestamp(detail ojson.Result) time.Time {
 	return reset
 }
 
-func googleResetAfter(refusal *Error, now time.Time) time.Time {
+func googleAttemptReset(err error) *time.Duration {
+	if statusCodeFromError(err) != http.StatusTooManyRequests || !isAntigravityProvider(attemptProviderFromError(err)) {
+		return nil
+	}
+	return googleResetDelay(&Error{Message: extractErrorBody(err)}, time.Now())
+}
+
+func googleResetDelay(refusal *Error, now time.Time) *time.Duration {
 	if refusal == nil {
-		return time.Time{}
+		return nil
 	}
 	for _, envelope := range googleErrorEnvelopes(refusal.Message) {
 		for _, detail := range envelope.Get("details").Array() {
 			if reset := googleResetTimestamp(detail); reset.After(now) {
-				return reset
+				delay := reset.Sub(now)
+				return &delay
 			}
 		}
 	}
-	return time.Time{}
+	return nil
 }
 
-func googleDetailNamesReset(detail ojson.Result, opens time.Time) bool {
+func googleDetailNamesReset(detail ojson.Result, received time.Time) bool {
 	var fields []string
 	switch detail.Get("@type").Str {
 	case "type.googleapis.com/google.rpc.RetryInfo":
 		fields = []string{"retryDelay", "retry_delay"}
 	case "type.googleapis.com/google.rpc.ErrorInfo":
-		if reset := googleResetTimestamp(detail); !reset.IsZero() && (opens.IsZero() || reset.Equal(opens)) {
+		if reset := googleResetTimestamp(detail); reset.After(received) {
 			return true
 		}
 		fields = []string{"metadata.quotaResetDelay", "metadata.quota_reset_delay"}
@@ -136,10 +145,10 @@ func googleDetailNamesReset(detail ojson.Result, opens time.Time) bool {
 	return false
 }
 
-func googleNamesItsReset(refusal *Error, opens time.Time) bool {
+func googleNamesItsReset(refusal *Error, received time.Time) bool {
 	for _, envelope := range googleErrorEnvelopes(refusal.Message) {
 		for _, detail := range envelope.Get("details").Array() {
-			if googleDetailNamesReset(detail, opens) {
+			if googleDetailNamesReset(detail, received) {
 				return true
 			}
 		}
