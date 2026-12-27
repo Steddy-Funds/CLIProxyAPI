@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"time"
 
@@ -28,6 +29,18 @@ func googleSaysItIsUsedUp(refusal *Error) bool {
 }
 
 const googleThrottleMax = 30 * time.Second
+
+func isBareGoogleRefusal(provider string, result Result) bool {
+	if result.Success || result.CredentialScope || result.RetryAfter != nil || statusCodeFromResult(result.Error) != http.StatusTooManyRequests || !isGoogleThrottle(provider, result.Error) {
+		return false
+	}
+	for _, envelope := range googleErrorEnvelopes(result.Error.Message) {
+		if strings.TrimSpace(envelope.Get("reason").Str) != "" || len(envelope.Get("details").Array()) != 0 {
+			return false
+		}
+	}
+	return true
+}
 
 func isGoogleThrottle(provider string, refusal *Error) bool {
 	if !strings.EqualFold(strings.TrimSpace(provider), "antigravity") || refusal == nil || isForceCooldownError(refusal) {

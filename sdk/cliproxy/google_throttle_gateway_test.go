@@ -1,6 +1,7 @@
 package cliproxy
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,7 @@ func startNeonGateway(t *testing.T, routing string, generate func(http.ResponseW
 		switch {
 		case strings.HasSuffix(r.URL.Path, "enerateContent"):
 			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
 			generate(w, r, ojson.GetBytes(body, "model").String(), calls.Add(1))
 		case strings.HasSuffix(r.URL.Path, ":fetchAvailableModels"):
 			_, _ = io.WriteString(w, models)
@@ -57,7 +59,16 @@ func startNeonGateway(t *testing.T, routing string, generate func(http.ResponseW
 	return googleGateway{noLoginGateway{files.startServing(t, neonHigh, neonXHigh), fake}, calls}
 }
 
+func googleRateLimit() string {
+	return fmt.Sprintf(googleRefusal, "Resource has been exhausted (e.g. check quota).", "RATE_LIMIT_EXCEEDED", "", "")
+}
+
 func throttleGoogle(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = io.WriteString(w, googleRateLimit())
+}
+
+func refuseGoogleRequest(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusTooManyRequests)
 	_, _ = io.WriteString(w, googleThrottle)
 }
@@ -122,7 +133,7 @@ func TestGoogleThrottleRecoversWhileAnotherEffortKeepsServing(t *testing.T) {
 		t.Fatalf("after recovery: %+v", got)
 	}
 	if refused := g.used("agent").Get("last_refused"); len(refused.Array()) != 0 {
-		t.Errorf("bare throttles listed as %s", refused.Raw)
+		t.Errorf("rate limits listed as %s", refused.Raw)
 	}
 }
 
@@ -240,7 +251,7 @@ func TestGoogleThrottleWithGatewayRetries(t *testing.T) {
 
 func TestGoogleThrottleLastsThroughAllThreeRetries(t *testing.T) {
 	t.Parallel()
-	g := startGoogleGateway(t, liveRetry, func(time.Time) string { return googleThrottle })
+	g := startGoogleGateway(t, liveRetry, func(time.Time) string { return googleRateLimit() })
 	call := onGeminiPaths(neonHigh)[0]
 	for i, want := range []int64{4, 3, 3} {
 		before := g.calls.Load()
@@ -335,8 +346,10 @@ func TestGoogleThrottleWhenTheEffortIsKnownAfterRouting(t *testing.T) {
 					if n == 3 {
 						if seconds > 1 {
 							w.Header().Set("Retry-After", strconv.Itoa(seconds))
+							refuseGoogleRequest(w)
+						} else {
+							throttleGoogle(w)
 						}
-						throttleGoogle(w)
 						return
 					}
 					serveGoogle(w, r)
