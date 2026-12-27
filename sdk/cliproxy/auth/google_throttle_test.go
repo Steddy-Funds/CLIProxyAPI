@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"testing"
@@ -12,7 +13,8 @@ const bareGoogleRefusal = `{"error":{"code":429,"message":"Resource has been exh
 func TestGoogleThrottleBackoffIsBoundedPerVariant(t *testing.T) {
 	now := time.Now()
 	login := &Auth{ID: "test", Provider: "antigravity"}
-	high := Result{Provider: login.Provider, Model: "gemini-4-neon-high", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: bareGoogleRefusal}}
+	const rateLimit = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
+	high := Result{Provider: login.Provider, Model: "gemini-4-neon-high", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: rateLimit}}
 	other := Result{Provider: login.Provider, Model: "gemini-4-neon-xhigh", Success: true}
 	for i, seconds := range []int{1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30, 30} {
 		ApplyCredentialResult(login, high, now, CredentialResultPolicy{})
@@ -42,14 +44,16 @@ func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
 		retry                *time.Duration
 		want                 time.Duration
 	}{
-		{"bare", "antigravity", bareGoogleRefusal, nil, 30 * time.Second},
+		{"bare", "antigravity", bareGoogleRefusal, nil, 0},
 		{"empty", "antigravity", "", nil, 128 * time.Second},
 		{"truncated", "antigravity", bareGoogleRefusal[:len(bareGoogleRefusal)-1], nil, 128 * time.Second},
 		{"not JSON", "antigravity", "RESOURCE_EXHAUSTED", nil, 128 * time.Second},
 		{"no status", "antigravity", `{"error":{"code":429}}`, nil, 128 * time.Second},
 		{"other status", "antigravity", `{"error":{"status":"UNAVAILABLE"}}`, nil, 128 * time.Second},
-		{"list", "antigravity", `[{},{"response":` + bareGoogleRefusal + `}]`, nil, 30 * time.Second},
-		{"top level", "antigravity", `{"status":"RESOURCE_EXHAUSTED"}`, nil, 30 * time.Second},
+		{"list", "antigravity", `[{},{"response":` + bareGoogleRefusal + `}]`, nil, 0},
+		{"top level", "antigravity", `{"status":"RESOURCE_EXHAUSTED"}`, nil, 0},
+		{"top level reason", "antigravity", `{"status":"RESOURCE_EXHAUSTED","reason":"RATE_LIMIT_EXCEEDED"}`, nil, 30 * time.Second},
+		{"reason later in list", "antigravity", `[` + bareGoogleRefusal + `,` + info("OTHER_REASON", "") + `]`, nil, 30 * time.Second},
 		{"quota failure", "antigravity", `{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[]}]}}`, nil, 128 * time.Second},
 		{"quota message", "antigravity", `{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted"}}`, nil, 128 * time.Second},
 		{"current quota", "antigravity", `{"error":{"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota."}}`, nil, 128 * time.Second},
@@ -77,6 +81,12 @@ func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
 			failure := Result{Provider: tc.provider, Model: "model", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: tc.body}, RetryAfter: tc.retry}
 			ApplyCredentialResult(login, failure, now, CredentialResultPolicy{})
 			state := login.ModelStates["model"]
+			if tc.want == 0 {
+				if !state.NextRetryAfter.IsZero() || state.Quota.Exceeded || state.Quota.BackoffLevel != 7 || !state.Quota.NextRecoverAt.IsZero() || state.LastError != nil {
+					t.Fatalf("bare refusal changed existing state: %+v", state)
+				}
+				return
+			}
 			if got := state.NextRetryAfter.Sub(now); got != tc.want {
 				t.Fatalf("got %s, want %s", got, tc.want)
 			}
@@ -87,5 +97,20 @@ func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
 				t.Fatalf("late refusal changed the deadline to %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBareGoogleRefusalLeavesTheLoginAvailable(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	login := &Auth{ID: "test", Provider: "antigravity", Status: StatusActive}
+	ctx := context.Background()
+	if _, err := m.Register(ctx, login); err != nil {
+		t.Fatal(err)
+	}
+	failure := Result{AuthID: login.ID, Provider: login.Provider, Model: "gemini-4-neon-high", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: bareGoogleRefusal}}
+	m.MarkResult(ctx, failure)
+	got, ok := m.GetByID(login.ID)
+	if !ok || got.Failed != 1 || got.Status != StatusActive || got.Unavailable || got.Quota.Exceeded || !got.NextRetryAfter.IsZero() || got.LastError != nil || got.ModelStates[failure.Model] != nil {
+		t.Fatalf("bare refusal should count only as a failed request, got %+v", got)
 	}
 }

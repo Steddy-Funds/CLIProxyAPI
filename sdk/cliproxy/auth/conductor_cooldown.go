@@ -2859,6 +2859,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		effect.stale = true
 		return effect
 	}
+	if isBareGoogleRefusal(auth.Provider, result) {
+		return effect
+	}
 	wasDisabled := auth.Disabled
 	wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
 	var modelExecution, observed, reset time.Time
