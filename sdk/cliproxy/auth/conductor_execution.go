@@ -471,6 +471,8 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 
 // Execute performs a non-streaming execution, optionally following a configured model route.
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	ctx, waits := withCooldownWaits(ctx, req.Model, providers)
+	defer func() { waits.log(ctx, err) }()
 	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
 	steps := plan.steps
 	if !routed {
@@ -483,9 +485,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	defer func() { budget.finish(m.whyTheCallFailed(ctx, budget, err, steps, opts)) }()
 	if routed {
 		resp, err = m.executeRouted(ctx, plan, req, opts)
-		return resp, m.whyNoLogin(ctx, err, steps, opts)
+	} else {
+		resp, err = m.executeDirect(ctx, providers, req, opts)
 	}
-	resp, err = m.executeDirect(ctx, providers, req, opts)
 	return resp, m.whyNoLogin(ctx, err, steps, opts)
 }
 
@@ -543,7 +545,7 @@ func (m *Manager) executeDirect(ctx context.Context, providers []string, req cli
 		}
 		return cliproxyexecutor.Response{}, markContinuityTerminatedError(termErr)
 	}
-	for attempt := 0; ; attempt++ {
+	for attempt := modelRouteRound(ctx); ; attempt++ {
 		if m.continuityDeadlineExceeded(continuitySession) {
 			continuitySession.budgetExhausted = true
 			continuitySession.terminated = true
@@ -701,6 +703,8 @@ func (m *Manager) executeDirect(ctx context.Context, providers []string, req cli
 
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ cliproxyexecutor.Response, err error) {
+	ctx, waits := withCooldownWaits(ctx, req.Model, providers)
+	defer func() { waits.log(ctx, err) }()
 	defer func() { err = m.whyNoLogin(ctx, err, stepsOf(providers, req.Model), opts) }()
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
@@ -773,7 +777,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		if !shouldRetry {
 			break
 		}
-		if errWait := waitForCooldown(ctx, wait, maxWait); errWait != nil {
+		if errWait := waitForLoggedCooldown(ctx, modelRouteStep{}, wait, maxWait); errWait != nil {
 			return cliproxyexecutor.Response{}, errWait
 		}
 	}
@@ -794,6 +798,8 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 
 // ExecuteStream can follow a configured model route until a stream is committed.
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
+	ctx, waits := withCooldownWaits(ctx, req.Model, providers)
+	defer func() { waits.log(ctx, err) }()
 	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
 	steps := plan.steps
 	if !routed {
@@ -809,9 +815,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = m.reportingStreamFailures(ctx, budget, steps, opts)
 	if routed {
 		result, err = m.executeRoutedStream(ctx, plan, req, opts)
-		return result, m.whyNoLogin(ctx, err, steps, opts)
+	} else {
+		result, err = m.executeStreamDirect(ctx, providers, req, opts)
 	}
-	result, err = m.executeStreamDirect(ctx, providers, req, opts)
 	return result, m.whyNoLogin(ctx, err, steps, opts)
 }
 
@@ -878,9 +884,9 @@ func (m *Manager) executeStreamDirect(ctx context.Context, providers []string, r
 		return nil, termErr
 	}
 	_, shareStreamAttempts := m.canRunCodexContinuity(ctx, normalized)
-	attempt := 0
+	attempt := modelRouteRound(ctx)
 	if shareStreamAttempts {
-		attempt = continuitySession.codexAttemptsUsed
+		attempt = max(attempt, continuitySession.codexAttemptsUsed)
 	}
 	attemptedAuths := make(map[string]struct{})
 	streamCtx := withRouteProviders(ctx, normalized)
@@ -1201,6 +1207,20 @@ func recordRequestRetryRefusedAuth(ctx context.Context, authID string) {
 	}
 }
 
+func loginCanRetry(ctx context.Context, auth *Auth, clientHeaders ...http.Header) bool {
+	if isAuthRefusedForRequestRetry(ctx, auth.ID) {
+		return false
+	}
+	if ctx == nil || codexvideo.File(ctx) == nil {
+		return true
+	}
+	var headers http.Header
+	if len(clientHeaders) > 0 {
+		headers = clientHeaders[0]
+	}
+	return SupportsCodexVideo(ctx, auth, headers)
+}
+
 func isAuthRefusedForRequestRetry(ctx context.Context, authID string) bool {
 	if authID == "" {
 		return false
@@ -1366,6 +1386,9 @@ func recordRequestDispatchedAuth(ctx context.Context, provider string, executor 
 }
 
 func recordRequestExecutedAuth(ctx context.Context, authID string) {
+	if step := activeModelRoute(ctx); step != nil {
+		step.reached.Store(true)
+	}
 	requestAttemptedAuthsFromContext(ctx).addExecuted(authID)
 }
 

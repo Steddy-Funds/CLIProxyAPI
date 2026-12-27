@@ -31,14 +31,19 @@ type View struct {
 }
 
 type budgetLease struct {
-	once sync.Once
-	end  func()
+	mu              sync.Mutex
+	release, resume func()
+	resting         bool
 }
 
 func NewView(withheldByAuthID map[string]*BudgetDenied, end func()) View {
+	return NewReservedView(withheldByAuthID, end, nil)
+}
+
+func NewReservedView(withheldByAuthID map[string]*BudgetDenied, release, resume func()) View {
 	view := View{Withheld: withheldByAuthID}
-	if end != nil {
-		view.lease = &budgetLease{end: end}
+	if release != nil {
+		view.lease = &budgetLease{release: release, resume: resume}
 	}
 	return view
 }
@@ -49,9 +54,44 @@ func (v View) ReportingFailures(report func(err error, now time.Time)) View {
 }
 
 func (v View) End() {
-	if v.lease != nil {
-		v.lease.once.Do(v.lease.end)
+	lease := v.lease
+	if lease == nil {
+		return
 	}
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	release := lease.release
+	lease.release = nil
+	if release != nil && !lease.resting {
+		release()
+	}
+}
+
+func (l *budgetLease) rest() bool {
+	if l == nil || l.resume == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.release == nil || l.resting {
+		return false
+	}
+	l.resting = true
+	l.release()
+	return true
+}
+
+func (l *budgetLease) wake(ctx context.Context) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if l.release != nil && l.resting {
+		l.resume()
+		l.resting = false
+	}
+	return nil
 }
 
 func (v View) finish(err error) {

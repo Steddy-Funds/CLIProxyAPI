@@ -33,6 +33,20 @@ type continuityClock interface {
 
 type realContinuityClock struct{}
 
+func waitForLogin(ctx context.Context, clock continuityClock, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	view := budgetViewFromContext(ctx)
+	if view == nil || !view.lease.rest() {
+		return clock.Wait(ctx, delay)
+	}
+	if err := clock.Wait(ctx, delay); err != nil {
+		return err
+	}
+	return view.lease.wake(ctx)
+}
+
 func (realContinuityClock) Now() time.Time {
 	return time.Now()
 }
@@ -91,7 +105,12 @@ func (m *Manager) continuityDeadlineExceeded(session *continuitySession) bool {
 }
 
 func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session *continuitySession, wait, maxWait time.Duration) (bool, error) {
-	if step := activeModelRoute(ctx); step != nil && step.hasLater && wait > 0 && !mustStayOnAntigravity(ctx) {
+	if step := activeModelRoute(ctx); step != nil && step.deferWait && !mustStayOnAntigravity(ctx) {
+		if wait > 0 {
+			step.retryAt = time.Now().Add(wait)
+		} else {
+			step.retryNow = true
+		}
 		return true, nil
 	}
 	if session != nil && !session.deadline.IsZero() {
@@ -103,6 +122,7 @@ func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session 
 			return true, nil
 		}
 		if wait > 0 {
+			defer recordCooldownWait(ctx, modelRouteStep{}, time.Now())
 			if wait > remaining {
 				wait = remaining
 			}
@@ -111,7 +131,7 @@ func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session 
 				bounded = remaining
 			}
 			if m.hasContinuityClockOverride() {
-				if errWait := clock.Wait(ctx, bounded); errWait != nil {
+				if errWait := waitForLogin(ctx, clock, bounded); errWait != nil {
 					return false, errWait
 				}
 			} else if errWait := waitForCooldown(ctx, bounded, remaining); errWait != nil {
@@ -125,7 +145,7 @@ func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session 
 		}
 		return false, nil
 	}
-	if errWait := waitForCooldown(ctx, wait, maxWait); errWait != nil {
+	if errWait := waitForLoggedCooldown(ctx, modelRouteStep{}, wait, maxWait); errWait != nil {
 		return false, errWait
 	}
 	return false, nil
@@ -648,7 +668,7 @@ func (m *Manager) runCodexContinuityGate(
 				cliproxyexecutor.NotifyContinuityWaitStart(ctx)
 				waitNotified = true
 			}
-			if errWait := clock.Wait(ctx, pollInterval); errWait != nil {
+			if errWait := waitForLogin(ctx, clock, pollInterval); errWait != nil {
 				return continuityOutcomeCanceled, errWait
 			}
 			session.waitedLastGate = true

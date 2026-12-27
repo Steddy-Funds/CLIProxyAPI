@@ -3156,6 +3156,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						if !disableCooling {
 							reusedOpenWindow := false
 							var baseBackoffBefore int
+							if result.RetryAfter == nil && isAntigravityProvider(auth.Provider) {
+								result.RetryAfter = googleResetDelay(result.Error, now)
+							}
 							if result.RetryAfter != nil {
 								next, _ = QuotaRecoveryWindow(QuotaState{BackoffLevel: backoffLevel}, now, result.RetryAfter)
 							} else {
@@ -5382,7 +5385,7 @@ func retryAfterFromError(err error) *time.Duration {
 	}
 	var rap retryAfterProvider
 	if !errors.As(err, &rap) || rap == nil {
-		return nil
+		return googleAttemptReset(err)
 	}
 	// An expired trusted wrapper reports a negative remaining time; natural
 	// expiry is not an invalid provider hint, so fall through to the wrapped
@@ -5396,7 +5399,7 @@ func retryAfterFromError(err error) *time.Duration {
 	}
 	retryAfter := rap.RetryAfter()
 	if retryAfter == nil {
-		return nil
+		return googleAttemptReset(err)
 	}
 	value := *retryAfter
 	return &value
@@ -6377,6 +6380,9 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			auth.Quota.Reason = "quota"
 			var next time.Time
 			if !disableCooling {
+				if retryAfter == nil && isAntigravityProvider(auth.Provider) {
+					retryAfter = googleResetDelay(resultErr, now)
+				}
 				if retryAfter != nil {
 					cooldown := *retryAfter
 					if cooldown < minQuotaCooldownFloor {
