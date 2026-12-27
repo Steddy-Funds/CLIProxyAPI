@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -22,7 +23,22 @@ func googleVariantFor(ctx context.Context, auth *Auth, routeModel, model string,
 }
 
 func googleSaysItIsUsedUp(refusal *Error) bool {
-	quotaIsUsedUp, modelIsFull := false, false
+	quotaIsUsedUp, modelIsFull := googleExhaustion(refusal)
+	return quotaIsUsedUp && !modelIsFull
+}
+
+const googleThrottleMax = 30 * time.Second
+
+func isGoogleThrottle(provider string, refusal *Error) bool {
+	if !strings.EqualFold(strings.TrimSpace(provider), "antigravity") || refusal == nil || isForceCooldownError(refusal) {
+		return false
+	}
+	quotaIsUsedUp, modelIsFull := googleExhaustion(refusal)
+	return !quotaIsUsedUp && !modelIsFull && !googleNamesItsReset(refusal) &&
+		!errorBodyHasPositiveQuotaClassification(refusal) && !hasAntigravityHardQuotaMessageText(refusal.Message)
+}
+
+func googleExhaustion(refusal *Error) (quotaIsUsedUp, modelIsFull bool) {
 	antigravity.VisitGoogleRPCErrorInfo([]byte(refusal.Message), func(info antigravity.GoogleRPCErrorInfo) {
 		switch info.Reason {
 		case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
@@ -31,7 +47,7 @@ func googleSaysItIsUsedUp(refusal *Error) bool {
 			modelIsFull = true
 		}
 	})
-	return quotaIsUsedUp && !modelIsFull
+	return quotaIsUsedUp, modelIsFull
 }
 
 func googleNamesItsReset(refusal *Error) bool {
