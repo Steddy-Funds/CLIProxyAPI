@@ -118,3 +118,154 @@ func TestGoogleThrottleRecoversWhileAnotherEffortKeepsServing(t *testing.T) {
 		t.Errorf("bare throttles listed as %s", refused.Raw)
 	}
 }
+
+func waitOutFirstThrottle(t *testing.T, g googleGateway) {
+	t.Helper()
+	call := onGeminiPaths(neonHigh)[0]
+	if got := g.refusedAs(agyUserAgent, call); got.status != http.StatusTooManyRequests || !strings.Contains(got.message, "Resource has been exhausted") {
+		t.Fatalf("first refusal: %+v", got)
+	}
+	<-time.After(checkGoogleCooldown(t, g.refusedAs(agyUserAgent, call), neonHigh, 1))
+}
+
+func TestGoogleThrottleCountsOneFailureForABurstAtExpiry(t *testing.T) {
+	t.Parallel()
+	const callers = 20
+	reached := make(chan struct{}, callers)
+	release := make(chan struct{})
+	g := startNeonGateway(t, noRoutes, func(w http.ResponseWriter, r *http.Request, model string, n int64) {
+		if model == neonXHigh {
+			serveGoogle(w, r)
+			return
+		}
+		if n > 1 {
+			reached <- struct{}{}
+			<-release
+		}
+		throttleGoogle(w)
+	})
+	waitOutFirstThrottle(t, g)
+	switched := onGeminiPaths(googleModel)[0]
+	switched.body = `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	replies := make(chan refusedCall, callers)
+	for i := range callers {
+		call := onGeminiPaths(neonHigh)[0]
+		if i%2 == 1 {
+			call = switched
+		}
+		go func() { replies <- g.refusedAs(agyUserAgent, call) }()
+	}
+	sent := 0
+	deadline := time.After(4 * time.Second)
+	for range callers {
+		select {
+		case <-reached:
+			sent++
+		case reply := <-replies:
+			checkGoogleCooldown(t, reply, neonHigh, 2)
+		case <-deadline:
+			close(release)
+			t.Fatal("callers held inside the gateway")
+		}
+	}
+	if got := g.refusedAs(agyUserAgent, onGeminiPaths(neonXHigh)[0]); got.status != http.StatusOK {
+		t.Errorf("xhigh blocked by a high retry: %+v", got)
+	}
+	close(release)
+	for range sent {
+		if got := <-replies; got.status != http.StatusTooManyRequests || !strings.Contains(got.message, "Resource has been exhausted") {
+			t.Errorf("upstream refusal: %+v", got)
+		}
+	}
+	t.Logf("%d of %d callers reached Google before its first answer", sent, callers)
+	if sent == 0 {
+		t.Fatal("no call reached Google at expiry")
+	}
+	checkGoogleCooldown(t, g.refusedAs(agyUserAgent, onGeminiPaths(neonHigh)[0]), neonHigh, 2)
+}
+
+func TestGoogleThrottleWithGatewayRetries(t *testing.T) {
+	t.Parallel()
+	for _, call := range onGeminiPaths(neonHigh)[:2] {
+		for _, callers := range []int{1, 20} {
+			t.Run(fmt.Sprintf("%s/%d", call.path, callers), func(t *testing.T) {
+				t.Parallel()
+				first := make(chan time.Time, 1)
+				g := startNeonGateway(t, liveRetry, func(w http.ResponseWriter, r *http.Request, model string, n int64) {
+					if n == 1 {
+						throttleGoogle(w)
+						first <- time.Now()
+						return
+					}
+					serveGoogle(w, r)
+				})
+				replies := make(chan refusedCall, callers+1)
+				send := func() { replies <- g.refusedAs(agyUserAgent, call) }
+				go send()
+				var start time.Time
+				select {
+				case start = <-first:
+				case <-time.After(5 * time.Second):
+					t.Fatal("first call missed Google")
+				}
+				eventually(t, "Google's first refusal", func() bool {
+					return strings.Contains(g.log.String(), "upstream execution failed: provider=antigravity")
+				}, g.log.String)
+				for range callers {
+					go send()
+				}
+				deadline := time.After(35 * time.Second)
+				for range callers + 1 {
+					select {
+					case got := <-replies:
+						if got.status != http.StatusOK || !strings.Contains(got.whole, "hello") {
+							t.Errorf("after %s: %+v", time.Since(start), got)
+						}
+					case <-deadline:
+						t.Fatalf("only %d calls reached Google", g.calls.Load())
+					}
+				}
+				t.Logf("%d waiting callers and the original call finished in %s, %d attempts reached Google", callers, time.Since(start), g.calls.Load())
+				if got := g.calls.Load(); got != int64(callers+2) {
+					t.Errorf("%d attempts, want %d", got, callers+2)
+				}
+			})
+		}
+	}
+}
+
+func TestGoogleThrottleHonorsGooglesOwnTime(t *testing.T) {
+	t.Parallel()
+	for name, refusal := range map[string]string{
+		"retryDelay":      fmt.Sprintf(googleRefusal, "Try later", "RATE_LIMIT_EXCEEDED", "", retryIn(90*time.Second)),
+		"quotaResetDelay": fmt.Sprintf(googleRefusal, "Try later", "RATE_LIMIT_EXCEEDED", `,"quotaResetDelay":"90s"`, ""),
+		"capacity":        fmt.Sprintf(googleRefusal, "No capacity available", "MODEL_CAPACITY_EXHAUSTED", "", retryIn(90*time.Second)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := startGoogleGateway(t, noRoutes, func(time.Time) string { return refusal })
+			call := onGeminiPaths(neonHigh)[0]
+			if got := g.refusedAs(agyUserAgent, call); got.status != http.StatusTooManyRequests {
+				t.Fatalf("first refusal: %+v", got)
+			}
+			wait := checkGoogleCooldown(t, g.refusedAs(agyUserAgent, call), neonHigh, 90)
+			if wait < 85*time.Second || g.calls.Load() != 1 {
+				t.Errorf("wait %s, %d upstream calls", wait, g.calls.Load())
+			}
+		})
+	}
+}
+
+func TestGoogleThrottleKeepsTheFallbackRoute(t *testing.T) {
+	t.Parallel()
+	g := startGoogleGateway(t, googleIsTheRoute, func(time.Time) string { return googleThrottle })
+	call := onGoogle(codexCalls[0])
+	for range 2 {
+		if status, body := g.call(http.MethodPost, call.path, "client-long", call.body, nil); status != http.StatusOK {
+			t.Errorf("%d %s", status, body)
+		}
+	}
+	if calls := g.calls.Load(); calls != 1 {
+		t.Errorf("%d calls reached Google", calls)
+	}
+}

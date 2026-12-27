@@ -51,6 +51,8 @@ func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
 		{"capacity", "antigravity", info("MODEL_CAPACITY_EXHAUSTED", ""), nil, 128 * time.Second},
 		{"retry header", "antigravity", bareGoogleRefusal, &hint, hint},
 		{"reset", "antigravity", info("RATE_LIMIT_EXCEEDED", `"quotaResetDelay":"180s"`), &hint, hint},
+		{"reset in body", "antigravity", info("RATE_LIMIT_EXCEEDED", `"quotaResetDelay":"180s"`), nil, 128 * time.Second},
+		{"retry in body", "antigravity", `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"180s"}]}}`, nil, 128 * time.Second},
 		{"Claude", "claude", bareGoogleRefusal, nil, 128 * time.Second},
 		{"Codex", "codex", bareGoogleRefusal, nil, 128 * time.Second},
 		{"Gemini", "gemini", bareGoogleRefusal, nil, 128 * time.Second},
