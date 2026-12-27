@@ -52,7 +52,7 @@ func isGoogleThrottle(provider string, refusal *Error) bool {
 					return false
 				}
 			}
-			if googleDetailNamesReset(detail) {
+			if googleDetailNamesReset(detail, time.Time{}) {
 				return false
 			}
 		}
@@ -91,16 +91,40 @@ func googleErrorEnvelopes(body string) []ojson.Result {
 	return envelopes
 }
 
-func googleDetailNamesReset(detail ojson.Result) bool {
+func googleResetTimestamp(detail ojson.Result) time.Time {
+	if detail.Get("@type").Str != "type.googleapis.com/google.rpc.ErrorInfo" {
+		return time.Time{}
+	}
+	stamp := strings.TrimSpace(detail.Get("metadata.quotaResetTimeStamp").Str)
+	if stamp == "" {
+		return time.Time{}
+	}
+	reset, _ := time.Parse(time.RFC3339Nano, stamp)
+	return reset
+}
+
+func googleResetAfter(refusal *Error, now time.Time) time.Time {
+	if refusal == nil {
+		return time.Time{}
+	}
+	for _, envelope := range googleErrorEnvelopes(refusal.Message) {
+		for _, detail := range envelope.Get("details").Array() {
+			if reset := googleResetTimestamp(detail); reset.After(now) {
+				return reset
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func googleDetailNamesReset(detail ojson.Result, opens time.Time) bool {
 	var fields []string
 	switch detail.Get("@type").Str {
 	case "type.googleapis.com/google.rpc.RetryInfo":
 		fields = []string{"retryDelay", "retry_delay"}
 	case "type.googleapis.com/google.rpc.ErrorInfo":
-		if stamp := strings.TrimSpace(detail.Get("metadata.quotaResetTimeStamp").Str); stamp != "" {
-			if _, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
-				return true
-			}
+		if reset := googleResetTimestamp(detail); !reset.IsZero() && (opens.IsZero() || reset.Equal(opens)) {
+			return true
 		}
 		fields = []string{"metadata.quotaResetDelay", "metadata.quota_reset_delay"}
 	}
@@ -112,10 +136,10 @@ func googleDetailNamesReset(detail ojson.Result) bool {
 	return false
 }
 
-func googleNamesItsReset(refusal *Error) bool {
+func googleNamesItsReset(refusal *Error, opens time.Time) bool {
 	for _, envelope := range googleErrorEnvelopes(refusal.Message) {
 		for _, detail := range envelope.Get("details").Array() {
-			if googleDetailNamesReset(detail) {
+			if googleDetailNamesReset(detail, opens) {
 				return true
 			}
 		}

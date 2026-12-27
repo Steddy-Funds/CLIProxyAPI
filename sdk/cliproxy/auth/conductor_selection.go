@@ -1848,13 +1848,19 @@ func retryRoundAvailabilityForAuth(auth *Auth, model string, now time.Time) (boo
 	return retryRoundAvailabilityForAuthForRequest(nil, auth, model, now)
 }
 
-func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) (bool, time.Time) {
-	locked := auth != nil && isAntigravityProvider(auth.Provider) && mustStayOnAntigravity(ctx)
-	if locked {
+func (m *Manager) retryModelForAuth(ctx context.Context, auth *Auth, model string) string {
+	if isAntigravityProvider(auth.Provider) {
 		if target := antigravityAttemptedModelForAuth(ctx, auth.ID); target != "" {
-			model = target
+			return target
 		}
 	}
+	if strings.TrimSpace(model) == "" {
+		return model
+	}
+	return m.selectionModelForAuth(auth, model)
+}
+
+func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) (bool, time.Time) {
 	blocked, reason, next := isAuthBlockedForModelForRequest(ctx, auth, model, now, clientHeaders...)
 	if !blocked {
 		return true, time.Time{}
@@ -1862,7 +1868,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 	if auth == nil || next.IsZero() || reason == blockReasonDisabled {
 		return false, time.Time{}
 	}
-	if locked && usedUpRefusal(auth, model) != nil {
+	if isAntigravityProvider(auth.Provider) && usedUpRefusal(auth, model) != nil {
 		return false, time.Time{}
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
@@ -2005,10 +2011,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		if attempt >= effectiveRetry {
 			continue
 		}
-		checkModel := model
-		if strings.TrimSpace(model) != "" {
-			checkModel = m.selectionModelForAuth(auth, model)
-		}
+		checkModel := m.retryModelForAuth(ctx, auth, model)
 		retryEligible, next := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, clientHeaders...)
 		if !retryEligible {
 			continue
@@ -2018,7 +2021,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		if len(attempted) > 0 {
 			_, wasAttempted = attempted[auth.ID]
 		}
-		if wasAttempted && providerKey == "antigravity" && mustStayOnAntigravity(ctx) {
+		if wasAttempted && providerKey == "antigravity" && antigravityAttemptedModelForAuth(ctx, auth.ID) != "" {
 			wasAttempted = requestAttemptedAuthsFromContext(ctx).hasExecuted(auth.ID)
 		}
 		coolingDisabled := m.cooldownDisabledForAuth(auth)
@@ -2113,10 +2116,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		if attempt >= effectiveRetry {
 			continue
 		}
-		checkModel := model
-		if strings.TrimSpace(model) != "" {
-			checkModel = m.selectionModelForAuth(auth, model)
-		}
+		checkModel := m.retryModelForAuth(ctx, auth, model)
 		if retryEligible, _ := retryRoundAvailabilityForAuthForRequest(ctx, auth, checkModel, now, clientHeaders...); retryEligible {
 			return true
 		}

@@ -101,7 +101,7 @@ func whyLoginIsBlocked(ctx context.Context, auth *Auth, model string, now time.T
 		return loginBlock{limitUsedUp, opens, true}
 	}
 	if refusal := usedUpRefusal(auth, model); refusal != nil {
-		return loginBlock{limitUsedUp, opens, namesItsReset(refusal) || !isOwnBackoff(auth, model, opens, now)}
+		return loginBlock{limitUsedUp, opens, namesItsReset(refusal, opens) || !isOwnBackoff(auth, model, opens, now)}
 	}
 	return loginBlock{}
 }
@@ -126,8 +126,8 @@ func saysItIsUsedUp(refusal *Error) bool {
 	return errorBodyHasPositiveQuotaClassification(refusal) || googleSaysItIsUsedUp(refusal)
 }
 
-func namesItsReset(refusal *Error) bool {
-	return codexIsToldTheReset(refusal.Message) || googleNamesItsReset(refusal)
+func namesItsReset(refusal *Error, opens time.Time) bool {
+	return codexIsToldTheReset(refusal.Message) || googleNamesItsReset(refusal, opens)
 }
 
 func codexIsToldTheReset(body string) bool {

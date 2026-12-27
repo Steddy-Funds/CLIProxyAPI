@@ -91,8 +91,12 @@ func (m *Manager) continuityDeadlineExceeded(session *continuitySession) bool {
 }
 
 func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session *continuitySession, wait, maxWait time.Duration) (bool, error) {
-	if step := activeModelRoute(ctx); step != nil && step.hasLater && wait > 0 && !mustStayOnAntigravity(ctx) {
+	if step := activeModelRoute(ctx); step != nil && step.deferWait && wait > 0 && !mustStayOnAntigravity(ctx) {
+		step.deferred = true
 		return true, nil
+	}
+	if wait > 0 && ctx != nil {
+		defer recordCooldownWait(ctx, modelRouteStep{}, time.Now())
 	}
 	if session != nil && !session.deadline.IsZero() {
 		clock := m.getContinuityClock()

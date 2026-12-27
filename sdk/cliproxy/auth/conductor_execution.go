@@ -471,6 +471,8 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 
 // Execute performs a non-streaming execution, optionally following a configured model route.
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	ctx, waits := withCooldownWaits(ctx, req.Model, providers)
+	defer func() { waits.log(ctx, err) }()
 	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
 	steps := plan.steps
 	if !routed {
@@ -482,8 +484,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	}
 	defer func() { budget.finish(m.whyTheCallFailed(ctx, budget, err, steps, opts)) }()
 	if routed {
-		resp, err = m.executeRouted(ctx, plan, req, opts)
-		return resp, m.whyNoLogin(ctx, err, steps, opts)
+		return m.executeRouted(ctx, plan, req, opts)
 	}
 	resp, err = m.executeDirect(ctx, providers, req, opts)
 	return resp, m.whyNoLogin(ctx, err, steps, opts)
@@ -543,7 +544,7 @@ func (m *Manager) executeDirect(ctx context.Context, providers []string, req cli
 		}
 		return cliproxyexecutor.Response{}, markContinuityTerminatedError(termErr)
 	}
-	for attempt := 0; ; attempt++ {
+	for attempt := modelRouteRound(ctx); ; attempt++ {
 		if m.continuityDeadlineExceeded(continuitySession) {
 			continuitySession.budgetExhausted = true
 			continuitySession.terminated = true
@@ -794,6 +795,8 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 
 // ExecuteStream can follow a configured model route until a stream is committed.
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
+	ctx, waits := withCooldownWaits(ctx, req.Model, providers)
+	defer func() { waits.log(ctx, err) }()
 	plan, routed := m.modelRoutePlan(ctx, providers, req, opts)
 	steps := plan.steps
 	if !routed {
@@ -808,8 +811,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}()
 	ctx = m.reportingStreamFailures(ctx, budget, steps, opts)
 	if routed {
-		result, err = m.executeRoutedStream(ctx, plan, req, opts)
-		return result, m.whyNoLogin(ctx, err, steps, opts)
+		return m.executeRoutedStream(ctx, plan, req, opts)
 	}
 	result, err = m.executeStreamDirect(ctx, providers, req, opts)
 	return result, m.whyNoLogin(ctx, err, steps, opts)
@@ -878,9 +880,9 @@ func (m *Manager) executeStreamDirect(ctx context.Context, providers []string, r
 		return nil, termErr
 	}
 	_, shareStreamAttempts := m.canRunCodexContinuity(ctx, normalized)
-	attempt := 0
+	attempt := modelRouteRound(ctx)
 	if shareStreamAttempts {
-		attempt = continuitySession.codexAttemptsUsed
+		attempt = max(attempt, continuitySession.codexAttemptsUsed)
 	}
 	attemptedAuths := make(map[string]struct{})
 	streamCtx := withRouteProviders(ctx, normalized)
