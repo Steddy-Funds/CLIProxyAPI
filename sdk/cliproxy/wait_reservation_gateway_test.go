@@ -151,23 +151,29 @@ func TestSleepingChildKeepsItsCapButGivesBackItsParentsReservation(t *testing.T)
 	eventually(t, "the parent has a known call cost", func() bool { return g.left() < full-enforcedUSDPerCall+1 })
 	before := g.left()
 	key := g.keyOfChild("child-1", fmt.Sprint(enforcedUSDPerCall))
-	answers := make(chan string, 21)
+	answers := make(chan string, 20)
 	g.armed.Store(true)
-	g.refuse()
-	g.launch("client-product", 1, answers)
-	eventually(t, "the login is paused", func() bool {
-		return strings.Contains(g.log.String(), "upstream execution failed: provider=claude")
+	g.launch(key, 1, answers)
+	eventually(t, "the child holds its parent's estimate", func() bool {
+		return g.attempts.Load() == 1 && g.left() < before-enforcedUSDPerCall+1
 	}, g.log.String)
-	g.launch(key, 20, answers)
+	g.refuse()
+	eventually(t, "the child frees its parent's estimate while waiting", func() bool {
+		return g.left() >= before-1 || g.attempts.Load() > 1
+	}, g.log.String)
+	if g.attempts.Load() != 1 {
+		t.Fatal("the child kept its parent's reservation through the wait")
+	}
+	g.launch(key, 19, answers)
 	g.expect(answers, 19, "spent")
 	if left := g.left(); left < before-1 || g.attempts.Load() != 1 {
 		t.Errorf("during the wait got %.2f of %.2f and %d upstream attempts", left, before, g.attempts.Load())
 	}
 	eventually(t, "only one child call resumes and reserves again", func() bool {
-		return g.attempts.Load() == 3 && g.left() < before-enforcedUSDPerCall+1
+		return g.attempts.Load() == 2 && g.left() < before-enforcedUSDPerCall+1
 	}, g.log.String)
 	g.serve()
-	g.expect(answers, 2, "served")
+	g.expect(answers, 1, "served")
 	eventually(t, "one child call booked once", func() bool {
 		return g.child("child-1").Get("used_usd").Float() == enforcedUSDPerCall && g.used("agent").Get("today.usd").Float() == 2*enforcedUSDPerCall
 	})
