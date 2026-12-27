@@ -2332,17 +2332,7 @@ func jitteredCooldownWait(wait, maxWait time.Duration) time.Duration {
 }
 
 func waitForCooldown(ctx context.Context, wait, maxWait time.Duration) error {
-	if wait <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(jitteredCooldownWait(wait, maxWait))
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return waitForLogin(ctx, realContinuityClock{}, jitteredCooldownWait(wait, maxWait))
 }
 
 // List returns all auth entries currently known by the manager.
