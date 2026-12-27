@@ -1984,14 +1984,15 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var (
-		found   bool
-		minWait time.Duration
+		found        bool
+		minWait      time.Duration
+		waitProvider string
 	)
 	for _, auth := range m.auths {
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 			continue
 		}
-		if isAuthRefusedForRequestRetry(ctx, auth.ID) {
+		if !loginCanRetry(ctx, auth, clientHeaders...) {
 			continue
 		}
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {
@@ -2040,7 +2041,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 				continue
 			}
 			if !found || wait < minWait {
-				minWait = wait
+				minWait, waitProvider = wait, providerKey
 				found = true
 			}
 			continue
@@ -2058,8 +2059,13 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 			}
 		}
 		if !found || wait < minWait {
-			minWait = wait
+			minWait, waitProvider = wait, providerKey
 			found = true
+		}
+	}
+	if found && ctx != nil {
+		if waits, _ := ctx.Value(cooldownWaitKey{}).(*cooldownWaits); waits != nil {
+			waits.requested.provider = waitProvider
 		}
 	}
 	return minWait, found
@@ -2096,7 +2102,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		if auth == nil || auth.Disabled || auth.Status == StatusDisabled {
 			continue
 		}
-		if isAuthRefusedForRequestRetry(ctx, auth.ID) {
+		if !loginCanRetry(ctx, auth, clientHeaders...) {
 			continue
 		}
 		if pinnedAuthID != "" && auth.ID != pinnedAuthID {

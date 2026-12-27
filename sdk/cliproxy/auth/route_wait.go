@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -25,14 +26,22 @@ func withCooldownWaits(ctx context.Context, model string, providers []string) (c
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	waits := &cooldownWaits{requested: modelRouteStep{model: model}}
-	if len(providers) == 1 {
-		waits.requested.provider = providers[0]
-	}
+	waits := &cooldownWaits{requested: modelRouteStep{model: model, provider: strings.Join(providers, ",")}}
 	return context.WithValue(ctx, cooldownWaitKey{}, waits), waits
 }
 
+func waitForLoggedCooldown(ctx context.Context, step modelRouteStep, wait, maxWait time.Duration) error {
+	if wait <= 0 {
+		return nil
+	}
+	defer recordCooldownWait(ctx, step, time.Now())
+	return waitForCooldown(ctx, wait, maxWait)
+}
+
 func recordCooldownWait(ctx context.Context, step modelRouteStep, start time.Time) {
+	if ctx == nil {
+		return
+	}
 	waits, _ := ctx.Value(cooldownWaitKey{}).(*cooldownWaits)
 	if waits == nil {
 		return
