@@ -91,7 +91,7 @@ func (m *Manager) continuityDeadlineExceeded(session *continuitySession) bool {
 }
 
 func (m *Manager) waitForContinuityBoundedCooldown(ctx context.Context, session *continuitySession, wait, maxWait time.Duration) (bool, error) {
-	if step := activeModelRoute(ctx); step != nil && step.hasLater && wait > 0 {
+	if step := activeModelRoute(ctx); step != nil && step.hasLater && wait > 0 && !mustStayOnAntigravity(ctx) {
 		return true, nil
 	}
 	if session != nil && !session.deadline.IsZero() {
