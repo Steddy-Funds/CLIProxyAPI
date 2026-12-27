@@ -2860,6 +2860,9 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		return effect
 	}
 	if isBareGoogleRefusal(auth.Provider, result) {
+		if !policy.DisableCooling {
+			recordBareGoogleRefusal(ctx, result.AuthID)
+		}
 		return effect
 	}
 	wasDisabled := auth.Disabled

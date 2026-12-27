@@ -1998,7 +1998,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	baseMetadata := opts.Metadata
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
-	tried := make(map[string]struct{})
+	tried := priorGoogleRefusals(ctx)
 	// Exclude incompatible credentials before scheduling. An API key must not
 	// consume a retry slot or receive a request containing a video.
 	if codexvideo.File(ctx) != nil {
@@ -2383,7 +2383,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	baseMetadata := opts.Metadata
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
-	tried := make(map[string]struct{})
+	tried := priorGoogleRefusals(ctx)
 	for authID := range requestRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
 	}
@@ -2743,7 +2743,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	baseMetadata := opts.Metadata
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
-	tried := make(map[string]struct{})
+	tried := priorGoogleRefusals(ctx)
 	homeExcludedAuthIDs := make(map[string]struct{})
 	for authID := range requestRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
