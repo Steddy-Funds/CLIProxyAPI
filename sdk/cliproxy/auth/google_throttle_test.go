@@ -1,0 +1,75 @@
+package auth
+
+import (
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+)
+
+const bareGoogleRefusal = `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`
+
+func TestGoogleThrottleBackoffIsBoundedPerVariant(t *testing.T) {
+	now := time.Now()
+	login := &Auth{ID: "test", Provider: "antigravity"}
+	high := Result{Provider: login.Provider, Model: "gemini-4-neon-high", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: bareGoogleRefusal}}
+	other := Result{Provider: login.Provider, Model: "gemini-4-neon-xhigh", Success: true}
+	for i, seconds := range []int{1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30, 30} {
+		ApplyCredentialResult(login, high, now, CredentialResultPolicy{})
+		open := now.Add(time.Duration(seconds) * time.Second)
+		ApplyCredentialResult(login, other, now.Add(time.Millisecond), CredentialResultPolicy{})
+		ApplyCredentialResult(login, high, now.Add(2*time.Millisecond), CredentialResultPolicy{})
+		state := login.ModelStates[high.Model]
+		if !state.NextRetryAfter.Equal(open) || !state.Quota.NextRecoverAt.Equal(open) || state.Quota.BackoffLevel != min(i+1, 5) {
+			t.Fatalf("round %d got %s at level %d, want %ds at level %d", i+1, state.NextRetryAfter.Sub(now), state.Quota.BackoffLevel, seconds, min(i+1, 5))
+		}
+		now = open
+	}
+	ApplyCredentialResult(login, Result{Provider: login.Provider, Model: high.Model, Success: true}, now, CredentialResultPolicy{})
+	ApplyCredentialResult(login, high, now, CredentialResultPolicy{})
+	if state := login.ModelStates[high.Model]; state.Quota.BackoffLevel != 1 || !state.NextRetryAfter.Equal(now.Add(time.Second)) {
+		t.Fatalf("first refusal after recovery got %+v", state.Quota)
+	}
+}
+
+func TestGoogleThrottleDoesNotShortenOtherCooldowns(t *testing.T) {
+	info := func(reason, extra string) string {
+		return fmt.Sprintf(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":%q,"metadata":{%s}}]}}`, reason, extra)
+	}
+	hint := 3 * time.Minute
+	for _, tc := range []struct {
+		name, provider, body string
+		retry                *time.Duration
+		want                 time.Duration
+	}{
+		{"bare", "antigravity", bareGoogleRefusal, nil, 30 * time.Second},
+		{"rate", "antigravity", info("RATE_LIMIT_EXCEEDED", ""), nil, 30 * time.Second},
+		{"quota", "antigravity", info("QUOTA_EXHAUSTED", ""), nil, 128 * time.Second},
+		{"endpoint", "antigravity", info("QUOTA_ENDPOINT_EXHAUSTED", ""), nil, 128 * time.Second},
+		{"product", "antigravity", info("QUOTA_PRODUCT_EXHAUSTED", ""), nil, 128 * time.Second},
+		{"recipe", "antigravity", info("QUOTA_RECIPE_EXHAUSTED", ""), nil, 128 * time.Second},
+		{"capacity", "antigravity", info("MODEL_CAPACITY_EXHAUSTED", ""), nil, 128 * time.Second},
+		{"retry header", "antigravity", bareGoogleRefusal, &hint, hint},
+		{"reset", "antigravity", info("RATE_LIMIT_EXCEEDED", `"quotaResetDelay":"180s"`), &hint, hint},
+		{"Claude", "claude", bareGoogleRefusal, nil, 128 * time.Second},
+		{"Codex", "codex", bareGoogleRefusal, nil, 128 * time.Second},
+		{"Gemini", "gemini", bareGoogleRefusal, nil, 128 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			login := &Auth{ID: "test", Provider: tc.provider, ModelStates: map[string]*ModelState{"model": {Quota: QuotaState{BackoffLevel: 7}}}}
+			failure := Result{Provider: tc.provider, Model: "model", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: tc.body}, RetryAfter: tc.retry}
+			ApplyCredentialResult(login, failure, now, CredentialResultPolicy{})
+			state := login.ModelStates["model"]
+			if got := state.NextRetryAfter.Sub(now); got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+			failure.Error.Message = bareGoogleRefusal
+			failure.RetryAfter = nil
+			ApplyCredentialResult(login, failure, now.Add(time.Second), CredentialResultPolicy{})
+			if got := state.NextRetryAfter.Sub(now); got != tc.want {
+				t.Fatalf("late refusal changed the deadline to %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
