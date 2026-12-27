@@ -144,7 +144,7 @@ func (m *Manager) modelRoutingExempt(ctx context.Context, providers []string, re
 	if opts.SourceFormat == sdktranslator.FormatClaude && ojson.GetBytesNoCopy(req.Payload, "thread.previous_message_id").String() != "" {
 		return true
 	}
-	if committedAntigravityCredentialID(ctx) != "" || signedAntigravityFailoverRestrictedToAntigravity(ctx) ||
+	if mustStayOnAntigravity(ctx) ||
 		cliproxysession.ExtractAntigravityContinuationTokenFromRequest(req.Payload) != "" ||
 		cliproxysession.ExtractAntigravityContinuationTokenFromRequest(opts.OriginalRequest) != "" {
 		return true
@@ -206,6 +206,7 @@ type modelRouteCredentials struct {
 	usable    int
 	lowIDs    []string
 	exhausted bool
+	retryAt   time.Time
 }
 
 func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep, opts cliproxyexecutor.Options, plan modelRoutePlan, now time.Time) modelRouteCredentials {
@@ -214,6 +215,7 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 	excludeZero := selectorExcludesZeroWeight(m.Selector())
 	reg := registry.GetGlobalRegistry()
 	keyHoldsReplaceReserve := m.budgetHoldsInForce(step.provider, now)
+	retries, _, maxWait := m.retrySettings()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, auth := range m.auths {
@@ -232,6 +234,12 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 		if blocked, reason, next := isAuthBlockedForModelForRequest(ctx, auth, model, now, opts.Headers); blocked {
 			if reason == blockReasonCooldown || next.After(now) {
 				view.exhausted = true
+			}
+			if next.After(now) && next.Sub(now) <= maxWait && (view.retryAt.IsZero() || next.Before(view.retryAt)) &&
+				RequestRetryRoundAllowed(auth, 1, retries) && whyLoginIsBlocked(ctx, auth, model, now, opts).why == notNamed {
+				if retry, _ := retryRoundAvailabilityForAuthForRequest(ctx, auth, model, now, opts.Headers); retry {
+					view.retryAt = next
+				}
 			}
 			continue
 		}
@@ -252,6 +260,10 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 type modelRouteExecution struct {
 	hasLater bool
 	stopped  bool
+}
+
+func mustStayOnAntigravity(ctx context.Context) bool {
+	return committedAntigravityCredentialID(ctx) != "" || signedAntigravityFailoverRestrictedToAntigravity(ctx)
 }
 
 func activeModelRoute(ctx context.Context) *modelRouteExecution {
@@ -322,19 +334,32 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 	var lastErr, quotaErr error
 	var budgetDenied *BudgetDenied
 	var lowSteps []modelRouteStep
+	var retryStep modelRouteStep
+	var retryAt time.Time
 	var reason string
+	const (
+		normalPass = iota
+		lowQuotaPass
+		cooldownPass
+	)
 	steps := plan.steps
-	for pass := 0; pass < 2; pass++ {
-		relaxed := pass == 1
-		if relaxed {
+	for pass := normalPass; pass <= cooldownPass; pass++ {
+		relaxed := pass != normalPass
+		switch pass {
+		case lowQuotaPass:
 			steps = lowSteps
+		case cooldownPass:
+			if retryAt.IsZero() {
+				continue
+			}
+			steps = []modelRouteStep{retryStep}
 		}
 		for i, step := range steps {
 			if err := ctx.Err(); err != nil {
 				return zero, err
 			}
 			view := m.routeStepCredentials(ctx, step, opts, plan, time.Now())
-			if view.usable == 0 {
+			if view.usable == 0 && (pass != cooldownPass || view.retryAt.IsZero()) {
 				reason = routeNoCredentials
 				if view.exhausted {
 					reason = routeExhausted
@@ -342,6 +367,8 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 				if denied := m.denialOfEveryLogin(ctx, []string{step.provider}, step.model, opts); denied != nil {
 					reason = routeWithheld
 					budgetDenied = earliestBudgetDenial(budgetDenied, denied)
+				} else if !view.retryAt.IsZero() && (retryAt.IsZero() || view.retryAt.Before(retryAt)) {
+					retryStep, retryAt = step, view.retryAt
 				}
 				continue
 			}
@@ -356,6 +383,9 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 				view.lowIDs = nil
 			}
 			hasLater := i+1 < len(steps) || (!relaxed && len(lowSteps) > 0)
+			if !hasLater {
+				retryAt = time.Time{}
+			}
 			stepCtx := modelRouteContext(ctx, view.lowIDs, hasLater)
 			stepReq := req
 			stepReq.Model = step.model
@@ -383,7 +413,7 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			if errCtx := ctx.Err(); errCtx != nil {
 				return zero, errCtx
 			}
-			if activeModelRoute(stepCtx).stopped || committedAntigravityCredentialID(stepCtx) != "" || signedAntigravityFailoverRestrictedToAntigravity(stepCtx) {
+			if activeModelRoute(stepCtx).stopped || mustStayOnAntigravity(stepCtx) {
 				return zero, err
 			}
 			reason = modelRouteFallbackReason(err)

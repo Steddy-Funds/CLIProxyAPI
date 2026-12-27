@@ -1849,11 +1849,20 @@ func retryRoundAvailabilityForAuth(auth *Auth, model string, now time.Time) (boo
 }
 
 func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, model string, now time.Time, clientHeaders ...http.Header) (bool, time.Time) {
+	locked := auth != nil && isAntigravityProvider(auth.Provider) && mustStayOnAntigravity(ctx)
+	if locked {
+		if target := antigravityAttemptedModelForAuth(ctx, auth.ID); target != "" {
+			model = target
+		}
+	}
 	blocked, reason, next := isAuthBlockedForModelForRequest(ctx, auth, model, now, clientHeaders...)
 	if !blocked {
 		return true, time.Time{}
 	}
 	if auth == nil || next.IsZero() || reason == blockReasonDisabled {
+		return false, time.Time{}
+	}
+	if locked && usedUpRefusal(auth, model) != nil {
 		return false, time.Time{}
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
@@ -2008,6 +2017,9 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		wasAttempted := false
 		if len(attempted) > 0 {
 			_, wasAttempted = attempted[auth.ID]
+		}
+		if wasAttempted && providerKey == "antigravity" && mustStayOnAntigravity(ctx) {
+			wasAttempted = requestAttemptedAuthsFromContext(ctx).hasExecuted(auth.ID)
 		}
 		coolingDisabled := m.cooldownDisabledForAuth(auth)
 		// A transient capacity rejection cools only until its provider hint,
