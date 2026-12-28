@@ -20,6 +20,12 @@ type scrubbingRouteExecutor struct{ modelRouteTestExecutor }
 
 func (*scrubbingRouteExecutor) SupportsAntigravityCrossAccountSignatureScrubbing() bool { return true }
 
+func (r *modelRouteTest) useScrubbingRouteExecutor() {
+	r.manager.RegisterExecutor(&scrubbingRouteExecutor{modelRouteTestExecutor{
+		schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, test: r,
+	}})
+}
+
 func routeClaudeSignature(version uint64, google bool) string {
 	return routeClaudeEnvelope(version, google, "")
 }
@@ -101,9 +107,7 @@ func TestModelRoutingClaudeSignatureReserve(t *testing.T) {
 				r.add(&Auth{ID: "reserve", Provider: "claude", Quota: observedModelQuota("claude", time.Now(), map[string]string{
 					"anthropic-ratelimit-unified-5h-utilization": "0.98",
 				})}, model)
-				r.manager.RegisterExecutor(&scrubbingRouteExecutor{modelRouteTestExecutor{
-					schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, test: r,
-				}})
+				r.useScrubbingRouteExecutor()
 				r.login("ag", "antigravity", fallback)
 				r.fail["ag"] = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "Resource has been exhausted"}
 				payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"assistant","content":[%s]},{"role":"user","content":"continue"}]}`, model, tc.content)
@@ -151,24 +155,39 @@ func runClaudeSignatureRoute(ctx context.Context, m *Manager, req cliproxyexecut
 }
 
 func TestModelRoutingClaudeSignatureOwnership(t *testing.T) {
-	cache.ClearAntigravityCredentialSignatures()
-	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	const model, fallback = "claude-opus-5-6", "claude-opus-5-5-high"
+	payload := func(sig string) []byte {
+		return []byte(fmt.Sprintf(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":%q}]}]}`, sig))
+	}
 	classic := routeClaudeSignature(0, false)
-	cache.RecordAntigravityCredentialSignature("ag", base64.StdEncoding.EncodeToString([]byte(classic)))
 	caqs := routeClaudeSignature(4, false)
-	cache.RecordAntigravityCredentialSignature("ag", caqs)
-	for _, sig := range []string{classic, "claude#" + caqs} {
-		const model = "claude-opus-5-6"
-		r := newModelRouteTest(t, model, "claude-opus-5-5-high")
-		r.login("ag", "antigravity", model)
-		r.login("claude", "claude", "claude-opus-5-5-high")
-		r.fail["ag"] = modelRouteQuotaError()
-		payload := []byte(fmt.Sprintf(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":%q}]}]}`, sig))
-		_, err := r.manager.Execute(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: payload}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
-		if statusCodeFromError(err) != http.StatusTooManyRequests {
-			t.Fatalf("got %v, want 429 for Antigravity-owned history", err)
-		}
-		r.wantCalls("ag@" + model)
+	for _, tc := range []struct {
+		name, sig, recorded string
+		original            []byte
+	}{
+		{"owned classic wrapper", classic, base64.StdEncoding.EncodeToString([]byte(classic)), nil},
+		{"owned CAQS", "claude#" + caqs, caqs, nil},
+		{"signed original", caqs, "", payload(signaturetest.AntigravityCAQS())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache.ClearAntigravityCredentialSignatures()
+			t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+			if tc.recorded != "" {
+				cache.RecordAntigravityCredentialSignature("ag", tc.recorded)
+			}
+			r := newModelRouteTest(t, model, fallback)
+			r.useScrubbingRouteExecutor()
+			r.login("ag", "antigravity", model)
+			r.login("claude", "claude", fallback)
+			r.fail["ag"] = modelRouteQuotaError()
+			req := cliproxyexecutor.Request{Model: model, Payload: payload(tc.sig)}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: tc.original}
+			_, err := r.manager.Execute(t.Context(), []string{"antigravity"}, req, opts)
+			if statusCodeFromError(err) != http.StatusTooManyRequests {
+				t.Fatalf("got %v, want 429 for Antigravity-owned history", err)
+			}
+			r.wantCalls("ag@" + model)
+		})
 	}
 }
 
@@ -182,9 +201,7 @@ func TestModelRoutingClaudeSignatureLoginGuards(t *testing.T) {
 			r.add(&Auth{ID: "reserve", Provider: "claude", Quota: observedModelQuota("claude", time.Now(), map[string]string{
 				"anthropic-ratelimit-unified-5h-utilization": "0.98",
 			})}, model)
-			r.manager.RegisterExecutor(&scrubbingRouteExecutor{modelRouteTestExecutor{
-				schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, test: r,
-			}})
+			r.useScrubbingRouteExecutor()
 			r.login("ag-a", "antigravity", fallback)
 			r.fail["ag-a"] = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED"}
 			switch scenario {
