@@ -1,0 +1,125 @@
+package auth
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+type scrubbingRouteExecutor struct{ modelRouteTestExecutor }
+
+func (*scrubbingRouteExecutor) SupportsAntigravityCrossAccountSignatureScrubbing() bool { return true }
+
+func routeClaudeSignature(version uint64, google bool) string {
+	varint := func(dst []byte, field protowire.Number, value uint64) []byte {
+		return protowire.AppendVarint(protowire.AppendTag(dst, field, protowire.VarintType), value)
+	}
+	field := func(dst []byte, n protowire.Number, value []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(dst, n, protowire.BytesType), value)
+	}
+	channel := varint(nil, 1, 16)
+	if google {
+		channel = varint(channel, 2, 2)
+	}
+	if version < 4 {
+		channel = field(channel, 5, make([]byte, 64))
+		channel = field(channel, 6, []byte("claude-opus-5-6"))
+	}
+	channel = field(channel, 8, []byte("thinking"))
+	container := field(nil, 1, channel)
+	if version == 4 {
+		container = field(container, 5, make([]byte, 128))
+	}
+	var envelope []byte
+	if version != 0 {
+		envelope = varint(nil, 1, version)
+	}
+	return base64.StdEncoding.EncodeToString(varint(field(envelope, 2, container), 3, 1))
+}
+
+func TestModelRoutingClaudeSignatureReserve(t *testing.T) {
+	thinking := func(sig string) string {
+		return fmt.Sprintf(`{"type":"thinking","thinking":"plan","signature":%q}`, sig)
+	}
+	cais := routeClaudeSignature(2, false)
+	caqs := routeClaudeSignature(4, false)
+	wrapped := signaturetest.AntigravityCAQS()
+	googleClassic := routeClaudeSignature(0, true)
+	for _, tc := range []struct {
+		name, content string
+		wantReserve   bool
+	}{
+		{"native CAIS", thinking(cais), true},
+		{"native CAQS", thinking(caqs), true},
+		{"native classic", thinking(routeClaudeSignature(0, false)), true},
+		{"native prefixed", thinking("claude#" + cais), true},
+		{"Antigravity Q", thinking(wrapped), false},
+		{"Antigravity R", thinking(base64.StdEncoding.EncodeToString([]byte(googleClassic))), false},
+		{"translated Google classic", thinking(googleClassic), false},
+		{"bare Google CAQS", thinking(routeClaudeSignature(4, true)), false},
+		{"mixed history", thinking(cais) + "," + thinking("claude#"+wrapped), false},
+		{"unknown", thinking("CAIS-invalid"), false},
+		{"bound", thinking(cais) + `,{"type":"tool_use","input":{"signature":"bound"}}`, false},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				model, fallback := "claude-opus-5-6", "claude-opus-5-5-high"
+				if stream {
+					model, fallback = "claude-sonnet-5-6", "claude-sonnet-5-5-high"
+				}
+				r := newModelRouteTest(t, model, fallback)
+				r.add(&Auth{ID: "reserve", Provider: "claude", Quota: observedModelQuota("claude", time.Now(), map[string]string{
+					"anthropic-ratelimit-unified-5h-utilization": "0.98",
+				})}, model)
+				r.manager.RegisterExecutor(&scrubbingRouteExecutor{modelRouteTestExecutor{schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, test: r}})
+				r.login("ag", "antigravity", fallback)
+				r.fail["ag"] = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "Resource has been exhausted"}
+				payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"assistant","content":[%s]},{"role":"user","content":"continue"}]}`, model, tc.content)
+				r.before = func(_ context.Context, auth *Auth, req cliproxyexecutor.Request, _ cliproxyexecutor.Options) {
+					if auth.Provider == "claude" && string(req.Payload) != payload {
+						t.Error("Claude did not receive the original history")
+					}
+				}
+				req := cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: req.Payload, Stream: stream}
+				var got string
+				var err error
+				if stream {
+					var result *cliproxyexecutor.StreamResult
+					result, err = r.manager.ExecuteStream(t.Context(), []string{"claude"}, req, opts)
+					if result != nil {
+						for chunk := range result.Chunks {
+							if chunk.Err != nil {
+								err = chunk.Err
+							}
+							got += string(chunk.Payload)
+						}
+					}
+				} else {
+					var resp cliproxyexecutor.Response
+					resp, err = r.manager.Execute(t.Context(), []string{"claude"}, req, opts)
+					got = string(resp.Payload)
+				}
+				if tc.wantReserve {
+					if err != nil || got != model {
+						t.Fatalf("got %q, status %d (%v), calls %v; want %s from reserve", got, statusCodeFromError(err), err, r.calls, model)
+					}
+					r.wantCalls("ag@"+fallback, "reserve@"+model)
+				} else {
+					if statusCodeFromError(err) != http.StatusTooManyRequests || got != "" {
+						t.Fatalf("got %q, %v; want original 429", got, err)
+					}
+					r.wantCalls("ag@" + fallback)
+				}
+			})
+		}
+	}
+}
