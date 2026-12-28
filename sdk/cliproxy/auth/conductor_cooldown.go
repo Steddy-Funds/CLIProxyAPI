@@ -4938,13 +4938,16 @@ func isTransientSyscallError(err error) bool {
 	}
 }
 
+var peerStreamReset = regexp.MustCompile(`stream error: stream id \d+; [a-z0-9_ ]+; received from peer`)
+
 func isTransientTransportMessage(message string) bool {
 	lower := strings.ToLower(strings.TrimSpace(message))
 	if lower == "" {
 		return false
 	}
 	switch {
-	case strings.Contains(lower, "tls: tls handshake"),
+	case peerStreamReset.MatchString(lower),
+		strings.Contains(lower, "tls: tls handshake"),
 		strings.Contains(lower, "tls handshake timeout"),
 		strings.Contains(lower, "wsarecv"),
 		strings.Contains(lower, "wsasend"),
