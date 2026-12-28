@@ -258,12 +258,27 @@ func (m *Manager) routeStepCredentials(ctx context.Context, step modelRouteStep,
 }
 
 type modelRouteExecution struct {
-	hasLater bool
-	stopped  bool
+	hasLater       bool
+	hasLaterClaude bool
+	stopped        bool
 }
 
 func mustStayOnAntigravity(ctx context.Context) bool {
 	return committedAntigravityCredentialID(ctx) != "" || signedAntigravityFailoverRestrictedToAntigravity(ctx)
+}
+
+func canReturnToClaude(ctx context.Context) bool {
+	step := activeModelRoute(ctx)
+	if step == nil || !step.hasLaterClaude {
+		return false
+	}
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return false
+	}
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	return attempts.nativeClaudeOnly && !attempts.boundRequestMaterial && attempts.allowOrdinaryFailover
 }
 
 func activeModelRoute(ctx context.Context) *modelRouteExecution {
@@ -342,6 +357,7 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 		lowQuotaPass
 		cooldownPass
 	)
+	claudeOnly := false
 	steps := plan.steps
 	for pass := normalPass; pass <= cooldownPass; pass++ {
 		relaxed := pass != normalPass
@@ -357,6 +373,9 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 		for i, step := range steps {
 			if err := ctx.Err(); err != nil {
 				return zero, err
+			}
+			if claudeOnly && step.provider != "claude" {
+				continue
 			}
 			view := m.routeStepCredentials(ctx, step, opts, plan, time.Now())
 			if view.usable == 0 && (pass != cooldownPass || view.retryAt.IsZero()) {
@@ -395,6 +414,8 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 				delete(stepOpts.Metadata, cliproxyexecutor.AuthSelectionModelMetadataKey)
 			}
 			if step.provider == "antigravity" {
+				isClaude := func(s modelRouteStep) bool { return s.provider == "claude" }
+				activeModelRoute(stepCtx).hasLaterClaude = slices.ContainsFunc(steps[i+1:], isClaude) || (!relaxed && slices.ContainsFunc(lowSteps, isClaude))
 				stepCtx = withAntigravityRequestCredentialTracking(stepCtx, stepReq, stepOpts)
 			}
 			noteModelsOfTurn(ctx, req.Model, step.model)
@@ -413,8 +434,14 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			if errCtx := ctx.Err(); errCtx != nil {
 				return zero, errCtx
 			}
-			if activeModelRoute(stepCtx).stopped || mustStayOnAntigravity(stepCtx) {
+			if activeModelRoute(stepCtx).stopped {
 				return zero, err
+			}
+			if mustStayOnAntigravity(stepCtx) {
+				if !canReturnToClaude(stepCtx) {
+					return zero, err
+				}
+				claudeOnly = true
 			}
 			reason = modelRouteFallbackReason(err)
 			if reason == "" {

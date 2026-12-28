@@ -1238,6 +1238,7 @@ type requestAuthIDSet struct {
 	antigravityCredentials  map[string]*Auth
 	boundRequestMaterial    bool
 	signedRequestMaterial   bool
+	nativeClaudeOnly        bool
 	allowOrdinaryFailover   bool
 	skipAntigravityMaterial bool
 }
