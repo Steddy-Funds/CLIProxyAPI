@@ -3903,14 +3903,14 @@ func (m *Manager) reconcilePoolCooldownTerminalErrorAt(ctx context.Context, prov
 		if trimmedFailed != "" {
 			failedAuth, _ = m.GetByID(trimmedFailed)
 		}
-		res := Result{Error: rerr}
+		res := Result{Error: rerr, RetryAfter: retryAfterFromError(err), CredentialScope: isCredentialScopedError(err)}
 		if failedAuth != nil {
 			res.Provider = failedAuth.Provider
 		} else if len(providers) > 0 {
 			res.Provider = providers[0]
 		}
 		m.ApplyRequestScopedErrorResult(ctx, failedAuth, err, &res)
-		if shouldSkipCredentialCooldown(res.Error) {
+		if shouldSkipCredentialCooldown(res.Error) || isBareGoogleRefusal(res.Provider, res) {
 			return err
 		}
 	}
