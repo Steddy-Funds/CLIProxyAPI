@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -14,6 +15,8 @@ import (
 )
 
 const lastLoginModel = "gpt-6.3-astra"
+
+const codexStreamReset = `Post "https://chatgpt.com/backend-api/codex/responses": stream error: stream ID 1; PROTOCOL_ERROR; received from peer`
 
 func lastLoginManager(t *testing.T, exec scriptedFailoverExecutor) *Manager {
 	t.Helper()
@@ -50,7 +53,7 @@ func lastLoginState(t *testing.T, m *Manager) *ModelState {
 }
 
 func TestLastLoginTransientBurst(t *testing.T) {
-	for _, status := range []int{503, 520} {
+	for _, status := range []int{503, 520, 0} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const burst = 15
@@ -59,6 +62,9 @@ func TestLastLoginTransientBurst(t *testing.T) {
 				m := lastLoginManager(t, scriptedFailoverExecutor{execute: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 					if attempts.Add(1) <= burst {
 						<-release
+						if status == 0 {
+							return cliproxyexecutor.Response{}, errors.New(codexStreamReset)
+						}
 						return cliproxyexecutor.Response{}, &Error{HTTPStatus: status, Message: "upstream unavailable"}
 					}
 					return cliproxyexecutor.Response{Payload: []byte("recovered")}, nil
@@ -86,7 +92,7 @@ func TestLastLoginTransientBurst(t *testing.T) {
 					t.Errorf("next call failed after %s: %v", time.Since(start), err)
 				}
 				for range burst {
-					if err := <-done; (err != nil) != (status == 520) {
+					if err := <-done; (err != nil) != (status != 503) {
 						t.Fatalf("originating %d call returned %v", status, err)
 					}
 				}
@@ -133,6 +139,44 @@ func TestLastLoginRepeatedTransient(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.SetRetryConfig(0, 30*time.Second, 0)
+		if err := executeLastLogin(t.Context(), m); err == nil || time.Until(lastLoginState(t, m).NextRetryAfter) != 2*time.Second {
+			t.Fatalf("success did not reset the next failure to 2s, err %v", err)
+		}
+	})
+}
+
+func TestLastLoginStreamResetLadder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts []time.Time
+		var recovered atomic.Bool
+		m := lastLoginManager(t, scriptedFailoverExecutor{execute: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			attempts = append(attempts, time.Now())
+			if recovered.Load() {
+				return cliproxyexecutor.Response{}, nil
+			}
+			return cliproxyexecutor.Response{}, errors.New(codexStreamReset)
+		}})
+		var waited time.Duration
+		for i, next := range []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, time.Minute} {
+			if err := executeLastLogin(t.Context(), m); err == nil || len(attempts) != i+1 {
+				t.Fatalf("call %d: %d attempts, err %v, want one failed attempt per call", i+1, len(attempts), err)
+			}
+			if i > 0 {
+				if got := attempts[i].Sub(attempts[i-1]); got < waited || got > waited+min(waited/4, 2*time.Second) {
+					t.Fatalf("call %d reached the upstream after %s, want %s plus jitter", i+1, got, waited)
+				}
+			}
+			if got := time.Until(lastLoginState(t, m).NextRetryAfter); got != next {
+				t.Fatalf("failure %d cooldown = %s, want %s", i+1, got, next)
+			}
+			waited = next
+		}
+		<-time.After(time.Minute)
+		recovered.Store(true)
+		if err := executeLastLogin(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+		recovered.Store(false)
 		if err := executeLastLogin(t.Context(), m); err == nil || time.Until(lastLoginState(t, m).NextRetryAfter) != 2*time.Second {
 			t.Fatalf("success did not reset the next failure to 2s, err %v", err)
 		}
@@ -207,6 +251,7 @@ func TestLastLoginKeepsOtherCooldowns(t *testing.T) {
 				if tc.name != "healthy sibling" && tc.want > 0 {
 					SetTransientErrorCooldownSeconds(0)
 					markLastLoginFailure(m, 503)
+					markLastLoginFailure(m, 0)
 					after := lastLoginState(t, m)
 					if !after.NextRetryAfter.Equal(state.NextRetryAfter) || after.LastError.HTTPStatus != tc.status || after.LastError.Code != tc.code {
 						t.Fatalf("late 503 replaced %s cooldown: %v until %v", tc.name, after.LastError, after.NextRetryAfter)
@@ -302,29 +347,33 @@ func TestLastLoginPooledAlias(t *testing.T) {
 }
 
 func TestLastLoginMergedState(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m := lastLoginManager(t, scriptedFailoverExecutor{})
-		markLastLoginFailure(m, 503)
-		first := lastLoginState(t, m)
-		m.mu.Lock()
-		m.auths["only-login"].ModelStates[lastLoginModel] = mergeModelState(&ModelState{}, first.Clone()).cloneShallow()
-		m.mu.Unlock()
-		<-time.After(2 * time.Second)
-		m.MarkResult(t.Context(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel,
-			StartedAt: first.UpdatedAt.Add(-time.Millisecond), Error: &Error{HTTPStatus: 503}})
-		m.MarkResult(t.Context(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel,
-			StartedAt: first.UpdatedAt.Add(-time.Millisecond), stateOnly: true, Error: &Error{HTTPStatus: 503}})
-		if got := lastLoginState(t, m).NextRetryAfter; !got.Equal(first.NextRetryAfter) {
-			t.Fatalf("merge changed round: got %s, want %s", got, first.NextRetryAfter)
-		}
-		if login, _ := m.GetByID("only-login"); login.Failed != 2 {
-			t.Fatalf("ignored post-expiry failure count = %d, want 2", login.Failed)
-		}
-		markLastLoginFailure(m, 503)
-		if got := time.Until(lastLoginState(t, m).NextRetryAfter); got != 5*time.Second {
-			t.Fatalf("cooldown after merge = %s, want 5s", got)
-		}
-	})
+	for _, status := range []int{503, 0} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := lastLoginManager(t, scriptedFailoverExecutor{})
+				markLastLoginFailure(m, status)
+				first := lastLoginState(t, m)
+				m.mu.Lock()
+				m.auths["only-login"].ModelStates[lastLoginModel] = mergeModelState(&ModelState{}, first.Clone()).cloneShallow()
+				m.mu.Unlock()
+				<-time.After(2 * time.Second)
+				m.MarkResult(t.Context(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel,
+					StartedAt: first.UpdatedAt.Add(-time.Millisecond), Error: &Error{HTTPStatus: status}})
+				m.MarkResult(t.Context(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel,
+					StartedAt: first.UpdatedAt.Add(-time.Millisecond), stateOnly: true, Error: &Error{HTTPStatus: status}})
+				if got := lastLoginState(t, m).NextRetryAfter; !got.Equal(first.NextRetryAfter) {
+					t.Fatalf("merge changed round: got %s, want %s", got, first.NextRetryAfter)
+				}
+				if login, _ := m.GetByID("only-login"); login.Failed != 2 {
+					t.Fatalf("ignored post-expiry failure count = %d, want 2", login.Failed)
+				}
+				markLastLoginFailure(m, status)
+				if got := time.Until(lastLoginState(t, m).NextRetryAfter); got != 5*time.Second {
+					t.Fatalf("cooldown after merge = %s, want 5s", got)
+				}
+			})
+		})
+	}
 }
 
 func TestLastLoginPinnedContinuation(t *testing.T) {

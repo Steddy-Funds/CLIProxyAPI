@@ -1809,7 +1809,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 				continue
 			}
 			matchedBlocked = true
-			if stateNext.IsZero() || ((state.transientStep == 0 || !isTransientCooldownStatus(statusCodeFromResult(state.LastError))) && !CredentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded)) {
+			if stateNext.IsZero() || ((state.transientStep == 0 || !isTransientLadderStatus(statusCodeFromResult(state.LastError))) && !CredentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded)) {
 				return false, time.Time{}
 			}
 		}
