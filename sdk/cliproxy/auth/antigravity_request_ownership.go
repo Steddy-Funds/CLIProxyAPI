@@ -17,6 +17,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // antigravityOAuthLineage is runtime evidence, never deserialized from auth data.
@@ -409,30 +410,63 @@ func (attempts *requestAuthIDSet) trackClaudeSignatures(signed, nativeOnly bool)
 	}
 }
 
+func singleClaudeBytesField(msg []byte, field protowire.Number) []byte {
+	var found []byte
+	for len(msg) > 0 {
+		num, typ, n := protowire.ConsumeTag(msg)
+		if n < 0 {
+			return nil
+		}
+		msg = msg[n:]
+		if num == field {
+			if typ != protowire.BytesType || found != nil {
+				return nil
+			}
+			found, n = protowire.ConsumeBytes(msg)
+		} else {
+			n = protowire.ConsumeFieldValue(num, typ, msg)
+		}
+		if n < 0 {
+			return nil
+		}
+		msg = msg[n:]
+	}
+	return found
+}
+
 func nativeClaudeThinkingSignature(ctx context.Context, raw string) bool {
 	provider, sig, prefixed := internalsignature.SplitSignatureProviderPrefix(strings.TrimSpace(raw))
 	if prefixed && provider != internalsignature.SignatureProviderClaude {
 		return false
 	}
-	if sig == "" || len(sig) > internalsignature.MaxClaudeThinkingSignatureLen || strings.Contains(sig, "#") {
+	if sig == "" || len(sig) > internalsignature.MaxClaudeThinkingSignatureLen || strings.ContainsAny(sig, "#\r\n") {
 		return false
 	}
-	switch sig[0] {
-	case 'C':
+	if sig[0] != 'C' && sig[0] != 'E' {
+		return false
+	}
+	decoded, err := base64.StdEncoding.Strict().DecodeString(sig)
+	if err != nil {
+		return false
+	}
+	container := singleClaudeBytesField(decoded, 2)
+	channel := singleClaudeBytesField(container, 1)
+	if len(channel) == 0 {
+		return false
+	}
+	if sig[0] == 'C' {
 		info, err := internalsignature.InspectClaudeCAISSignature(sig)
 		if err != nil || info.Infrastructure != nil {
 			return false
 		}
-	case 'E':
-		info, err := internalsignature.InspectClaudeSingleLayerSignature(sig)
-		if err != nil || info.Field2 != nil {
+	} else {
+		info, err := internalsignature.InspectClaudeSignaturePayload(decoded, 1)
+		if err != nil || info.Field2 != nil || len(singleClaudeBytesField(channel, 5)) == 0 {
 			return false
 		}
 		if cache.HasAntigravitySignatureOwner(ctx, base64.StdEncoding.EncodeToString([]byte(sig))) {
 			return false
 		}
-	default:
-		return false
 	}
 	return !cache.HasAntigravitySignatureOwner(ctx, sig)
 }
