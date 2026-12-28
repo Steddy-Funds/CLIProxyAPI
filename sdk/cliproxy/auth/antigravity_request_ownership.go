@@ -348,11 +348,14 @@ func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxye
 		ctx = withRequestAttemptedAuths(ctx)
 		attempts = requestAttemptedAuthsFromContext(ctx)
 	}
-	bound, signed := classifyAntigravityRequestMaterial(ctx, opts.SourceFormat, req.Payload)
+	bound, signed, nativeOnly := classifyAntigravityRequestMaterial(ctx, opts.SourceFormat, req.Payload)
 	if len(opts.OriginalRequest) > 0 && !bytes.Equal(opts.OriginalRequest, req.Payload) {
-		origBound, origSigned := classifyAntigravityRequestMaterial(ctx, opts.SourceFormat, opts.OriginalRequest)
+		origBound, origSigned, origNativeOnly := classifyAntigravityRequestMaterial(ctx, opts.SourceFormat, opts.OriginalRequest)
 		bound = bound || origBound
-		signed = signed || origSigned
+		if origSigned {
+			nativeOnly = origNativeOnly && (!signed || nativeOnly)
+			signed = true
+		}
 	}
 	if upgrading {
 		attempts.mu.Lock()
@@ -361,14 +364,13 @@ func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxye
 			attempts.boundRequestMaterial = true
 			attempts.allowOrdinaryFailover = false
 		}
-		if signed {
-			attempts.signedRequestMaterial = true
-		}
+		attempts.trackClaudeSignatures(signed, nativeOnly)
 		attempts.mu.Unlock()
 		return ctx
 	}
 	attempts.boundRequestMaterial = bound
 	attempts.signedRequestMaterial = signed
+	attempts.nativeClaudeOnly = nativeOnly
 	attempts.allowOrdinaryFailover = !bound
 	return ctx
 }
@@ -387,7 +389,7 @@ func tightenAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktran
 	if skip {
 		return
 	}
-	bound, signed := classifyAntigravityRequestMaterial(ctx, sourceFormat, payload)
+	bound, signed, nativeOnly := classifyAntigravityRequestMaterial(ctx, sourceFormat, payload)
 	if !bound && !signed {
 		return
 	}
@@ -396,10 +398,15 @@ func tightenAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktran
 		attempts.boundRequestMaterial = true
 		attempts.allowOrdinaryFailover = false
 	}
+	attempts.trackClaudeSignatures(signed, nativeOnly)
+	attempts.mu.Unlock()
+}
+
+func (attempts *requestAuthIDSet) trackClaudeSignatures(signed, nativeOnly bool) {
 	if signed {
+		attempts.nativeClaudeOnly = nativeOnly && (!attempts.signedRequestMaterial || attempts.nativeClaudeOnly)
 		attempts.signedRequestMaterial = true
 	}
-	attempts.mu.Unlock()
 }
 
 func nativeClaudeThinkingSignature(ctx context.Context, raw string) bool {
@@ -436,12 +443,13 @@ func nativeClaudeThinkingSignature(ctx context.Context, raw string) bool {
 // ownership-verified by AntigravityExecutor) from scrubbable historical
 // signatures that may fail over across scrubbing-capable Antigravity credentials.
 func classifyAntigravityRequestMaterialForFormat(sourceFormat sdktranslator.Format, payload []byte) (bound, signed bool) {
-	return classifyAntigravityRequestMaterial(context.Background(), sourceFormat, payload)
+	bound, signed, _ = classifyAntigravityRequestMaterial(context.Background(), sourceFormat, payload)
+	return bound, signed
 }
 
-func classifyAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktranslator.Format, payload []byte) (bound, signed bool) {
+func classifyAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktranslator.Format, payload []byte) (bound, signed, nativeOnly bool) {
 	if len(payload) == 0 {
-		return false, false
+		return false, false, false
 	}
 	if cliproxysession.IsAntigravityPromptCacheKeepalivePayload(payload) {
 		bound = true
@@ -450,7 +458,7 @@ func classifyAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktra
 	// and payload is never mutated, so zero-copy parsing avoids cloning the body.
 	root := util.ParseGJSONBytesNoCopy(payload)
 	if !root.IsObject() && !root.IsArray() {
-		return bound, signed
+		return bound, signed, false
 	}
 	translatedClient := isAntigravityTranslatedClientFormat(sourceFormat)
 	routedClaude := sourceFormat == sdktranslator.FormatClaude && activeModelRoute(ctx) != nil
@@ -505,7 +513,11 @@ func classifyAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktra
 			case "thoughtSignature", "thought_signature", "signature", "encrypted_content":
 				if !signed && isNonBypassAntigravitySignatureValue(value) {
 					thinking := claudeHistory && inContent && key.Str == "signature" && node.Get("type").String() == "thinking"
-					signed = !thinking || !nativeClaudeThinkingSignature(ctx, value.String())
+					if thinking && nativeClaudeThinkingSignature(ctx, value.String()) {
+						nativeOnly = true
+					} else {
+						signed = true
+					}
 				}
 			case "content":
 				if !inContent {
@@ -737,7 +749,7 @@ func classifyAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktra
 	} else {
 		scanBound(root)
 	}
-	return bound, signed
+	return bound, signed || nativeOnly, nativeOnly && !signed && !bound
 }
 
 func hasAntigravityBoundRequestMaterial(payload []byte) bool {
