@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -152,5 +153,63 @@ func TestModelRoutingClaudeSignatureOwnership(t *testing.T) {
 			t.Fatalf("got %v, want 429 for Antigravity-owned history", err)
 		}
 		r.wantCalls("ag@" + model)
+	}
+}
+
+func TestModelRoutingClaudeSignatureLoginGuards(t *testing.T) {
+	const model, fallback = "claude-opus-5-6", "claude-opus-5-5-high"
+	for _, scenario := range []string{"credits", "revoked", "unrelated provider"} {
+		t.Run(scenario, func(t *testing.T) {
+			r := newModelRouteTest(t, model, fallback, "other")
+			r.cfg.QuotaExceeded.AntigravityCredits = scenario == "credits"
+			r.manager.SetConfig(r.cfg)
+			r.add(&Auth{ID: "reserve", Provider: "claude", Quota: observedModelQuota("claude", time.Now(), map[string]string{
+				"anthropic-ratelimit-unified-5h-utilization": "0.98",
+			})}, model)
+			r.manager.RegisterExecutor(&scrubbingRouteExecutor{modelRouteTestExecutor{
+				schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, test: r,
+			}})
+			r.login("ag-a", "antigravity", fallback)
+			r.fail["ag-a"] = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED"}
+			switch scenario {
+			case "credits":
+				until := time.Now().Add(10 * time.Minute)
+				r.add(&Auth{ID: "ag-b", Provider: "antigravity", Status: StatusActive, ModelStates: map[string]*ModelState{
+					fallback: {Status: StatusActive, Unavailable: true, NextRetryAfter: until, Quota: QuotaState{Exceeded: true, NextRecoverAt: until}},
+				}}, fallback)
+				for _, id := range []string{"ag-a", "ag-b"} {
+					a, _ := r.manager.GetByID(id)
+					SetAntigravityCreditsHintForAuth(a, AntigravityCreditsHint{Known: true, Available: id == "ag-b", CreditAmount: 100, MinCreditAmount: 1, UpdatedAt: time.Now()})
+					t.Cleanup(func() { EvictAntigravityCreditsHint(id) })
+				}
+				r.before = func(ctx context.Context, a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) {
+					if AntigravityCreditsRequested(ctx) {
+						t.Errorf("unexpected credits retry on %s", a.ID)
+					}
+				}
+			case "revoked":
+				r.login("ag-b", "antigravity", fallback)
+				r.fail["ag-a"] = &antigravityOAuthRefreshStatusErr{
+					code: http.StatusUnauthorized, msg: "invalid_grant", cause: antigravity.TerminalOAuthGrantError("invalid_grant"),
+					terminalUnauthorized: true, credentialScoped: true,
+				}
+			case "unrelated provider":
+				r.login("other", "codex", "other")
+			}
+			payload := []byte(fmt.Sprintf(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":%q}]}]}`, routeClaudeSignature(4, false)))
+			req := cliproxyexecutor.Request{Model: model, Payload: payload}
+			got, err := runClaudeSignatureRoute(t.Context(), r.manager, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+			if scenario == "revoked" {
+				if statusCodeFromError(err) != http.StatusUnauthorized {
+					t.Fatalf("got %q, %v, calls %v; want 401", got, err, r.calls)
+				}
+				r.wantCalls("ag-a@" + fallback)
+				return
+			}
+			if err != nil || got != model {
+				t.Fatalf("got %q, %v, calls %v; want reserved Claude", got, err, r.calls)
+			}
+			r.wantCalls("ag-a@"+fallback, "reserve@"+model)
+		})
 	}
 }
