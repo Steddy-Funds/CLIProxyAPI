@@ -207,14 +207,10 @@ func transientRetryDeadline(now time.Time, retryAfter *time.Duration, disableCoo
 
 func defaultTransientFailure(result Result, policy CredentialResultPolicy) bool {
 	return !result.Success && !policy.DisableCooling && policy.TransientErrorCooldownSeconds == 0 &&
-		isTransientLadderStatus(statusCodeFromResult(result.Error)) && (result.RetryAfter == nil || *result.RetryAfter <= 0) &&
+		isTransientCooldownStatus(statusCodeFromResult(result.Error)) && (result.RetryAfter == nil || *result.RetryAfter <= 0) &&
 		!isForceCooldownError(result.Error) && !shouldSkipCredentialCooldown(result.Error) &&
 		!isModelSupportResultError(result.Error) && !isCloudflareChallengeResultError(result.Error) &&
 		!isAuthTokenRejectionFailure(result) && !isCreditBalanceTooLowResultError(result.Error) && !isTOSViolationResultError(result.Error)
-}
-
-func isTransientLadderStatus(status int) bool {
-	return status == 0 || isTransientCooldownStatus(status)
 }
 
 func (state *ModelState) coversTransientFailure(result Result, now time.Time) bool {
@@ -4141,7 +4137,7 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if merged.LastError == nil {
 		merged.LastError = cloneError(fallback.LastError)
 	}
-	if !merged.Quota.Exceeded && isTransientLadderStatus(statusCodeFromResult(merged.LastError)) {
+	if !merged.Quota.Exceeded && isTransientCooldownStatus(statusCodeFromResult(merged.LastError)) {
 		ladder := target
 		if source.transientSetAt.After(target.transientSetAt) || (source.transientSetAt.Equal(target.transientSetAt) && source.transientStep > target.transientStep) {
 			ladder = source
@@ -4963,13 +4959,16 @@ func isTransientSyscallError(err error) bool {
 	}
 }
 
+var peerStreamReset = regexp.MustCompile(`stream error: stream id \d+; [a-z0-9_ ]+; received from peer`)
+
 func isTransientTransportMessage(message string) bool {
 	lower := strings.ToLower(strings.TrimSpace(message))
 	if lower == "" {
 		return false
 	}
 	switch {
-	case strings.Contains(lower, "tls: tls handshake"),
+	case peerStreamReset.MatchString(lower),
+		strings.Contains(lower, "tls: tls handshake"),
 		strings.Contains(lower, "tls handshake timeout"),
 		strings.Contains(lower, "wsarecv"),
 		strings.Contains(lower, "wsasend"),
