@@ -31,9 +31,7 @@ type continuityClock interface {
 	Wait(ctx context.Context, d time.Duration) error
 }
 
-type realContinuityClock struct {
-	ready <-chan struct{}
-}
+type realContinuityClock struct{}
 
 func waitForLogin(ctx context.Context, clock continuityClock, delay time.Duration) error {
 	if delay <= 0 {
@@ -53,7 +51,7 @@ func (realContinuityClock) Now() time.Time {
 	return time.Now()
 }
 
-func (clock realContinuityClock) Wait(ctx context.Context, d time.Duration) error {
+func (realContinuityClock) Wait(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil
 	}
@@ -62,8 +60,6 @@ func (clock realContinuityClock) Wait(ctx context.Context, d time.Duration) erro
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-clock.ready:
-		return nil
 	case <-timer.C:
 		return nil
 	}

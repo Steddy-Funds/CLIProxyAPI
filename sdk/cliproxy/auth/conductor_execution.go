@@ -2062,10 +2062,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, finishProbe, errPick := m.pickForExecution(ctx, providers, routeModel, pickOpts, tried)
-		if finishProbe != nil {
-			defer finishProbe()
-		}
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -2431,10 +2428,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, finishProbe, errPick := m.pickForExecution(ctx, providers, routeModel, pickOpts, tried)
-		if finishProbe != nil {
-			defer finishProbe()
-		}
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -2830,11 +2824,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				provider = selection.Provider
 			}
 		} else {
-			var finishProbe func()
-			auth, executor, provider, finishProbe, errPick = m.pickForExecution(ctx, providers, routeModel, pickOpts, tried)
-			if finishProbe != nil {
-				defer finishProbe()
-			}
+			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 			if errPick == nil {
 				updateInFlightScopeProvider(ctx, provider)
 			}
