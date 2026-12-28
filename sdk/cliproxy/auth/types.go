@@ -414,6 +414,7 @@ func (q QuotaState) Clone() QuotaState {
 
 // ModelState captures the execution state for a specific model under an auth entry.
 type ModelState struct {
+	transientProbe *transientProbe
 	// Status reflects the lifecycle status for this model.
 	Status Status `json:"status"`
 	// StatusMessage provides an optional short description of the status.

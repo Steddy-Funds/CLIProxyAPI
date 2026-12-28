@@ -2461,6 +2461,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
+		result.probeLastLogin = m.shouldProbeLastLoginLocked(ctx, auth, result, modelKey, now, policy)
 		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		if effect.stale {
 			m.mu.Unlock()
@@ -3046,6 +3047,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				state.Unavailable = true
 				state.Status = StatusError
 				state.UpdatedAt = now
+				state.transientProbe = nil
 				prevModelRetryAfter := state.NextRetryAfter
 				prevModelForceUntil := state.forceCooldownUntil
 				prevModelQuota := cooldownFieldsOf(state.Quota)
@@ -3312,7 +3314,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						if isTransientCooldownStatus(statusCode) {
 							retryAfter = result.RetryAfter
 						}
-						state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+						if result.probeLastLogin {
+							state.transientProbe = &transientProbe{done: make(chan struct{})}
+							state.NextRetryAfter = now.Add(time.Second)
+						} else {
+							state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+						}
 						state.Unavailable = !state.NextRetryAfter.IsZero()
 					}
 					if !isQuotaCooldownResultError(result.Error) {
@@ -4146,6 +4153,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.StatusMessage = ""
 	state.NextRetryAfter = time.Time{}
 	state.LastError = nil
+	state.transientProbe = nil
 	applyCooldownFields(&state.Quota, QuotaState{})
 	state.cooldownRecordedSeq = 0
 	state.forceCooldownUntil = time.Time{}
