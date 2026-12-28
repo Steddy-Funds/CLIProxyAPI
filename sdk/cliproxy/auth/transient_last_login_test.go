@@ -93,6 +93,14 @@ func TestLastLoginTransientBurst(t *testing.T) {
 				if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 3*time.Second {
 					t.Fatalf("recovered after %s, want one short cooldown", elapsed)
 				}
+				login, _ := m.GetByID("only-login")
+				var recentFailed int64
+				for _, b := range login.RecentRequestsSnapshot(time.Now()) {
+					recentFailed += b.Failed
+				}
+				if login.Failed != burst || recentFailed != burst {
+					t.Fatalf("failed count = %d, recent = %d, want %d", login.Failed, recentFailed, burst)
+				}
 			})
 		})
 	}
@@ -170,7 +178,7 @@ func TestLastLoginKeepsOtherCooldowns(t *testing.T) {
 		setting int
 		want    time.Duration
 	}{
-		{name: "healthy sibling", status: 503, want: time.Minute},
+		{name: "healthy sibling", status: 503, want: 2 * time.Second},
 		{name: "retry after", status: 520, hint: 42 * time.Second, want: 42 * time.Second},
 		{name: "configured", status: 503, setting: 10, want: 10 * time.Second},
 		{name: "disabled", status: 503, setting: -1},
@@ -314,6 +322,25 @@ func TestLastLoginMergedState(t *testing.T) {
 	})
 }
 
+func TestLastLoginPinnedContinuation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		m := lastLoginManager(t, scriptedFailoverExecutor{execute: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			if attempts.Add(1) == 1 {
+				return cliproxyexecutor.Response{}, &Error{HTTPStatus: 503, Message: "upstream unavailable"}
+			}
+			return cliproxyexecutor.Response{Payload: []byte("pinned")}, nil
+		}})
+		registerInFlightAuth(t, m, "fallback", "codex", lastLoginModel)
+		opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: "only-login"}}
+		start := time.Now()
+		resp, err := m.Execute(t.Context(), []string{"codex"}, cliproxyexecutor.Request{Model: lastLoginModel}, opts)
+		if err != nil || string(resp.Payload) != "pinned" || time.Since(start) < 2*time.Second || time.Since(start) > 30*time.Second {
+			t.Fatalf("pinned continuation got %q, %v after %s, want recovery within budget", resp.Payload, err, time.Since(start))
+		}
+	})
+}
+
 func TestLastLoginSimultaneousLogins(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := lastLoginManager(t, scriptedFailoverExecutor{})
@@ -325,8 +352,8 @@ func TestLastLoginSimultaneousLogins(t *testing.T) {
 		other, _ := m.GetByID("fallback")
 		a := time.Until(lastLoginState(t, m).NextRetryAfter)
 		b := time.Until(other.ModelStates[lastLoginModel].NextRetryAfter)
-		if min(a, b) != 2*time.Second || max(a, b) != time.Minute {
-			t.Fatalf("got %s and %s, want one 2s and one 60s cooldown", a, b)
+		if a != 2*time.Second || b != 2*time.Second {
+			t.Fatalf("got %s and %s, want 2s cooldowns on both logins", a, b)
 		}
 	})
 }
