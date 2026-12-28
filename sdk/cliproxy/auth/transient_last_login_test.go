@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -34,34 +35,63 @@ func markLastLoginFailure(m *Manager, status int) {
 	m.MarkResult(context.Background(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel, Error: &Error{HTTPStatus: status, Message: "upstream unavailable"}})
 }
 
+func executeLastLogin(ctx context.Context, m *Manager) error {
+	_, err := m.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: lastLoginModel}, cliproxyexecutor.Options{})
+	return err
+}
+
+func lastLoginState(t *testing.T, m *Manager) *ModelState {
+	t.Helper()
+	login, ok := m.GetByID("only-login")
+	if !ok || login.ModelStates[lastLoginModel] == nil {
+		t.Fatal("no model state for only-login")
+	}
+	return login.ModelStates[lastLoginModel]
+}
+
 func TestLastLoginTransientBurst(t *testing.T) {
-	for _, status := range []int{http.StatusServiceUnavailable, 520} {
+	for _, status := range []int{503, 520} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				m := lastLoginManager(t, scriptedFailoverExecutor{})
-				start := time.Now()
-				markLastLoginFailure(m, status)
 				const burst = 15
+				var attempts atomic.Int32
+				release := make(chan struct{})
+				m := lastLoginManager(t, scriptedFailoverExecutor{execute: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+					if attempts.Add(1) <= burst {
+						<-release
+						return cliproxyexecutor.Response{}, &Error{HTTPStatus: status, Message: "upstream unavailable"}
+					}
+					return cliproxyexecutor.Response{Payload: []byte("recovered")}, nil
+				}})
 				done := make(chan error, burst)
 				for range burst {
-					go func() {
-						resp, err := m.Execute(t.Context(), []string{"codex"}, cliproxyexecutor.Request{Model: lastLoginModel}, cliproxyexecutor.Options{})
-						if err == nil && string(resp.Payload) != "only-login" {
-							err = fmt.Errorf("unexpected login: %q", resp.Payload)
-						}
-						done <- err
-					}()
+					go func() { done <- executeLastLogin(t.Context(), m) }()
 				}
-				var failures int
-				var last error
+				synctest.Wait()
+				if got := attempts.Load(); got != burst {
+					close(release)
+					t.Fatalf("only %d requests reached the upstream together", got)
+				}
+				start := time.Now()
+				release <- struct{}{}
+				synctest.Wait()
+				<-time.After(250 * time.Millisecond)
+				close(release)
+				synctest.Wait()
+				state := lastLoginState(t, m)
+				if got := state.NextRetryAfter.Sub(start); got != 2*time.Second {
+					t.Errorf("%d simultaneous failures set cooldown to %s from first failure, want 2s", burst, got)
+				}
+				if err := executeLastLogin(t.Context(), m); err != nil {
+					t.Errorf("next call failed after %s: %v", time.Since(start), err)
+				}
 				for range burst {
-					if err := <-done; err != nil {
-						failures++
-						last = err
+					if err := <-done; (err != nil) != (status == 520) {
+						t.Fatalf("originating %d call returned %v", status, err)
 					}
 				}
-				if failures != 0 || time.Since(start) > 30*time.Second {
-					t.Fatalf("%d/%d calls failed after one %d in %s: %v", failures, burst, status, time.Since(start), last)
+				if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 3*time.Second {
+					t.Fatalf("recovered after %s, want one short cooldown", elapsed)
 				}
 			})
 		})
@@ -70,28 +100,33 @@ func TestLastLoginTransientBurst(t *testing.T) {
 
 func TestLastLoginRepeatedTransient(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var attempts atomic.Int32
+		var attempts []time.Time
 		m := lastLoginManager(t, scriptedFailoverExecutor{execute: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-			attempts.Add(1)
-			<-time.After(2 * time.Second)
-			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "still unavailable"}
+			attempts = append(attempts, time.Now())
+			if len(attempts) == 5 {
+				return cliproxyexecutor.Response{}, nil
+			}
+			return cliproxyexecutor.Response{}, &Error{HTTPStatus: 503, Message: "still unavailable"}
 		}})
-		start := time.Now()
-		markLastLoginFailure(m, http.StatusServiceUnavailable)
-		done := make(chan error, 15)
-		for range cap(done) {
-			go func() {
-				_, err := m.Execute(t.Context(), []string{"codex"}, cliproxyexecutor.Request{Model: lastLoginModel}, cliproxyexecutor.Options{})
-				done <- err
-			}()
+		if err := executeLastLogin(t.Context(), m); err == nil || len(attempts) != 4 {
+			t.Fatalf("persistent outage: got %d attempts, err %v, want four failed attempts", len(attempts), err)
 		}
-		for range cap(done) {
-			if err := <-done; err == nil {
-				t.Fatal("unexpected success during outage")
+		for i, seconds := range []int{2, 5, 15} {
+			want := time.Duration(seconds) * time.Second
+			if got := attempts[i+1].Sub(attempts[i]); got < want || got > want+min(want/4, 2*time.Second) {
+				t.Fatalf("retry %d after %s, want %s plus jitter", i+1, got, want)
 			}
 		}
-		if got := attempts.Load(); got != 1 || time.Since(start) < 3*time.Second {
-			t.Fatalf("got %d upstream attempts in %s, want one delayed retry", got, time.Since(start))
+		if got := time.Until(lastLoginState(t, m).NextRetryAfter); got != time.Minute {
+			t.Fatalf("fourth failure cooldown = %s, want 1m", got)
+		}
+		<-time.After(time.Minute)
+		if err := executeLastLogin(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+		m.SetRetryConfig(0, 30*time.Second, 0)
+		if err := executeLastLogin(t.Context(), m); err == nil || time.Until(lastLoginState(t, m).NextRetryAfter) != 2*time.Second {
+			t.Fatalf("success did not reset the next failure to 2s, err %v", err)
 		}
 	})
 }
@@ -173,38 +208,102 @@ func TestLastLoginKeepsOtherCooldowns(t *testing.T) {
 	}
 }
 
-func TestLastLoginBusyProbeHonorsCancellation(t *testing.T) {
+func TestLastLoginCallerDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		started := make(chan struct{}, 2)
+		m := lastLoginManager(t, scriptedFailoverExecutor{})
+		markLastLoginFailure(m, 503)
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		if err := executeLastLogin(ctx, m); err != context.DeadlineExceeded || time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("got %v after %s, want deadline exceeded by 500ms", err, time.Since(start))
+		}
+	})
+}
+
+func TestLastLoginLateFailureLeavesQuotaAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		m := lastLoginManager(t, scriptedFailoverExecutor{execute: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-			started <- struct{}{}
 			<-release
-			return cliproxyexecutor.Response{}, nil
+			return cliproxyexecutor.Response{}, &Error{HTTPStatus: 503, Message: "late failure"}
 		}})
-		markLastLoginFailure(m, 520)
-		req := cliproxyexecutor.Request{Model: lastLoginModel}
-		probe := make(chan error, 1)
-		go func() {
-			_, err := m.Execute(t.Context(), []string{"codex"}, req, cliproxyexecutor.Options{})
-			probe <- err
-		}()
-		<-started
-		ctx, cancel := context.WithCancel(t.Context())
-		waiting := make(chan error, 1)
-		go func() {
-			_, err := m.Execute(ctx, []string{"codex"}, req, cliproxyexecutor.Options{})
-			waiting <- err
-		}()
+		m.SetRetryConfig(0, 30*time.Second, 0)
+		done := make(chan error, 1)
+		go func() { done <- executeLastLogin(t.Context(), m) }()
 		synctest.Wait()
-		cancel()
-		synctest.Wait()
+		quota := quotaResult("only-login", lastLoginModel)
+		delay := 45 * time.Second
+		quota.RetryAfter = &delay
+		m.MarkResult(t.Context(), quota)
+		before := lastLoginState(t, m)
 		close(release)
-		if err := <-waiting; err != context.Canceled || len(started) != 0 {
-			t.Fatalf("canceled waiter returned %v; extra attempts = %d", err, len(started))
+		if err := <-done; err == nil {
+			t.Fatal("unexpected success")
 		}
-		if err := <-probe; err != nil {
-			t.Fatalf("canceling another request stopped the probe: %v", err)
+		after := lastLoginState(t, m)
+		if !after.Quota.Exceeded || after.LastError == nil || after.LastError.HTTPStatus != 429 || !after.NextRetryAfter.Equal(before.NextRetryAfter) || !after.Quota.NextRecoverAt.Equal(before.Quota.NextRecoverAt) {
+			t.Fatalf("late 503 replaced quota: before %v, after %v (%v)", before.NextRetryAfter, after.NextRetryAfter, after.LastError)
+		}
+	})
+}
+
+func TestLastLoginPooledAlias(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		withQuotaCooldownEnabled(t)
+		const alias = "route-alias"
+		exec := &openAICompatPoolExecutor{id: openAICompatPoolProviderKey, executeErrors: map[string]error{
+			"upstream-a": &Error{HTTPStatus: 503, Message: "unavailable"},
+			"upstream-b": &Error{HTTPStatus: 503, Message: "unavailable"},
+		}}
+		m := newOpenAICompatPoolTestManager(t, alias, []internalconfig.OpenAICompatibilityModel{{Name: "upstream-a", Alias: alias}, {Name: "upstream-b", Alias: alias}}, exec)
+		m.SetRetryConfig(0, 30*time.Second, 0)
+		if _, err := m.Execute(t.Context(), []string{exec.id}, cliproxyexecutor.Request{Model: alias}, cliproxyexecutor.Options{}); err == nil {
+			t.Fatal("unexpected successful upstream")
+		}
+		auth, _ := m.GetByID("pool-auth-" + t.Name())
+		for _, upstream := range []string{"upstream-a", "upstream-b"} {
+			if state := auth.ModelStates[upstream]; state == nil || time.Until(state.NextRetryAfter) != 2*time.Second {
+				t.Fatalf("%s via %s: got %+v, want 2s cooldown", upstream, alias, state)
+			}
+		}
+	})
+}
+
+func TestLastLoginMergedState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := lastLoginManager(t, scriptedFailoverExecutor{})
+		markLastLoginFailure(m, 503)
+		first := lastLoginState(t, m)
+		m.mu.Lock()
+		m.auths["only-login"].ModelStates[lastLoginModel] = mergeModelState(&ModelState{}, first.Clone()).cloneShallow()
+		m.mu.Unlock()
+		<-time.After(time.Second)
+		markLastLoginFailure(m, 503)
+		if got := lastLoginState(t, m).NextRetryAfter; !got.Equal(first.NextRetryAfter) {
+			t.Fatalf("merge changed round: got %s, want %s", got, first.NextRetryAfter)
+		}
+		<-time.After(time.Second)
+		markLastLoginFailure(m, 503)
+		if got := time.Until(lastLoginState(t, m).NextRetryAfter); got != 5*time.Second {
+			t.Fatalf("cooldown after merge = %s, want 5s", got)
+		}
+	})
+}
+
+func TestLastLoginSimultaneousLogins(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := lastLoginManager(t, scriptedFailoverExecutor{})
+		registerInFlightAuth(t, m, "fallback", "codex", lastLoginModel)
+		for _, id := range []string{"only-login", "fallback"} {
+			go m.MarkResult(t.Context(), Result{AuthID: id, Provider: "codex", Model: lastLoginModel, Error: &Error{HTTPStatus: 503}})
+		}
+		synctest.Wait()
+		other, _ := m.GetByID("fallback")
+		a := time.Until(lastLoginState(t, m).NextRetryAfter)
+		b := time.Until(other.ModelStates[lastLoginModel].NextRetryAfter)
+		if min(a, b) != 2*time.Second || max(a, b) != time.Minute {
+			t.Fatalf("got %s and %s, want one 2s and one 60s cooldown", a, b)
 		}
 	})
 }
