@@ -205,6 +205,41 @@ func transientRetryDeadline(now time.Time, retryAfter *time.Duration, disableCoo
 	return now.Add(time.Duration(seconds) * time.Second)
 }
 
+func defaultTransientFailure(result Result, policy CredentialResultPolicy) bool {
+	return !result.Success && !policy.DisableCooling && policy.TransientErrorCooldownSeconds == 0 &&
+		isTransientCooldownStatus(statusCodeFromResult(result.Error)) && (result.RetryAfter == nil || *result.RetryAfter <= 0) &&
+		!isForceCooldownError(result.Error) && !shouldSkipCredentialCooldown(result.Error) &&
+		!isModelSupportResultError(result.Error) && !isCloudflareChallengeResultError(result.Error) &&
+		!isAuthTokenRejectionFailure(result) && !isCreditBalanceTooLowResultError(result.Error) && !isTOSViolationResultError(result.Error)
+}
+
+func (state *ModelState) coversTransientFailure(result Result, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	if isModelStateActiveCooldown(state, now) {
+		return true
+	}
+	if state.transientStep == 0 {
+		return false
+	}
+	if result.ExecutionSeq != 0 && state.cooldownRecordedSeq != 0 {
+		return result.ExecutionSeq <= state.cooldownRecordedSeq
+	}
+	startedAt := result.StartedAt
+	if startedAt.IsZero() {
+		startedAt = result.startedAt
+	}
+	return !startedAt.IsZero() && !startedAt.After(state.transientSetAt)
+}
+
+func (state *ModelState) nextTransientDeadline(now time.Time) time.Time {
+	delays := [...]time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, transientErrorCooldown}
+	state.transientStep = min(state.transientStep+1, uint8(len(delays)))
+	state.transientSetAt = now
+	return now.Add(delays[state.transientStep-1])
+}
+
 // SetConfig updates the runtime config snapshot used by request-time helpers.
 // Callers should provide the latest config on reload so per-credential alias mapping stays in sync.
 func (m *Manager) SetConfig(cfg *internalconfig.Config) {
@@ -2855,6 +2890,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		return effect
 	}
 	modelState := existingModelState(auth, modelKey)
+	defaultTransient := modelKey != "" && defaultTransientFailure(result, policy)
+	if defaultTransient && (!result.CredentialScope || auth.credentialRetryAfter.After(now)) && modelState.coversTransientFailure(result, now) {
+		return effect
+	}
 	if isStaleExecutionForAvailability(auth, modelState, result, now, policy) {
 		effect.stale = true
 		return effect
@@ -3046,6 +3085,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				state.Unavailable = true
 				state.Status = StatusError
 				state.UpdatedAt = now
+				if !defaultTransient {
+					state.transientStep = 0
+					state.transientSetAt = time.Time{}
+				}
 				prevModelRetryAfter := state.NextRetryAfter
 				prevModelForceUntil := state.forceCooldownUntil
 				prevModelQuota := cooldownFieldsOf(state.Quota)
@@ -3312,7 +3355,11 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						if isTransientCooldownStatus(statusCode) {
 							retryAfter = result.RetryAfter
 						}
-						state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+						if defaultTransient {
+							state.NextRetryAfter = state.nextTransientDeadline(now)
+						} else {
+							state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
+						}
 						state.Unavailable = !state.NextRetryAfter.IsZero()
 					}
 					if !isQuotaCooldownResultError(result.Error) {
@@ -4069,6 +4116,13 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if merged.LastError == nil {
 		merged.LastError = cloneError(fallback.LastError)
 	}
+	if !merged.Quota.Exceeded && isTransientCooldownStatus(statusCodeFromResult(merged.LastError)) {
+		ladder := target
+		if source.transientSetAt.After(target.transientSetAt) || (source.transientSetAt.Equal(target.transientSetAt) && source.transientStep > target.transientStep) {
+			ladder = source
+		}
+		merged.transientStep, merged.transientSetAt = ladder.transientStep, ladder.transientSetAt
+	}
 	if merged.Quota.Reason == "" {
 		merged.Quota.Reason = fallback.Quota.Reason
 	}
@@ -4146,6 +4200,8 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.StatusMessage = ""
 	state.NextRetryAfter = time.Time{}
 	state.LastError = nil
+	state.transientStep = 0
+	state.transientSetAt = time.Time{}
 	applyCooldownFields(&state.Quota, QuotaState{})
 	state.cooldownRecordedSeq = 0
 	state.forceCooldownUntil = time.Time{}
