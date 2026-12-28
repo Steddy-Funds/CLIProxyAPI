@@ -196,6 +196,14 @@ func TestLastLoginKeepsOtherCooldowns(t *testing.T) {
 				if state == nil || (tc.want > 0 && time.Until(state.NextRetryAfter) != tc.want) || (tc.want == 0 && !state.NextRetryAfter.IsZero()) {
 					t.Fatalf("got %+v, want cooldown %s", state, tc.want)
 				}
+				if tc.name != "healthy sibling" && tc.want > 0 {
+					SetTransientErrorCooldownSeconds(0)
+					markLastLoginFailure(m, 503)
+					after := lastLoginState(t, m)
+					if !after.NextRetryAfter.Equal(state.NextRetryAfter) || after.LastError.HTTPStatus != tc.status || after.LastError.Code != tc.code {
+						t.Fatalf("late 503 replaced %s cooldown: %v until %v", tc.name, after.LastError, after.NextRetryAfter)
+					}
+				}
 				if tc.name == "healthy sibling" {
 					start := time.Now()
 					resp, err := m.Execute(t.Context(), []string{"codex"}, cliproxyexecutor.Request{Model: lastLoginModel}, cliproxyexecutor.Options{})
@@ -217,6 +225,21 @@ func TestLastLoginCallerDeadline(t *testing.T) {
 		defer cancel()
 		if err := executeLastLogin(ctx, m); err != context.DeadlineExceeded || time.Since(start) > 500*time.Millisecond {
 			t.Fatalf("got %v after %s, want deadline exceeded by 500ms", err, time.Since(start))
+		}
+	})
+}
+
+func TestLastLoginRetryReselects(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := lastLoginManager(t, scriptedFailoverExecutor{})
+		markLastLoginFailure(m, 503)
+		done := make(chan error, 1)
+		go func() { done <- executeLastLogin(t.Context(), m) }()
+		synctest.Wait()
+		m.Remove(t.Context(), "only-login")
+		registerInFlightAuth(t, m, "replacement", "codex", lastLoginModel)
+		if err := <-done; err != nil {
+			t.Fatalf("retry did not pick up replacement: %v", err)
 		}
 	})
 }
@@ -278,12 +301,12 @@ func TestLastLoginMergedState(t *testing.T) {
 		m.mu.Lock()
 		m.auths["only-login"].ModelStates[lastLoginModel] = mergeModelState(&ModelState{}, first.Clone()).cloneShallow()
 		m.mu.Unlock()
-		<-time.After(time.Second)
-		markLastLoginFailure(m, 503)
+		<-time.After(2 * time.Second)
+		m.MarkResult(t.Context(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel,
+			StartedAt: first.UpdatedAt.Add(-time.Millisecond), Error: &Error{HTTPStatus: 503}})
 		if got := lastLoginState(t, m).NextRetryAfter; !got.Equal(first.NextRetryAfter) {
 			t.Fatalf("merge changed round: got %s, want %s", got, first.NextRetryAfter)
 		}
-		<-time.After(time.Second)
 		markLastLoginFailure(m, 503)
 		if got := time.Until(lastLoginState(t, m).NextRetryAfter); got != 5*time.Second {
 			t.Fatalf("cooldown after merge = %s, want 5s", got)
