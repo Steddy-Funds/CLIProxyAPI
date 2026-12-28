@@ -1789,7 +1789,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 				continue
 			}
 			matchedBlocked = true
-			if stateNext.IsZero() || (state.transientStep == 0 && !CredentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded)) {
+			if stateNext.IsZero() || ((state.transientStep == 0 || !isTransientCooldownStatus(statusCodeFromResult(state.LastError))) && !CredentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded)) {
 				return false, time.Time{}
 			}
 		}
@@ -3667,13 +3667,9 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	if m == nil {
 		return poolAvailabilitySnapshot{}
 	}
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.inspectPoolAvailabilityLocked(ctx, providers, model, opts, now, excluded, ignorePinned)
-}
-
-func (m *Manager) inspectPoolAvailabilityLocked(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time, excluded map[string]struct{}, ignorePinned bool) poolAvailabilitySnapshot {
-	excludeZeroWeight := selectorExcludesZeroWeight(m.selector)
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	pinnedAuthID := ""
 	if !ignorePinned {

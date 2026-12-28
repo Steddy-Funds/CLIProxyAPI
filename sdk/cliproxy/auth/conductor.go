@@ -124,8 +124,7 @@ type Result struct {
 	// on a late confirmed TOS_VIOLATION or revoked OAuth grant after post-terminal
 	// success reconciliation) without counting a second upstream execution or
 	// emitting a duplicate OnResult hook.
-	stateOnly       bool
-	lastUsableLogin bool
+	stateOnly bool
 	// startedAt records when the upstream attempt started so Windows Modern
 	// Standby readiness only counts remote requests initiated after standby entry.
 	startedAt time.Time

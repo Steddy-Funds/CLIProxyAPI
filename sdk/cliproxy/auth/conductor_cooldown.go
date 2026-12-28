@@ -213,19 +213,6 @@ func defaultTransientFailure(result Result, policy CredentialResultPolicy) bool 
 		!isAuthTokenRejectionFailure(result) && !isCreditBalanceTooLowResultError(result.Error) && !isTOSViolationResultError(result.Error)
 }
 
-func (m *Manager) lastUsableLoginLocked(ctx context.Context, auth *Auth, result Result, model string, now time.Time) bool {
-	route := strings.TrimSpace(result.RouteModel)
-	if route == "" {
-		route = model
-	}
-	providers := routeProvidersFromContext(ctx)
-	if len(providers) == 0 {
-		providers = []string{executorKeyFromAuth(auth)}
-	}
-	pool := m.inspectPoolAvailabilityLocked(ctx, providers, route, result.Options, now, map[string]struct{}{auth.ID: {}}, true)
-	return pool.hasUnblocked && !pool.hasOtherUnblocked
-}
-
 func (state *ModelState) coversTransientFailure(result Result, now time.Time) bool {
 	if state == nil {
 		return false
@@ -236,10 +223,14 @@ func (state *ModelState) coversTransientFailure(result Result, now time.Time) bo
 	if state.transientStep == 0 {
 		return false
 	}
-	if result.ExecutionSeq != 0 {
+	if result.ExecutionSeq != 0 && state.cooldownRecordedSeq != 0 {
 		return result.ExecutionSeq <= state.cooldownRecordedSeq
 	}
-	return !result.StartedAt.IsZero() && !result.StartedAt.After(state.transientSetAt)
+	startedAt := result.StartedAt
+	if startedAt.IsZero() {
+		startedAt = result.startedAt
+	}
+	return !startedAt.IsZero() && !startedAt.After(state.transientSetAt)
 }
 
 func (state *ModelState) nextTransientDeadline(now time.Time) time.Time {
@@ -2505,14 +2496,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
 		policy := CredentialResultPolicy{DisableCooling: m.cooldownDisabledForAuth(auth), DevinModelLevelCooling: m.devinModelLevelCoolingEnabled(), TransientErrorCooldownSeconds: int(transientErrorCooldownSeconds.Load())}
-		var effect credentialResultEffect
-		if modelKey != "" && defaultTransientFailure(result, policy) {
-			effect.stale = existingModelState(auth, modelKey).coversTransientFailure(result, now)
-			result.lastUsableLogin = !effect.stale && m.lastUsableLoginLocked(ctx, auth, result, modelKey, now)
-		}
-		if !effect.stale {
-			effect = applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
-		}
+		effect := applyCredentialResult(ctx, auth, result, modelKey, now, responseHeaders, policy, rejectsToken, m.currentExecutionSeq)
 		if effect.stale {
 			m.mu.Unlock()
 			releaseMutation()
@@ -2906,6 +2890,10 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		return effect
 	}
 	modelState := existingModelState(auth, modelKey)
+	defaultTransient := modelKey != "" && defaultTransientFailure(result, policy)
+	if defaultTransient && (!result.CredentialScope || auth.credentialRetryAfter.After(now)) && modelState.coversTransientFailure(result, now) {
+		return effect
+	}
 	if isStaleExecutionForAvailability(auth, modelState, result, now, policy) {
 		effect.stale = true
 		return effect
@@ -3097,7 +3085,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				state.Unavailable = true
 				state.Status = StatusError
 				state.UpdatedAt = now
-				if !result.lastUsableLogin {
+				if !defaultTransient {
 					state.transientStep = 0
 					state.transientSetAt = time.Time{}
 				}
@@ -3367,7 +3355,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						if isTransientCooldownStatus(statusCode) {
 							retryAfter = result.RetryAfter
 						}
-						if result.lastUsableLogin {
+						if defaultTransient {
 							state.NextRetryAfter = state.nextTransientDeadline(now)
 						} else {
 							state.NextRetryAfter = transientRetryDeadline(now, retryAfter, disableCooling, policy.TransientErrorCooldownSeconds)
@@ -4087,11 +4075,6 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if source.UpdatedAt.After(merged.UpdatedAt) {
 		merged.UpdatedAt = source.UpdatedAt
 	}
-	ladder := target
-	if source.transientSetAt.After(target.transientSetAt) || (source.transientSetAt.Equal(target.transientSetAt) && source.transientStep > target.transientStep) {
-		ladder = source
-	}
-	merged.transientStep, merged.transientSetAt = ladder.transientStep, ladder.transientSetAt
 	// Keep the strongest cooldown watermark from either side so merging a
 	// restored or alias-migrated state into a live auth cannot reopen the
 	// stale-success race. Both sides stay zero across a process restart,
@@ -4132,6 +4115,13 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	}
 	if merged.LastError == nil {
 		merged.LastError = cloneError(fallback.LastError)
+	}
+	if !merged.Quota.Exceeded && isTransientCooldownStatus(statusCodeFromResult(merged.LastError)) {
+		ladder := target
+		if source.transientSetAt.After(target.transientSetAt) || (source.transientSetAt.Equal(target.transientSetAt) && source.transientStep > target.transientStep) {
+			ladder = source
+		}
+		merged.transientStep, merged.transientSetAt = ladder.transientStep, ladder.transientSetAt
 	}
 	if merged.Quota.Reason == "" {
 		merged.Quota.Reason = fallback.Quota.Reason

@@ -1045,11 +1045,11 @@ func TestManager_MarkResult_TransientErrorCooldownDefault(t *testing.T) {
 		t.Fatalf("expected model state to be present")
 	}
 	if state.NextRetryAfter.IsZero() {
-		t.Fatal("expected transient error cooldown to keep the legacy default")
+		t.Fatal("expected transient error cooldown to use the default ladder")
 	}
 	diff := time.Until(state.NextRetryAfter)
-	if diff < 55*time.Second || diff > 65*time.Second {
-		t.Fatalf("expected transient error cooldown to be ~60 seconds, got %v", diff)
+	if diff < time.Second || diff > 3*time.Second {
+		t.Fatalf("expected default transient error cooldown to start at ~2 seconds, got %v", diff)
 	}
 }
 

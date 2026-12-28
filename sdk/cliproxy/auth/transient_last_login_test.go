@@ -312,8 +312,13 @@ func TestLastLoginMergedState(t *testing.T) {
 		<-time.After(2 * time.Second)
 		m.MarkResult(t.Context(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel,
 			StartedAt: first.UpdatedAt.Add(-time.Millisecond), Error: &Error{HTTPStatus: 503}})
+		m.MarkResult(t.Context(), Result{AuthID: "only-login", Provider: "codex", Model: lastLoginModel,
+			StartedAt: first.UpdatedAt.Add(-time.Millisecond), stateOnly: true, Error: &Error{HTTPStatus: 503}})
 		if got := lastLoginState(t, m).NextRetryAfter; !got.Equal(first.NextRetryAfter) {
 			t.Fatalf("merge changed round: got %s, want %s", got, first.NextRetryAfter)
+		}
+		if login, _ := m.GetByID("only-login"); login.Failed != 2 {
+			t.Fatalf("ignored post-expiry failure count = %d, want 2", login.Failed)
 		}
 		markLastLoginFailure(m, 503)
 		if got := time.Until(lastLoginState(t, m).NextRetryAfter); got != 5*time.Second {
