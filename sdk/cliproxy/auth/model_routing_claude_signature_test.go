@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature/signaturetest"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -67,6 +68,10 @@ func TestModelRoutingClaudeSignatureReserve(t *testing.T) {
 		{"bare Google CAQS", thinking(routeClaudeSignature(4, true)), false},
 		{"mixed history", thinking(cais) + "," + thinking("claude#"+wrapped), false},
 		{"unknown", thinking("CAIS-invalid"), false},
+		{"foreign prefix", thinking("gemini#" + cais), false},
+		{"nested prefix", thinking("claude#claude#" + caqs), false},
+		{"mixed reverse", thinking(wrapped) + "," + thinking(caqs), false},
+		{"outside thinking", fmt.Sprintf(`{"type":"tool_use","signature":%q}`, cais), false},
 		{"bound", thinking(cais) + `,{"type":"tool_use","input":{"signature":"bound"}}`, false},
 	} {
 		for _, stream := range []bool{false, true} {
@@ -79,7 +84,9 @@ func TestModelRoutingClaudeSignatureReserve(t *testing.T) {
 				r.add(&Auth{ID: "reserve", Provider: "claude", Quota: observedModelQuota("claude", time.Now(), map[string]string{
 					"anthropic-ratelimit-unified-5h-utilization": "0.98",
 				})}, model)
-				r.manager.RegisterExecutor(&scrubbingRouteExecutor{modelRouteTestExecutor{schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, test: r}})
+				r.manager.RegisterExecutor(&scrubbingRouteExecutor{modelRouteTestExecutor{
+					schedulerTestExecutor: schedulerTestExecutor{provider: "antigravity"}, test: r,
+				}})
 				r.login("ag", "antigravity", fallback)
 				r.fail["ag"] = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "Resource has been exhausted"}
 				payload := fmt.Sprintf(`{"model":%q,"messages":[{"role":"assistant","content":[%s]},{"role":"user","content":"continue"}]}`, model, tc.content)
@@ -90,24 +97,7 @@ func TestModelRoutingClaudeSignatureReserve(t *testing.T) {
 				}
 				req := cliproxyexecutor.Request{Model: model, Payload: []byte(payload)}
 				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: req.Payload, Stream: stream}
-				var got string
-				var err error
-				if stream {
-					var result *cliproxyexecutor.StreamResult
-					result, err = r.manager.ExecuteStream(t.Context(), []string{"claude"}, req, opts)
-					if result != nil {
-						for chunk := range result.Chunks {
-							if chunk.Err != nil {
-								err = chunk.Err
-							}
-							got += string(chunk.Payload)
-						}
-					}
-				} else {
-					var resp cliproxyexecutor.Response
-					resp, err = r.manager.Execute(t.Context(), []string{"claude"}, req, opts)
-					got = string(resp.Payload)
-				}
+				got, err := runClaudeSignatureRoute(t.Context(), r.manager, req, opts)
 				if tc.wantReserve {
 					if err != nil || got != model {
 						t.Fatalf("got %q, status %d (%v), calls %v; want %s from reserve", got, statusCodeFromError(err), err, r.calls, model)
@@ -121,5 +111,46 @@ func TestModelRoutingClaudeSignatureReserve(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func runClaudeSignatureRoute(ctx context.Context, m *Manager, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (string, error) {
+	if !opts.Stream {
+		resp, err := m.Execute(ctx, []string{"claude"}, req, opts)
+		return string(resp.Payload), err
+	}
+	result, err := m.ExecuteStream(ctx, []string{"claude"}, req, opts)
+	if err != nil {
+		return "", err
+	}
+	var got string
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			err = chunk.Err
+		}
+		got += string(chunk.Payload)
+	}
+	return got, err
+}
+
+func TestModelRoutingClaudeSignatureOwnership(t *testing.T) {
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	classic := routeClaudeSignature(0, false)
+	cache.RecordAntigravityCredentialSignature("ag", base64.StdEncoding.EncodeToString([]byte(classic)))
+	caqs := routeClaudeSignature(4, false)
+	cache.RecordAntigravityCredentialSignature("ag", caqs)
+	for _, sig := range []string{classic, "claude#" + caqs} {
+		const model = "claude-opus-5-6"
+		r := newModelRouteTest(t, model, "claude-opus-5-5-high")
+		r.login("ag", "antigravity", model)
+		r.login("claude", "claude", "claude-opus-5-5-high")
+		r.fail["ag"] = modelRouteQuotaError()
+		payload := []byte(fmt.Sprintf(`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":%q}]}]}`, sig))
+		_, err := r.manager.Execute(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: payload}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+		if statusCodeFromError(err) != http.StatusTooManyRequests {
+			t.Fatalf("got %v, want 429 for Antigravity-owned history", err)
+		}
+		r.wantCalls("ag@" + model)
 	}
 }
