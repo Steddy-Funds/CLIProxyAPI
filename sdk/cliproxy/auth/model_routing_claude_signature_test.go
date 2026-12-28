@@ -158,7 +158,7 @@ func TestModelRoutingClaudeSignatureOwnership(t *testing.T) {
 
 func TestModelRoutingClaudeSignatureLoginGuards(t *testing.T) {
 	const model, fallback = "claude-opus-5-6", "claude-opus-5-5-high"
-	for _, scenario := range []string{"credits", "revoked", "unrelated provider"} {
+	for _, scenario := range []string{"credits", "revoked", "unrelated provider", "cooldown"} {
 		t.Run(scenario, func(t *testing.T) {
 			r := newModelRouteTest(t, model, fallback, "other")
 			r.cfg.QuotaExceeded.AntigravityCredits = scenario == "credits"
@@ -172,6 +172,16 @@ func TestModelRoutingClaudeSignatureLoginGuards(t *testing.T) {
 			r.login("ag-a", "antigravity", fallback)
 			r.fail["ag-a"] = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED"}
 			switch scenario {
+			case "cooldown":
+				start := time.Now()
+				clock := newFakeContinuityClock(start)
+				r.manager.SetContinuityClockForTest(clock)
+				r.manager.SetRetryConfig(3, 30*time.Second, 0)
+				t.Cleanup(func() {
+					if waited := clock.Now().Sub(start); waited != 0 {
+						t.Errorf("waited %v before reserve", waited)
+					}
+				})
 			case "credits":
 				until := time.Now().Add(10 * time.Minute)
 				r.add(&Auth{ID: "ag-b", Provider: "antigravity", Status: StatusActive, ModelStates: map[string]*ModelState{
