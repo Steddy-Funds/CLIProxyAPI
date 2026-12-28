@@ -866,6 +866,9 @@ func ReconcilePoolCooldownResetDoc(doc *ojson.Doc, deadline, now time.Time) (boo
 			resetsInPath = prefix + ".resets_in_seconds"
 		}
 		if node := doc.Get(resetsAtPath); node.Exists() && node.Type == ojson.Number {
+			if roundedUp := resetsAt - node.Int(); roundedUp == 0 || roundedUp == 1 {
+				return nil
+			}
 			if errSet := doc.Set(resetsAtPath, resetsAt); errSet != nil {
 				return errSet
 			}
