@@ -217,6 +217,10 @@ func lookupAntigravitySignatureOwner(ctx context.Context, rawSignature, requeste
 	return ""
 }
 
+func HasAntigravitySignatureOwner(ctx context.Context, rawSignature string) bool {
+	return lookupAntigravitySignatureOwner(ctx, rawSignature, "") != ""
+}
+
 // HasAntigravityCredentialSignature reports whether the exact scope has a live owner lease.
 func HasAntigravityCredentialSignature(scope, rawSignature string) bool {
 	return HasAntigravityCredentialSignatureContext(context.Background(), scope, rawSignature)

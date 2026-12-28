@@ -8,8 +8,10 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -346,9 +348,9 @@ func withAntigravityRequestCredentialTracking(ctx context.Context, req cliproxye
 		ctx = withRequestAttemptedAuths(ctx)
 		attempts = requestAttemptedAuthsFromContext(ctx)
 	}
-	bound, signed := classifyAntigravityRequestMaterialForFormat(opts.SourceFormat, req.Payload)
+	bound, signed := classifyAntigravityRequestMaterial(ctx, opts.SourceFormat, req.Payload)
 	if len(opts.OriginalRequest) > 0 && !bytes.Equal(opts.OriginalRequest, req.Payload) {
-		origBound, origSigned := classifyAntigravityRequestMaterialForFormat(opts.SourceFormat, opts.OriginalRequest)
+		origBound, origSigned := classifyAntigravityRequestMaterial(ctx, opts.SourceFormat, opts.OriginalRequest)
 		bound = bound || origBound
 		signed = signed || origSigned
 	}
@@ -385,7 +387,7 @@ func tightenAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktran
 	if skip {
 		return
 	}
-	bound, signed := classifyAntigravityRequestMaterialForFormat(sourceFormat, payload)
+	bound, signed := classifyAntigravityRequestMaterial(ctx, sourceFormat, payload)
 	if !bound && !signed {
 		return
 	}
@@ -400,12 +402,44 @@ func tightenAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktran
 	attempts.mu.Unlock()
 }
 
+func nativeClaudeThinkingSignature(ctx context.Context, raw string) bool {
+	provider, sig, prefixed := internalsignature.SplitSignatureProviderPrefix(strings.TrimSpace(raw))
+	if prefixed && provider != internalsignature.SignatureProviderClaude {
+		return false
+	}
+	if sig == "" || len(sig) > internalsignature.MaxClaudeThinkingSignatureLen || strings.Contains(sig, "#") {
+		return false
+	}
+	switch sig[0] {
+	case 'C':
+		info, err := internalsignature.InspectClaudeCAISSignature(sig)
+		if err != nil || info.Infrastructure != nil {
+			return false
+		}
+	case 'E':
+		info, err := internalsignature.InspectClaudeSingleLayerSignature(sig)
+		if err != nil || info.Field2 != nil {
+			return false
+		}
+		if cache.HasAntigravitySignatureOwner(ctx, base64.StdEncoding.EncodeToString([]byte(sig))) {
+			return false
+		}
+	default:
+		return false
+	}
+	return !cache.HasAntigravitySignatureOwner(ctx, sig)
+}
+
 // classifyAntigravityRequestMaterialForFormat distinguishes non-transferable
 // bound material (keepalive payloads, continuation tokens, AICode-container
 // signatures, and any signature structure not guaranteed to be scrubbed and
 // ownership-verified by AntigravityExecutor) from scrubbable historical
 // signatures that may fail over across scrubbing-capable Antigravity credentials.
 func classifyAntigravityRequestMaterialForFormat(sourceFormat sdktranslator.Format, payload []byte) (bound, signed bool) {
+	return classifyAntigravityRequestMaterial(context.Background(), sourceFormat, payload)
+}
+
+func classifyAntigravityRequestMaterial(ctx context.Context, sourceFormat sdktranslator.Format, payload []byte) (bound, signed bool) {
 	if len(payload) == 0 {
 		return false, false
 	}
@@ -419,6 +453,7 @@ func classifyAntigravityRequestMaterialForFormat(sourceFormat sdktranslator.Form
 		return bound, signed
 	}
 	translatedClient := isAntigravityTranslatedClientFormat(sourceFormat)
+	routedClaude := sourceFormat == sdktranslator.FormatClaude && activeModelRoute(ctx) != nil
 
 	var scanBound func(ojson.Result)
 	scanBound = func(node ojson.Result) {
@@ -452,14 +487,14 @@ func classifyAntigravityRequestMaterialForFormat(sourceFormat sdktranslator.Form
 	// Nested tool payloads such as Claude tool_use.input, nested tool_result.content[],
 	// toolResponse, functionCall, or raw aicode/request objects fall through to
 	// scanBound so unscrubbed signatures remain strictly fail-closed.
-	var scanTranslatedClient func(ojson.Result, bool)
-	scanTranslatedClient = func(node ojson.Result, inContent bool) {
+	var scanTranslatedClient func(ojson.Result, bool, bool)
+	scanTranslatedClient = func(node ojson.Result, inContent, claudeHistory bool) {
 		if (bound && signed) || (!node.IsObject() && !node.IsArray()) {
 			return
 		}
 		node.ForEach(func(key, value ojson.Result) bool {
 			if node.IsArray() {
-				scanTranslatedClient(value, inContent)
+				scanTranslatedClient(value, inContent, claudeHistory)
 				return !(bound && signed)
 			}
 			switch key.Str {
@@ -468,17 +503,18 @@ func classifyAntigravityRequestMaterialForFormat(sourceFormat sdktranslator.Form
 					bound = true
 				}
 			case "thoughtSignature", "thought_signature", "signature", "encrypted_content":
-				if isNonBypassAntigravitySignatureValue(value) {
-					signed = true
+				if !signed && isNonBypassAntigravitySignatureValue(value) {
+					thinking := claudeHistory && inContent && key.Str == "signature" && node.Get("type").String() == "thinking"
+					signed = !thinking || !nativeClaudeThinkingSignature(ctx, value.String())
 				}
 			case "content":
 				if !inContent {
-					scanTranslatedClient(value, true)
+					scanTranslatedClient(value, true, claudeHistory && node.Get("role").String() == "assistant" && value.IsArray())
 				} else {
 					scanBound(value)
 				}
 			case "reasoning", "reasoning_details", "tool_calls", "extraContent", "extra_content", "google":
-				scanTranslatedClient(value, inContent)
+				scanTranslatedClient(value, inContent, false)
 			case "aicode", "request", "contents", "parts", "systemInstruction", "system_instruction", "messages", "input", "toolCall", "tool_call", "toolResponse", "tool_response", "functionCall", "function_call", "functionResponse", "function_response":
 				scanBound(value)
 			}
@@ -651,7 +687,7 @@ func classifyAntigravityRequestMaterialForFormat(sourceFormat sdktranslator.Form
 				scanContentObj(value)
 			case "messages", "input":
 				if allowClientMessages && translatedClient {
-					scanTranslatedClient(value, false)
+					scanTranslatedClient(value, false, routedClaude && key.Str == "messages" && value.IsArray())
 				} else {
 					scanBound(value)
 				}
