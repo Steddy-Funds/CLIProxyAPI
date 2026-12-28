@@ -21,6 +21,10 @@ type scrubbingRouteExecutor struct{ modelRouteTestExecutor }
 func (*scrubbingRouteExecutor) SupportsAntigravityCrossAccountSignatureScrubbing() bool { return true }
 
 func routeClaudeSignature(version uint64, google bool) string {
+	return routeClaudeEnvelope(version, google, "")
+}
+
+func routeClaudeEnvelope(version uint64, google bool, duplicate string) string {
 	varint := func(dst []byte, field protowire.Number, value uint64) []byte {
 		return protowire.AppendVarint(protowire.AppendTag(dst, field, protowire.VarintType), value)
 	}
@@ -36,13 +40,20 @@ func routeClaudeSignature(version uint64, google bool) string {
 		channel = field(channel, 6, []byte("claude-opus-5-6"))
 	}
 	channel = field(channel, 8, []byte("thinking"))
-	container := field(nil, 1, channel)
+	var container []byte
+	if duplicate == "channel" {
+		container = field(nil, 1, varint(channel, 2, 2))
+	}
+	container = field(container, 1, channel)
 	if version == 4 {
 		container = field(container, 5, make([]byte, 128))
 	}
 	var envelope []byte
 	if version != 0 {
 		envelope = varint(nil, 1, version)
+	}
+	if duplicate == "container" {
+		envelope = field(envelope, 2, field(nil, 1, varint(channel, 2, 2)))
 	}
 	return base64.StdEncoding.EncodeToString(varint(field(envelope, 2, container), 3, 1))
 }
@@ -69,6 +80,11 @@ func TestModelRoutingClaudeSignatureReserve(t *testing.T) {
 		{"bare Google CAQS", thinking(routeClaudeSignature(4, true)), false},
 		{"mixed history", thinking(cais) + "," + thinking("claude#"+wrapped), false},
 		{"unknown", thinking("CAIS-invalid"), false},
+		{"no signature bytes", thinking("EgQKAggQ"), false},
+		{"classic duplicate channel", thinking(routeClaudeEnvelope(0, false, "channel")), false},
+		{"classic duplicate container", thinking(routeClaudeEnvelope(0, false, "container")), false},
+		{"CAIS duplicate container", thinking(routeClaudeEnvelope(2, false, "container")), false},
+		{"CAQS duplicate channel", thinking(routeClaudeEnvelope(4, false, "channel")), false},
 		{"foreign prefix", thinking("gemini#" + cais), false},
 		{"nested prefix", thinking("claude#claude#" + caqs), false},
 		{"mixed reverse", thinking(wrapped) + "," + thinking(caqs), false},
