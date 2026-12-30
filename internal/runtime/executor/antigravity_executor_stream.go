@@ -349,7 +349,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if isContinuationReq && incomingContToken != "" {
 		resumedReplayAcc = peekAntigravityPendingContinuationReplay(sigOwnershipScope, incomingContToken)
 	}
-	out := make(chan cliproxyexecutor.StreamChunk, 1)
+	out := make(chan cliproxyexecutor.StreamChunk, 2)
 	headersReady := make(chan http.Header, 1)
 	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
 	handedOff = true
@@ -873,7 +873,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					if len(chunks[i]) == 0 {
 						continue
 					}
-					if !emitChunk(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
+					if !emitChunk(cliproxyexecutor.StreamChunk{
+						Payload:             chunks[i],
+						PairedTerminalError: translatedClaudeErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, chunks[i]),
+					}) {
 						return false
 					}
 					emittedChunk = true
@@ -940,7 +943,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							if len(tailErr[i]) == 0 {
 								continue
 							}
-							if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tailErr[i]}) {
+							if !emitChunk(cliproxyexecutor.StreamChunk{
+								Payload:             tailErr[i],
+								PairedTerminalError: helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, tailErr[i]),
+							}) {
 								return
 							}
 							emittedToClient = true
@@ -983,7 +989,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					commitReplay()
 				}
 				for i := range tail {
-					if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tail[i]}) {
+					if !emitChunk(cliproxyexecutor.StreamChunk{
+						Payload:             tail[i],
+						PairedTerminalError: translatedClaudeErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, tail[i]),
+					}) {
 						return
 					}
 					emittedToClient = true
@@ -1387,7 +1396,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					}
 					tailErr := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, errFrame, &param, claudeInputTokens)
 					for i := range tailErr {
-						if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tailErr[i]}) {
+						if !emitChunk(cliproxyexecutor.StreamChunk{
+							Payload:             tailErr[i],
+							PairedTerminalError: helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, tailErr[i]),
+						}) {
 							return
 						}
 						emittedToClient = true
@@ -1429,7 +1441,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					commitReplay()
 				}
 				for i := range tail {
-					if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tail[i]}) {
+					if !emitChunk(cliproxyexecutor.StreamChunk{
+						Payload:             tail[i],
+						PairedTerminalError: translatedClaudeErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, tail[i]),
+					}) {
 						return
 					}
 					emittedToClient = true
