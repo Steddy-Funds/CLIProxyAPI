@@ -1,40 +1,47 @@
 package helps
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"io"
 )
 
 var claudeMessageDeltaMarker = []byte(`"message_delta"`)
 
 type claudeFinalUsageReader struct {
-	body  io.Reader
-	usage *StreamUsageBuffer
-	line  []byte
+	body      *bufio.Reader
+	usage     *StreamUsageBuffer
+	line      []byte
+	unread    []byte
+	unreadErr error
 }
 
 func (b *StreamUsageBuffer) ReadingClaudeFinalUsage(body io.Reader) io.Reader {
-	return &claudeFinalUsageReader{body: body, usage: b}
+	return &claudeFinalUsageReader{body: bufio.NewReader(body), usage: b}
 }
 
 func (r *claudeFinalUsageReader) Read(p []byte) (int, error) {
-	n, err := r.body.Read(p)
-	rest := p[:n]
-	for {
-		end := bytes.IndexByte(rest, '\n')
-		if end < 0 {
-			break
-		}
-		r.observe(append(r.line, rest[:end]...))
-		r.line = r.line[:0]
-		rest = rest[end+1:]
+	if len(r.unread) == 0 {
+		r.readWithinOneLine()
 	}
-	r.line = append(r.line, rest...)
-	return n, err
+	n := copy(p, r.unread)
+	r.unread = r.unread[n:]
+	if len(r.unread) > 0 {
+		return n, nil
+	}
+	return n, r.unreadErr
 }
 
-func (r *claudeFinalUsageReader) observe(line []byte) {
-	if bytes.Contains(line, claudeMessageDeltaMarker) {
-		r.usage.ObserveClaudeStream(bytes.Clone(line))
+func (r *claudeFinalUsageReader) readWithinOneLine() {
+	r.unread, r.unreadErr = r.body.ReadSlice('\n')
+	r.line = append(r.line, r.unread...)
+	if errors.Is(r.unreadErr, bufio.ErrBufferFull) {
+		r.unreadErr = nil
+		return
 	}
+	if bytes.Contains(r.line, claudeMessageDeltaMarker) {
+		r.usage.ObserveClaudeStream(bytes.Clone(r.line))
+	}
+	r.line = r.line[:0]
 }
