@@ -1785,11 +1785,14 @@ func (b *StreamUsageBuffer) ObserveClaudeSSEEvent(rawEvent []byte) {
 			dataLines = append(dataLines, payload)
 		}
 	}
-	if len(dataLines) <= 1 {
+	if len(dataLines) == 1 {
 		return
 	}
 	joined := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
-	if len(joined) == 0 || !ojson.ValidBytes(joined) {
+	if len(dataLines) == 0 {
+		joined = bytes.TrimSpace(rawEvent)
+	}
+	if !bytes.HasPrefix(joined, []byte("{")) || !ojson.ValidBytes(joined) {
 		return
 	}
 	b.ObserveClaudeStream(joined)

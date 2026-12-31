@@ -431,8 +431,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	reporter.TrackStreamUsage(&streamUsage)
 	observeCutOffStream := func(partial []byte) {
 		if upstreamStream {
-			for line := range bytes.SplitSeq(partial, []byte("\n")) {
-				streamUsage.ObserveClaudeStream(line)
+			for event := range bytes.SplitSeq(bytes.ReplaceAll(partial, []byte("\r\n"), []byte("\n")), []byte("\n\n")) {
+				for line := range bytes.SplitSeq(event, []byte("\n")) {
+					streamUsage.ObserveClaudeStream(line)
+				}
+				streamUsage.ObserveClaudeSSEEvent(event)
 			}
 		}
 	}

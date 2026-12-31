@@ -22,6 +22,7 @@ func TestClaudeStreamBooksItsFinalUsageOnceWholeOrCutBeforeMessageStop(t *testin
 	const (
 		opening = "event: message_start\n" + `data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"cache_read_input_tokens":7,"cache_creation_input_tokens":3,"output_tokens":2}}}` + "\n\n"
 		final   = "event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"server_tool_use":{"web_search_requests":1}}}` + "\n\n"
+		split   = "event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},` + "\n" + `data: "usage":{"output_tokens":5,"server_tool_use":{"web_search_requests":1}}}` + "\n\n"
 		stop    = "event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
 	)
 	reset := http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal, Cause: errors.New("received from peer")}
@@ -39,6 +40,10 @@ func TestClaudeStreamBooksItsFinalUsageOnceWholeOrCutBeforeMessageStop(t *testin
 		{"cut before the last newline after one read", true, false, []string{opening + strings.TrimRight(final, "\n")}},
 		{"cut by the read that brings the opening and the final usage", true, true, []string{opening + final}},
 		{"cut before the last newline by the read that brings the opening and the final usage", true, true, []string{opening + strings.TrimRight(final, "\n")}},
+		{"whole with the final usage over two data lines", false, false, []string{opening, split, stop}},
+		{"cut after a final usage over two data lines", true, false, []string{opening, split}},
+		{"cut before the last newline of a final usage over two data lines", true, false, []string{opening, strings.TrimRight(split, "\n")}},
+		{"cut by the read that brings the opening and a final usage over two data lines", true, true, []string{opening + split}},
 	}
 	for _, caller := range []struct {
 		name    string

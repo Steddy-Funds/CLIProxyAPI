@@ -471,11 +471,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			lineageObserver = helps.NewClaudeAssistantStreamObserver(nil)
 		}
 		withholdTerminal := diagnosticsState.key != ""
-		streamSource := io.Reader(decodedBody)
-		if threadBetas != nil {
-			streamSource = streamUsage.ReadingClaudeFinalUsage(decodedBody)
-		}
-		streamBody := threadBetas.StreamReader(streamSource, nil)
+		streamBody := threadBetas.StreamReader(streamUsage.ReadingClaudeFinalUsage(decodedBody), nil)
 		// If the response target is Claude, directly forward complete SSE events without translation.
 		if responseFormat == to {
 			scanner := bufio.NewScanner(streamBody)
