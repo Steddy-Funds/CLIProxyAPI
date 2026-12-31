@@ -49,6 +49,13 @@ Same-model provider changes keep the client's alias for payload rules and usage
 reporting. After a model change, the fallback ID takes its place so rules for
 the original model do not change the fallback payload.
 
+After a model change, an output limit above what the fallback can write is
+lowered to the fallback's own limit, in every client format. For example, a Neon
+request with `maxOutputTokens: 262144` reaches Opus with `max_tokens: 128000`
+instead of a 400. A smaller or missing limit stays as the client sent it. So does
+a limit for a model the client asked for directly, and for a fallback whose own
+limit the gateway doesn't know.
+
 ## Keys without fallbacks
 
 `except-keys` on a route lists client keys by their names in the

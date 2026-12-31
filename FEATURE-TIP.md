@@ -24,6 +24,7 @@
 | [#62](https://github.com/Steddy-Funds/CLIProxyAPI/pull/62) | When every step of a route is paused for a short time, the call waits for the one that opens first. It used to get a 503 at once, on a route without a fallback too. A signed Antigravity conversation, which may not leave Google, waits as well | Nothing to set. It waits within `request-retry` and `max-retry-interval`. |
 | [#66](https://github.com/Steddy-Funds/CLIProxyAPI/pull/66) | A 429 from Google on Antigravity that gives no reason and no time counts only for the call that got it. It used to pause the model for every caller of that login. The call itself goes on to the next model of its route, or waits and tries again | Nothing to set. A used-up quota or a given reset time still pauses the login. |
 | [#67](https://github.com/Steddy-Funds/CLIProxyAPI/pull/67) | A call that waits for a login returns its share of the budget while it waits and reserves it again when it resumes. Other calls can use that share in the meantime. | [Key budgets](docs/key-budgets.md). No change with `enforce: off`. |
+| [#79](https://github.com/Steddy-Funds/CLIProxyAPI/pull/79) | A request a route moves to another model asks for no more output than that model can write, in every client format. It used to be refused with a 400 when only the first model allowed the limit | [Routing guide](docs/model-routing.md). Nothing to set. |
 
 ## Updating the fork
 

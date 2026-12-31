@@ -412,6 +412,9 @@ func executeModelRoute[T any](m *Manager, ctx context.Context, plan modelRoutePl
 			if !sameCanonicalModelKey(step.model, req.Model) {
 				stepOpts.Metadata[cliproxyexecutor.RequestedModelMetadataKey] = step.model
 				delete(stepOpts.Metadata, cliproxyexecutor.AuthSelectionModelMetadataKey)
+				limit := step.outputLimit()
+				stepReq.Payload = capOutputLimit(req.Payload, limit)
+				stepOpts.OriginalRequest = capOutputLimit(opts.OriginalRequest, limit)
 			}
 			if step.provider == "antigravity" {
 				isClaude := func(s modelRouteStep) bool { return s.provider == "claude" }
