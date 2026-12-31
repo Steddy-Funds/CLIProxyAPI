@@ -466,7 +466,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 		streamSource := io.Reader(decodedBody)
 		if diagnosticsState.matchHistoryLineage && diagnosticsState.key != "" {
-			streamSource = helps.WrapClaudeContinuityStream(streamSource, oauthToolNamesReverseMap, commitStreamContinuity)
+			streamSource = helps.WrapClaudeContinuityStream(streamUsage.ReadingClaudeFinalUsage(streamSource), oauthToolNamesReverseMap, commitStreamContinuity)
 		}
 		streamBody := threadBetas.StreamReader(streamSource, func(messageID string) {
 			commitStreamContinuity(messageID, "")
