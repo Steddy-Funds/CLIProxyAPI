@@ -68,9 +68,20 @@ func (l *Ledger) Records(t *testing.T) []usage.Record {
 	return append([]usage.Record(nil), l.records...)
 }
 
+func (l *Ledger) recordsOnceBooked(t *testing.T, count int) []usage.Record {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	records := l.Records(t)
+	for len(records) < count && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		records = l.Records(t)
+	}
+	return records
+}
+
 func (l *Ledger) Expect(t *testing.T, want ...Record) {
 	t.Helper()
-	records := l.Records(t)
+	records := l.recordsOnceBooked(t, len(want))
 	if len(records) != len(want) {
 		t.Fatalf("got %d usage records, want %d: %+v", len(records), len(want), records)
 	}
