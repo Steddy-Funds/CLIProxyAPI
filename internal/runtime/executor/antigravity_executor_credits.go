@@ -721,10 +721,11 @@ func (e *AntigravityExecutor) shouldAntigravityContinuationLegRetryWithErr(ctx c
 		}
 	case http.StatusNotFound:
 		if !e.matchesAnyRequestScopedErrorRule(ctx, auth, statusCode, body) && helps.IsAntigravityTransientNotFoundError(statusCode, body) {
-			if maxDelay := helps.MaxAntigravityNotFoundRetryDelayWithHeaders(headers, body, time.Now()); maxDelay != nil && *maxDelay > helps.AntigravityContinuationMaxErrorResumeDelay {
+			namedDelay := helps.MaxAntigravityNotFoundRetryDelayWithHeaders(headers, body, time.Now())
+			if namedDelay != nil && *namedDelay > helps.AntigravityContinuationMaxErrorResumeDelay {
 				return false, nil
 			}
-			return true, retryAfter
+			return true, namedDelay
 		}
 	case http.StatusTooManyRequests:
 		// Check explicit structured ErrorInfo reasons before TPU text markers:
