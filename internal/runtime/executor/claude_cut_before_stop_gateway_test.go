@@ -43,9 +43,12 @@ func TestClaudeStreamBooksItsFinalUsageOnceWholeOrCutBeforeMessageStop(t *testin
 	for _, caller := range []struct {
 		name    string
 		headers http.Header
+		thread  string
 	}{
-		{"with a session id", http.Header{"X-Session-Id": {"session-1"}}},
-		{"without a session id", nil},
+		{"with a session id", http.Header{"X-Session-Id": {"session-1"}}, ""},
+		{"without a session id", nil, ""},
+		{"in a thread", nil, `"thread":{"type":"create"},`},
+		{"in a thread with a session id", http.Header{"X-Session-Id": {"session-1"}}, `"thread":{"type":"create"},`},
 	} {
 		for _, format := range []sdktranslator.Format{sdktranslator.FormatClaude, sdktranslator.FormatOpenAI} {
 			for _, arrival := range arrivals {
@@ -76,7 +79,7 @@ func TestClaudeStreamBooksItsFinalUsageOnceWholeOrCutBeforeMessageStop(t *testin
 					options.Headers = caller.headers
 					result, errExecute := NewClaudeExecutor(&config.Config{}).ExecuteStream(ctx, auth, cliproxyexecutor.Request{
 						Model:   "claude-sonnet-4-6",
-						Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}`),
+						Payload: []byte(`{"model":"claude-sonnet-4-6",` + caller.thread + `"max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}`),
 					}, options)
 					if errExecute != nil {
 						t.Fatal(errExecute)
