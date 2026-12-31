@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keybudget"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -17,24 +18,26 @@ import (
 )
 
 type serverOptionConfig struct {
-	pluginInterceptorHost handlers.PluginInterceptorHost
-	extraMiddleware       []gin.HandlerFunc
-	engineConfigurator    func(*gin.Engine)
-	routerConfigurator    func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
-	requestLoggerFactory  func(*config.Config, string) logging.RequestLogger
-	localPassword         string
-	keepAliveEnabled      bool
-	keepAliveTimeout      time.Duration
-	keepAliveOnTimeout    func()
-	postAuthHook          auth.PostAuthHook
-	postAuthPersistHook   auth.PostAuthHook
-	pluginHost            *pluginhost.Host
-	configReloadHook      func(context.Context, *config.Config)
-	exampleAPIKeySafeMode bool
-	usageHistory          *usagehistory.Recorder
-	keyBudgets            *keybudget.Budgets
-	keyBudgetControl      *keybudget.Control
-	keyBudgetFeed         *keybudget.EventFeed
+	pluginInterceptorHost          handlers.PluginInterceptorHost
+	extraMiddleware                []gin.HandlerFunc
+	engineConfigurator             func(*gin.Engine)
+	routerConfigurator             func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
+	requestLoggerFactory           func(*config.Config, string) logging.RequestLogger
+	localPassword                  string
+	keepAliveEnabled               bool
+	keepAliveTimeout               time.Duration
+	keepAliveOnTimeout             func()
+	postAuthHook                   auth.PostAuthHook
+	postAuthPersistHook            auth.PostAuthHook
+	pluginHost                     *pluginhost.Host
+	configReloadHook               func(context.Context, *config.Config)
+	pluginModelRefreshHook         managementHandlers.PluginModelRefreshFunc
+	enabledPluginsModelRefreshHook managementHandlers.EnabledPluginsModelRefreshFunc
+	exampleAPIKeySafeMode          bool
+	usageHistory                   *usagehistory.Recorder
+	keyBudgets                     *keybudget.Budgets
+	keyBudgetControl               *keybudget.Control
+	keyBudgetFeed                  *keybudget.EventFeed
 }
 
 // ServerOption customises HTTP server construction.
@@ -164,6 +167,20 @@ func WithKeyBudgets(budgets *keybudget.Budgets) ServerOption {
 func WithKeyBudgetChanges(control *keybudget.Control, feed *keybudget.EventFeed) ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.keyBudgetControl, cfg.keyBudgetFeed = control, feed
+	}
+}
+
+// WithPluginModelRefreshHook registers a callback used to refresh a single plugin's model registrations.
+func WithPluginModelRefreshHook(hook managementHandlers.PluginModelRefreshFunc) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.pluginModelRefreshHook = hook
+	}
+}
+
+// WithEnabledPluginsModelRefreshHook registers a callback used to refresh all enabled plugins' model registrations.
+func WithEnabledPluginsModelRefreshHook(hook managementHandlers.EnabledPluginsModelRefreshFunc) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.enabledPluginsModelRefreshHook = hook
 	}
 }
 

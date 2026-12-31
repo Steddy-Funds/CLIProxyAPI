@@ -263,6 +263,8 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmtV8.SetUsageHistory(optionState.usageHistory)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
+	s.mgmt.SetPluginModelRefreshHook(optionState.pluginModelRefreshHook)
+	s.mgmt.SetEnabledPluginsModelRefreshHook(optionState.enabledPluginsModelRefreshHook)
 	if optionState.localPassword != "" {
 		s.mgmt.SetLocalPassword(optionState.localPassword)
 	}
