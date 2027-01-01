@@ -7,12 +7,17 @@ import (
 	"io"
 )
 
-var claudeMessageDeltaMarker = []byte(`"message_delta"`)
+var (
+	claudeMessageDeltaMarker = []byte(`"message_delta"`)
+	claudeEventDataPrefix    = []byte("data:")
+)
 
 type claudeFinalUsageReader struct {
 	body      *bufio.Reader
 	usage     *StreamUsageBuffer
 	line      []byte
+	eventData []byte
+	inDelta   bool
 	unread    []byte
 	unreadErr error
 }
@@ -40,8 +45,26 @@ func (r *claudeFinalUsageReader) readWithinOneLine() {
 		r.unreadErr = nil
 		return
 	}
-	if bytes.Contains(r.line, claudeMessageDeltaMarker) {
-		r.usage.ObserveClaudeStream(bytes.Clone(r.line))
-	}
+	r.observeLine()
 	r.line = r.line[:0]
+}
+
+func (r *claudeFinalUsageReader) observeLine() {
+	content := bytes.TrimSpace(r.line)
+	if len(content) == 0 {
+		r.eventData = r.eventData[:0]
+		r.inDelta = false
+		return
+	}
+	if bytes.Contains(content, claudeMessageDeltaMarker) {
+		r.inDelta = true
+		r.usage.ObserveClaudeStream(bytes.Clone(content))
+	}
+	if !bytes.HasPrefix(content, claudeEventDataPrefix) {
+		return
+	}
+	r.eventData = append(append(r.eventData, content...), '\n')
+	if r.inDelta {
+		r.usage.ObserveClaudeSSEEvent(bytes.Clone(r.eventData))
+	}
 }

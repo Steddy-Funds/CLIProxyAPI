@@ -278,22 +278,33 @@ func scriptedUpstream(ctx context.Context, contentType string, bodies ...io.Read
 }
 
 func TestClaudeNonStreamCutOffKeepsReportedUsage(t *testing.T) {
-	ledger := usagetest.NewLedger(t)
-	ctx, disconnect := ledger.Context(t)
-	ctx = scriptedUpstream(ctx, "text/event-stream", &scriptedStreamBody{
-		chunks:      [][]byte{[]byte("event: message_start\n" + `data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"output_tokens":2}}}` + "\n\n")},
-		onFinalRead: disconnect,
-		finalErr:    context.Canceled,
-	})
-	auth := &cliproxyauth.Auth{ID: ledger.AuthID, Attributes: map[string]string{"api_key": "test-key", "base_url": "https://example.invalid"}}
-	_, errExecute := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{
-		Model:   "claude-sonnet-4-6",
-		Payload: []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`),
-	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI})
-	if !errors.Is(errExecute, context.Canceled) {
-		t.Fatalf("Execute() error = %v, want canceled", errExecute)
+	const opening = "event: message_start\n" + `data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"output_tokens":2}}}` + "\n\n"
+	for _, tc := range []struct {
+		name, received string
+		output         int64
+	}{
+		{"opening", opening, 2},
+		{"final usage over two data lines", opening + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},` + "\n" + `data: "usage":{"output_tokens":5}}` + "\n\n", 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ledger := usagetest.NewLedger(t)
+			ctx, disconnect := ledger.Context(t)
+			ctx = scriptedUpstream(ctx, "text/event-stream", &scriptedStreamBody{
+				chunks:      [][]byte{[]byte(tc.received)},
+				onFinalRead: disconnect,
+				finalErr:    context.Canceled,
+			})
+			auth := &cliproxyauth.Auth{ID: ledger.AuthID, Attributes: map[string]string{"api_key": "test-key", "base_url": "https://example.invalid"}}
+			_, errExecute := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{
+				Model:   "claude-sonnet-4-6",
+				Payload: []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI})
+			if !errors.Is(errExecute, context.Canceled) {
+				t.Fatalf("Execute() error = %v, want canceled", errExecute)
+			}
+			ledger.Expect(t, usagetest.Record{Failed: true, Input: 10, Output: tc.output})
+		})
 	}
-	ledger.Expect(t, usagetest.Record{Failed: true, Input: 10, Output: 2})
 }
 
 func TestClaudeNonStreamSuccessWithoutUsageLeavesOneRecord(t *testing.T) {

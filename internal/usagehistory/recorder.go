@@ -25,7 +25,7 @@ const (
 	codexUsageURL  = "https://chatgpt.com/backend-api/wham/usage"
 
 	claudeUserAgent = "claude-cli/2.1.351 (external, cli)"
-	codexUserAgent  = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
+	codexUserAgent  = "codex-tui/0.180.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.180.0)"
 
 	readTimeout      = 30 * time.Second
 	maxAnswerBytes   = 1 << 20
