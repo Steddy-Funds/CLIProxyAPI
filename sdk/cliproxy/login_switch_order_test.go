@@ -52,8 +52,8 @@ func closesSoon(t *testing.T, what string, done <-chan struct{}) {
 
 func TestALoginSwitchedWhileAnotherEditOfItIsAnsweredStaysSwitched(t *testing.T) {
 	const (
-		fieldsRoute = "/v0/management/auth-files/fields"
-		statusRoute = "/v0/management/auth-files/status"
+		fieldsRoute = "/v8/management/credentials/fields"
+		statusRoute = "/v8/management/credentials/status"
 	)
 	for _, edit := range []struct {
 		name, fields string

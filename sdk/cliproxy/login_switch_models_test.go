@@ -62,11 +62,11 @@ func TestALoginSwitchedWhileItsStateChangesOffersTheRightModels(t *testing.T) {
 				handler := management.NewHandlerWithoutConfigFilePath(&internalconfig.Config{AuthDir: dir}, manager)
 				handler.SetPostAuthPersistHook(service.runtimeAuthSyncHook())
 				router := gin.New()
-				router.PATCH("/v0/management/auth-files/status", handler.PatchAuthFileStatus)
+				router.PATCH("/v8/management/credentials/status", handler.PatchAuthFileStatus)
 				switchTo := func(off bool) {
 					t.Helper()
 					recorder := httptest.NewRecorder()
-					router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/status", strings.NewReader(fmt.Sprintf(`{"name":%q,"disabled":%t}`, id, off))))
+					router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/status", strings.NewReader(fmt.Sprintf(`{"name":%q,"disabled":%t}`, id, off))))
 					if recorder.Code != http.StatusOK {
 						t.Fatalf("switched off %t: %d %s", off, recorder.Code, recorder.Body)
 					}

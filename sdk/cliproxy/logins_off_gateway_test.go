@@ -139,7 +139,7 @@ func TestEveryPathSaysThatEveryLoginIsSwitchedOff(t *testing.T) {
 
 func (g *gateway) switchInTheDashboard(password, login string, off bool) {
 	g.t.Helper()
-	if status, body := g.call(http.MethodPatch, "/v0/management/auth-files/status", password, fmt.Sprintf(`{"name":%q,"disabled":%t}`, login, off), nil); status != http.StatusOK {
+	if status, body := g.call(http.MethodPatch, "/v8/management/credentials/status", password, fmt.Sprintf(`{"name":%q,"disabled":%t}`, login, off), nil); status != http.StatusOK {
 		g.t.Fatalf("the dashboard's switch: %d %s", status, body)
 	}
 }
