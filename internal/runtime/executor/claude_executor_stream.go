@@ -471,7 +471,11 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			lineageObserver = helps.NewClaudeAssistantStreamObserver(nil)
 		}
 		withholdTerminal := diagnosticsState.key != ""
-		streamBody := threadBetas.StreamReader(streamUsage.ReadingClaudeFinalUsage(decodedBody), nil)
+		streamSource := io.Reader(decodedBody)
+		if threadBetas != nil {
+			streamSource = streamUsage.ReadingClaudeFinalUsage(decodedBody)
+		}
+		streamBody := threadBetas.StreamReader(streamSource, nil)
 		// If the response target is Claude, directly forward complete SSE events without translation.
 		if responseFormat == to {
 			scanner := bufio.NewScanner(streamBody)
@@ -559,7 +563,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 					}
 				}
 			}
-			if scanner.Err() == nil && !flushEvent() {
+			if scanner.Err() != nil {
+				streamUsage.ObserveClaudeSSEEvent(event.Bytes())
+			} else if !flushEvent() {
 				if flushErr != nil {
 					emitResponseError(flushErr)
 				} else {
@@ -768,6 +774,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			if !flushMultiLineData() {
 				return
 			}
+		}
+		if scanner.Err() != nil {
+			streamUsage.ObserveClaudeSSEEvent(eventBuf.Bytes())
 		}
 		if scanner.Err() == nil && eventBuf.Len() > 0 {
 			rawEvent := bytes.Clone(eventBuf.Bytes())
